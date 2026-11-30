@@ -50,7 +50,7 @@ pub mod pallet {
 			VaultParticipationCapacity, VaultSecuritization, VaultTerms,
 			VaultTreasuryFrameEarnings,
 		},
-		AmountRankKey, CollectBlockerProvider, MiningFrameProvider, OnNewSlot,
+		AmountRankKey, BurnEventHandler, CollectBlockerProvider, MiningFrameProvider, OnNewSlot,
 		OperationalAccountProvider, OperationalAccountsHook, OperationalAccountsHookWeightInfo,
 		TickProvider, TreasuryPoolProvider,
 	};
@@ -141,6 +141,8 @@ pub mod pallet {
 		type TreasuryPoolProvider: TreasuryPoolProvider<Self::AccountId, Balance = Self::Balance>;
 		/// Maintains network Bitcoin coverage used by Treasury.
 		type PositionProvider: TreasuryPositionProvider<Self::AccountId, Self::Balance>;
+		/// Tracks unattributable burns of expired earnings recovered during upgrade.
+		type BurnEventHandler: BurnEventHandler<Self::Balance>;
 		/// Provider for whether restricted vault creation requires an upgraded
 		/// operational account.
 		type OperationalAccountProvider: OperationalAccountProvider<Self::AccountId>;
@@ -1327,9 +1329,14 @@ pub mod pallet {
 			let current_frame = T::CurrentFrameId::get();
 			let expired_frame =
 				current_frame.checked_sub(T::RevenueCollectionExpirationFrames::get());
-			RevenuePerFrameByVault::<T>::try_mutate(
+			let collected = RevenuePerFrameByVault::<T>::try_mutate_exists(
 				vault_id,
 				|revenue| -> Result<bool, DispatchError> {
+					let Some(revenue) = revenue else {
+						ensure!(amount.is_zero(), Error::<T>::VaultRevenueMismatch);
+						return Ok(true);
+					};
+
 					if revenue.iter().any(|frame| {
 						expired_frame.is_some_and(|expired| frame.frame_id <= expired) &&
 							!frame.uncollected_revenue.is_zero()
@@ -1343,13 +1350,16 @@ pub mod pallet {
 					for frame in revenue {
 						frame.collect();
 					}
-					LastCollectFrameByVaultId::<T>::insert(vault_id, current_frame);
-					if !amount.is_zero() {
-						Self::deposit_event(Event::VaultCollected { vault_id, revenue: amount });
-					}
 					Ok(true)
 				},
-			)
+			)?;
+			if collected {
+				LastCollectFrameByVaultId::<T>::insert(vault_id, current_frame);
+				if !amount.is_zero() {
+					Self::deposit_event(Event::VaultCollected { vault_id, revenue: amount });
+				}
+			}
+			Ok(collected)
 		}
 	}
 

@@ -13,8 +13,9 @@ use argon_primitives::{
 		PositionQuantities, PositionQuantity, TreasuryPositionProvider, UpstreamPosition,
 		VaultEarningsProvider,
 	},
-	BlockRewardAccountsProvider, MiningFrameTransitionProvider, OperationalAccountProvider,
-	OperationalAccountProviderWeightInfo, TreasuryPoolProvider, VaultId,
+	BlockRewardAccountsProvider, BurnEventHandler, MiningFrameTransitionProvider,
+	OperationalAccountProvider, OperationalAccountProviderWeightInfo, TreasuryPoolProvider,
+	VaultId,
 };
 use frame_support::{
 	traits::{
@@ -88,6 +89,8 @@ pub mod pallet {
 		type MiningFrameTransitionProvider: MiningFrameTransitionProvider;
 		/// Delivers the account's combined ARGON collection.
 		type Currency: Inspect<Self::AccountId, Balance = Self::Balance> + Mutate<Self::AccountId>;
+		/// Tracks the issuance attribution of expired, uncollected vault earnings.
+		type BurnEventHandler: BurnEventHandler<Self::Balance>;
 		/// Holds and delivers ARGNOT mining rewards in micronots.
 		type OwnershipCurrency: Inspect<Self::AccountId, Balance = Self::Balance>
 			+ Mutate<Self::AccountId>;
@@ -498,13 +501,14 @@ pub mod pallet {
 					position.collect_accrued.vault_earnings >= amount,
 					Error::<T>::InsufficientVaultEarnings
 				);
-				T::Currency::burn_from(
+				let burned = T::Currency::burn_from(
 					&Self::account_id(),
 					amount,
 					Preservation::Preserve,
 					Precision::Exact,
 					Fortitude::Force,
 				)?;
+				T::BurnEventHandler::on_argon_burn(&burned);
 				position
 					.collect_accrued
 					.saturating_reduce(&CollectAmounts::from_source(CollectSource::Vaults, amount));

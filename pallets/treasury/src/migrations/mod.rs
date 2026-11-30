@@ -8,7 +8,7 @@ use alloc::collections::BTreeMap;
 use argon_primitives::{
 	block_seal::FrameId,
 	treasury::{BondTotal, TreasuryPositionProvider},
-	VaultId, MICROGONS_PER_ARGON,
+	BurnEventHandler, VaultId, MICROGONS_PER_ARGON,
 };
 use frame_support::traits::OnRuntimeUpgrade;
 use pallet_prelude::*;
@@ -32,6 +32,8 @@ impl<T: Config> OnRuntimeUpgrade for CollectMigration<T> {
 				Fortitude::Force,
 			) {
 				Ok(burned) => {
+					T::BurnEventHandler::on_argon_burn(&burned);
+					weight = weight.saturating_add(T::DbWeight::get().reads_writes(2, 2));
 					RewardReserves::<T>::mutate(|reserves| {
 						reserves.marketing.saturating_accrue(burned);
 					});
@@ -259,10 +261,12 @@ mod tests {
 
 			assert_eq!(Balances::balance(&account), 0);
 			assert_eq!(Balances::total_issuance(), issuance_before - 1_000_000);
+			assert_eq!(BurnedArgons::get(), 1_000_000);
 			assert_eq!(RewardReserves::<Test>::get().marketing, 1_000_000);
 
 			TreasuryMigration::on_runtime_upgrade();
 			assert_eq!(RewardReserves::<Test>::get().marketing, 1_000_000);
+			assert_eq!(BurnedArgons::get(), 1_000_000);
 		});
 	}
 
@@ -279,12 +283,14 @@ mod tests {
 			TreasuryMigration::on_runtime_upgrade();
 			assert_eq!(Balances::balance(&account), 1_000_000);
 			assert_eq!(RewardReserves::<Test>::get().marketing, 0);
+			assert_eq!(BurnedArgons::get(), 0);
 			assert_eq!(StorageVersion::get::<Treasury>(), StorageVersion::new(10));
 
 			Balances::set_total_issuance(issuance);
 			TreasuryMigration::on_runtime_upgrade();
 			assert_eq!(Balances::balance(&account), 0);
 			assert_eq!(RewardReserves::<Test>::get().marketing, 1_000_000);
+			assert_eq!(BurnedArgons::get(), 1_000_000);
 		});
 	}
 

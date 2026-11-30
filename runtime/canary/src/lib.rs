@@ -298,6 +298,7 @@ impl Get<FrameId> for GetCurrentFrameId {
 }
 
 impl pallet_vaults::Config for Runtime {
+	type BurnEventHandler = use_unless_benchmark!(Mint, ());
 	type WeightInfo = pallet_vaults::weights::WithProviderWeights<
 		Runtime,
 		weights::pallet_vaults::WeightInfo<Runtime>,
@@ -437,6 +438,7 @@ parameter_types! {
 }
 
 impl pallet_treasury::Config for Runtime {
+	type BurnEventHandler = use_unless_benchmark!(Mint, ());
 	type WeightInfo = pallet_treasury::weights::WithProviderWeights<
 		Runtime,
 		weights::pallet_treasury::WeightInfo<Runtime>,
@@ -963,6 +965,7 @@ parameter_types! {
 }
 
 impl pallet_treasury_positions::Config for Runtime {
+	type BurnEventHandler = use_unless_benchmark!(Mint, ());
 	type OwnershipCurrency = Ownership;
 	type BlockRewardAccountsProvider = use_unless_benchmark!(
 		MiningSlot,

@@ -89,8 +89,8 @@ pub mod pallet {
 			TreasuryBonusApprovalProof, TreasuryVaultProvider, TreasuryVaultProviderWeightInfo,
 			VaultSecuritization, VaultTreasuryFrameEarnings,
 		},
-		AscendingRankKey, Balance, BitcoinMintedProvider, BlockSealAuthorityId, OnNewSlot,
-		PriceProvider, TreasuryPoolProvider, MICROGONS_PER_ARGON,
+		AscendingRankKey, Balance, BitcoinMintedProvider, BlockSealAuthorityId, BurnEventHandler,
+		OnNewSlot, PriceProvider, TreasuryPoolProvider, MICROGONS_PER_ARGON,
 	};
 	use pallet_prelude::argon_primitives::{
 		MiningFrameTransitionProvider, OperationalAccountsHook, OperationalRewardsPayer,
@@ -152,6 +152,8 @@ pub mod pallet {
 
 		/// Provider for Bitcoin-minted Argons that have not been explicitly repaid.
 		type BitcoinMintedProvider: BitcoinMintedProvider<Self::Balance>;
+		/// Split burned bid revenue equally between Bitcoin- and mining-origin issuance.
+		type BurnEventHandler: BurnEventHandler<Self::Balance>;
 		type PositionProvider: TreasuryPositionProvider<Self::AccountId, Self::Balance>;
 		/// Retain each frame's financial terms through funding and the collection window.
 		#[pallet::constant]
@@ -1516,10 +1518,13 @@ pub mod pallet {
 				T::PercentForStabilizerPool::get().mul_floor(full_bid_pool_amount);
 			let mining_operator_allocation =
 				T::PercentForMiningOperatorPool::get().mul_floor(full_bid_pool_amount);
-			let mut unallocated =
-				funding.peek().saturating_sub(bitcoin_pool.saturating_sub(bitcoin_allocation));
+			let burned = funding.peek();
+			let mut unallocated = burned;
 			// Dropping unspent funding removes it from issuance exactly once.
 			drop(funding);
+			if !burned.is_zero() {
+				T::BurnEventHandler::on_argon_burn(&burned);
+			}
 
 			let reserved_from_circulation = full_bid_pool_amount
 				.saturating_sub(from_pool.total_argons())
@@ -2570,6 +2575,8 @@ pub mod pallet {
 			// Production circulation reads Balances::TotalIssuance, whitelisted by benchmarks;
 			// the benchmark price provider supplies circulation without a storage read.
 			.saturating_add(T::DbWeight::get().reads(1))
+			// Mint updates BlockMintAction and MintedBitcoinMicrogons for burned bid revenue.
+			.saturating_add(T::DbWeight::get().reads_writes(2, 2))
 			.saturating_add(<T::PriceProvider as PriceProvider<T::Balance>>::Weights::get_average_cpi_for_ticks())
 			.saturating_add(
 				<T::TreasuryVaultProvider as TreasuryVaultProvider>::Weights::

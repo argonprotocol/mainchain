@@ -15,13 +15,14 @@ There is no event relay, indexer requirement, global activity cursor, or ongoing
   PositionManager, and subscriber. Existing configurations cannot be replaced.
 - `checkpoint_position(pool_manager, pool_id, token_id, proof)` is signed by the proven Argon
   beneficiary. The registration becomes eligible at the next frame and stays valid until a proof
-  establishes a change. Proving a newer block for the same revision extends eligibility through
-  that block. An increased revision replaces the registration and forfeits the old revision's
-  unclaimed rewards. The position watermark survives beneficiary changes.
+  establishes a change. Proving a newer block for the same revision extends eligibility through that
+  block. An increased revision starts a new eligibility interval. Earnings already credited to
+  Treasury Positions remain available for collection. The position watermark survives beneficiary
+  changes.
 - `report_position_change(position, proof)` lets anyone prove that the enrolled revision increased
-  or the NFT left its registered subscription. A successful report removes the registration and
-  forfeits its unclaimed rewards. A report during the next frame also removes the position's
-  liquidity from the closed frame's total before Treasury fixes the rate.
+  or the NFT left its registered subscription. A successful report removes the position from active
+  enrollment. Previously proven frames can still settle within the claim window. The closed frame
+  keeps the liquidity total recorded at its close.
 
 Each checkpoint contains actual account/storage witnesses for the subscriber (beneficiary and
 revision), PositionManager (subscription and packed position metadata), and PoolManager (NFT
@@ -47,38 +48,39 @@ PoolManager bytecode.
 
 A position earns for supplying the full 90%–100% price band around the ARGON target. The band may
 shift as a whole by up to 1% while its owner adjusts it. Only the liquidity inside the current
-reward band earns. The frame's sampled Uniswap price determines how much of that liquidity is
-ARGON and how much is USDC. USDC converts to microgons at the frame's USDC/USD and ARGON target/USD
+reward band earns. The frame's sampled Uniswap price determines how much of that liquidity is ARGON
+and how much is USDC. USDC converts to microgons at the frame's USDC/USD and ARGON target/USD
 quotes.
 
 Treasury allocates 10% of mining bid revenue to stabilizer rewards and applies the frame's APY
 taper. It divides that budget by the greater of the target pool value (initially 5% of opening
 circulation) and the total eligible registered value. Each position earns that rate on 90% of its
 USDC value and 10% of its ARGON value. For example, at a frame rate of 1%, a position holding 800
-ARGON worth of eligible USDC and 200 eligible ARGON earns 7.4 ARGON. Funding left after claims
-stays in the reserve.
+ARGON worth of eligible USDC and 200 eligible ARGON earns 7.4 ARGON. Funding left after claims stays
+in the reserve.
 
 ## From checkpoint to payment
 
 An account can enroll up to five NFTs. Registration also creates its Treasury Positions account.
-Each NFT starts contributing to its exact Uniswap range in the next frame. A later proof of the
-same revision establishes how long the position stayed eligible.
+Each NFT starts contributing to its exact Uniswap range in the next frame. A later proof of the same
+revision establishes how long the position stayed eligible.
 
 At frame close, Stabilizer Pools snapshots the registered liquidity in the qualifying ranges.
-Anyone has the following frame to report a changed or unsubscribed NFT. Treasury then fixes the
-rate using the corrected total. An unreported change can still dilute other participants. Earning
-a payment requires proof that the position lasted from one frame's opening timestamp through the
-next. A frame with insufficient price observations earns zero.
+Treasury fixes the rate one frame later using that snapshot. If an NFT changed before close and
+nobody reported it in time, its liquidity can dilute other participants for that frame. Earning a
+payment requires proof that the position lasted from one frame's opening timestamp through the next.
+A frame with insufficient price observations earns zero.
 
-For example, frame 20 is under review throughout frame 21. Its earnings can be collected in frames
-22 through 31. One checkpoint can prove several complete frames. Collect before repositioning or
-unsubscribing to keep the rewards from the old revision.
+For example, frame 20 closes at the start of frame 21. Prove eligibility and settle its earnings in
+frames 22 through 31. A maintained checkpoint can cover several complete frames. Once Treasury
+Positions credits the earnings, you can collect them later. Use `continue_enrollment` for a
+qualifying NFT rollover.
 
-Calling `treasuryPositions.collect()` settles every eligible NFT belonging to the signer.
-Stabilizer Pools advances each NFT's cursor through the finalized frames covered by its proof.
-Treasury debits the combined amount from the shared reserve. Treasury Positions delivers one ARGON
-payment and updates the account's collected totals. If payment fails, the account can retry with
-its cursors and earnings intact.
+Calling `treasuryPositions.collect()` settles every eligible NFT belonging to the signer. Stabilizer
+Pools advances each NFT's cursor through the finalized frames covered by its proof. Treasury debits
+the combined amount from the shared reserve. Treasury Positions delivers one ARGON payment and
+updates the account's collected totals. If payment fails, the account can retry with its cursors and
+earnings intact.
 
-Until Apps initiates Collect, Treasury Positions runs the same call for every account in the first
-block after each frame starts. A failed account can retry independently.
+Collection is manual. A signer can also use `treasuryPositions.collectFor(account)` to collect
+earnings from an account linked to the same operational account into the signer's wallet.

@@ -287,6 +287,7 @@ impl MiningFrameTransitionProvider for TestProvider {
 	}
 }
 impl pallet_treasury_positions::Config for Test {
+	type BurnEventHandler = ();
 	type Balance = Balance;
 	type Currency = Balances;
 	type OwnershipCurrency = Ownership;

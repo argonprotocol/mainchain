@@ -127,6 +127,7 @@ impl Config for Test {
 }
 
 impl pallet_treasury_positions::Config for Test {
+	type BurnEventHandler = ();
 	type OwnershipCurrency = Balances;
 	type BlockRewardAccountsProvider = ();
 	type Balance = Balance;
