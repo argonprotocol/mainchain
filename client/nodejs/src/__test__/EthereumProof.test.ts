@@ -2787,6 +2787,12 @@ it('refreshes an orphaned capture using cached events when historical logs are u
     locators: [{ blockNumber: 10n, logs }],
     latestArgonFinalizedHeader: { blockHash: repeatHex('ff', 32), blockNumber: 20n },
   });
+  const activityBlock = await executionClient.getBlock({ blockNumber: 10n });
+  const getBlock = refreshed.executionClient.getBlock;
+  vi.spyOn(refreshed.executionClient, 'getBlock').mockImplementation(async options => {
+    if (options.blockNumber === 10n) return activityBlock;
+    return getBlock(options);
+  });
   vi.spyOn(refreshed.executionClient, 'getLogs').mockRejectedValue(
     new Error('old logs are unavailable'),
   );
@@ -2836,6 +2842,83 @@ it('refreshes an orphaned capture using cached events when historical logs are u
   ).rejects.toThrow('activity root did not match storage');
   expect(corrupted).toEqual(corruptedBeforeRefresh);
   expect(refreshed.executionClient.getLogs).not.toHaveBeenCalled();
+});
+
+it('refreshes cached receipt coordinates when a gateway event block is replaced', async () => {
+  const gatewayAddress = repeatHex('70', 20);
+  const logs = [1n, 2n].map(nonce =>
+    createTransferToArgonStartedBlockLog({
+      gatewayAddress,
+      txHash: toHex(nonce, { size: 32 }),
+      transactionIndex: Number(nonce - 1n),
+      logIndex: 0,
+      nonce,
+      argonAccountId: repeatHex('22', 32),
+    }),
+  );
+  const original = await createGatewayProofHarness({
+    gatewayAddress,
+    locators: [{ blockNumber: 10n, logs }],
+  });
+  const cache = new Map<bigint, CapturedGatewayActivityStorageProof>();
+  await captureGatewayActivityStorageProofs({
+    executionClient: original.executionClient,
+    executionBlock: await original.executionClient.getBlock({ blockNumber: 10n }),
+    gatewayAddress,
+    locators: original.locators,
+    cache,
+  });
+  const beforeRefresh = structuredClone(cache);
+  const replacementLogs = logs.map(log => ({
+    ...log,
+    transactionIndex: log.transactionIndex + 5,
+    logIndex: log.logIndex + 3,
+  }));
+  const refreshed = await createGatewayProofHarness({
+    gatewayAddress,
+    locators: [{ blockNumber: 10n, logs: replacementLogs }],
+    latestArgonFinalizedHeader: { blockHash: repeatHex('ff', 32), blockNumber: 20n },
+  });
+  const replacement = await createExecutionBlock({
+    number: 10n,
+    timestamp: 999n,
+    stateRoot: original.captureBlock.stateRoot,
+    blockLogs: replacementLogs,
+  });
+  const eventBlockClient = createExecutionClient({ blocks: [replacement] });
+  const getBlock = refreshed.executionClient.getBlock;
+  vi.spyOn(refreshed.executionClient, 'getBlock').mockImplementation(async options => {
+    if (options.blockNumber === 10n) return eventBlockClient.getBlock(options);
+    return getBlock(options);
+  });
+  const readLogs = vi.spyOn(refreshed.executionClient, 'getLogs');
+  readLogs.mockRejectedValueOnce(new Error('replacement logs are unavailable'));
+  const options = {
+    executionClient: refreshed.executionClient,
+    executionBlock: await refreshed.executionClient.getBlock({ blockNumber: 20n }),
+    gatewayAddress,
+    locators: original.locators,
+    cache,
+  };
+  await expect(captureGatewayActivityStorageProofs(options)).rejects.toThrow(
+    'replacement logs are unavailable',
+  );
+  expect(cache).toEqual(beforeRefresh);
+
+  const [capture] = await captureGatewayActivityStorageProofs(options);
+  expect(
+    capture.activities.map(({ blockHash, transactionIndex, logIndex }) => ({
+      blockHash,
+      transactionIndex,
+      logIndex,
+    })),
+  ).toEqual([
+    { blockHash: replacement.hash, transactionIndex: 5, logIndex: 3 },
+    { blockHash: replacement.hash, transactionIndex: 6, logIndex: 3 },
+  ]);
+  expect(cache.get(1n)).toEqual(capture);
+  expect(capture.proof.activityRootSeed).toEqual(beforeRefresh.get(1n)!.proof.activityRootSeed);
+  expect(readLogs).toHaveBeenCalledTimes(2);
 });
 
 it.each(['account', 'slot', 'block'])(

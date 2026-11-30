@@ -211,6 +211,7 @@ impl OperationalAccountsHook<u64, Balance> for MockOperationalAccountsHook {
 }
 
 impl pallet_vaults::Config for Test {
+	type BurnEventHandler = TestBurnEventHandler;
 	type WeightInfo = ();
 	type Currency = Balances;
 	type OwnershipCurrency = Balances;
@@ -456,6 +457,7 @@ impl UnixTime for StaticTickProvider {
 
 parameter_types! { pub const TreasuryPositionsPalletId: PalletId = PalletId(*b"arg/colt"); }
 impl pallet_treasury_positions::Config for Test {
+	type BurnEventHandler = TestBurnEventHandler;
 	type OwnershipCurrency = Balances;
 	type BlockRewardAccountsProvider = ();
 	type Balance = Balance;
@@ -495,4 +497,13 @@ pub fn record_vault_earnings(frame_id: FrameId, amount: Balance) {
 			capital_contributed_by_vault: 50_000,
 		}
 	));
+}
+
+parameter_types! { pub storage BurnedArgons: Balance = 0; }
+
+pub struct TestBurnEventHandler;
+impl argon_primitives::BurnEventHandler<Balance> for TestBurnEventHandler {
+	fn on_argon_burn(amount: &Balance) {
+		BurnedArgons::set(&BurnedArgons::get().saturating_add(*amount));
+	}
 }

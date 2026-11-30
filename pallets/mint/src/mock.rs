@@ -197,6 +197,7 @@ impl pallet_balances::Config<Instance2> for Test {
 }
 parameter_types! { pub const CollectPalletId: PalletId = PalletId(*b"arg/colt"); }
 impl pallet_treasury_positions::Config for Test {
+	type BurnEventHandler = Mint;
 	type Balance = Balance;
 	type Currency = Balances;
 	type OwnershipCurrency = Ownership;

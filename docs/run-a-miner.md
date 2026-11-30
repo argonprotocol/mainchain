@@ -242,8 +242,9 @@ bid. Read `miningSlot.nextFrameId` for the target frame. A `null` target frame s
 auction when the transaction executes; an explicit frame rejects the bid if the auction has changed.
 Pass `null` for `maxHash` for a new fixed-price bid. A hashless replacement of an automatic winner
 retains automatic bidding and sets its maximum to `max(existingMax, newBid)`. Clients returned by
-the Node.js SDK's `getClient()` also support `miningSlot.bid(bid, keys, miningAccountId)`, defaulting
-both trailing arguments to `null`. Plain Polkadot.js clients must supply all five arguments.
+the Node.js SDK's `getClient()` also support `miningSlot.bid(bid, keys, miningAccountId)`,
+defaulting both trailing arguments to `null`. Plain Polkadot.js clients must supply all five
+arguments.
 
 For automatic bidding, the Node.js client's `createMiningBidCommitment` helper accepts `bid`, `max`,
 the target frame, accounts and keys, and returns `maxHash` and a random salt. Keep the maximum and
@@ -257,10 +258,10 @@ B+5**, inclusive. Pass the same explicit frame used to create the original bid's
 frame rejects the reveal with `WrongBidFrame`. The hash must match the original submission. With
 live clearing, public openings compete together at the end of their inclusion block B. A valid
 maximum disclosed in B+2 competes at the end of B+2. The disclosure deadline is B+5. Fixed-price
-bids require no disclosure. A missing, invalid, or unfunded maximum leaves an accepted opening valid.
-Transaction success means the bid or disclosure was queued. Canonical winners and paid prices are
-published in `bidsForNextSlotCohort` after that block; bidder and price-change events describe the
-result.
+bids require no disclosure. A missing, invalid, or unfunded maximum leaves an accepted opening
+valid. Transaction success means the bid or disclosure was queued. Canonical winners and paid prices
+are published in `bidsForNextSlotCohort` after that block; bidder and price-change events describe
+the result.
 
 Amounts are in microgons and must be multiples of 10,000 (0.01 ARGON). Each block clears its maximum
 disclosures before its new public openings. All openings in that block share one entry cutoff after
@@ -280,12 +281,12 @@ funding account. The `null` salt explicitly selects an immediate update; it does
 executes, including any earlier automatic price increases, and use the same 10,000-microgon
 increments. Setting the maximum equal to the paid bid stops further automatic increases immediately.
 
-Updates preserve the paid bid, keys, collateral, and original commitment priority. Raising the
-maximum requires enough available funds to cover the additional amount above the paid bid; lowering
-it remains possible if the wallet has spent its unused headroom. No funds move during an update. The
-new ceiling is used by subsequent auction admission and settlement, including batches already
-pending for other miners. Immediate increases can therefore respond to disclosed competing maxima.
-Updating a fixed-price winner enables automatic bidding at the new ceiling.
+Updates preserve the paid bid, keys, collateral, and original commitment priority. The ceiling can
+exceed the wallet's available balance. At clearing, all miners funded by that wallet share its
+available budget. No funds move during a maximum update. The new ceiling is used by subsequent
+auction admission and settlement, including batches already pending for other miners. Immediate
+increases can therefore respond to disclosed competing maxima. Updating a fixed-price winner enables
+automatic bidding at the new ceiling.
 
 Immediate updates are rejected while that miner has any pending bid or after auction admission
 closes. A supplied salt always selects the original commit/reveal behavior and must match a pending
@@ -295,43 +296,42 @@ commitment; an old reveal cannot update a settled maximum. Initial automatic bid
 To replace an automatic winner's public minimum or keys without a new commitment, submit
 `miningSlot.bid(newMin, keys, miningAccountId, targetFrameId, null)` from the same funding account.
 The new minimum must be at least the current paid price. Its maximum becomes
-`max(existingMax, newMin)`. For a 100-to-200 bid, a new minimum of 150 keeps the maximum at 200.
-A new minimum of 250 raises both values to 250. The bid keeps its automatic status and original
-tie priority in both cases. The replacement requires no maximum disclosure. With live clearing,
-it clears at the end of its inclusion block. Existing fixed-price winners still use
-fixed-price replacements that must exceed their previous maximum. New hashless bids are fixed-price.
+`max(existingMax, newMin)`. For a 100-to-200 bid, a new minimum of 150 keeps the maximum at 200. A
+new minimum of 250 raises both values to 250. The bid keeps its automatic status and original tie
+priority in both cases. The replacement requires no maximum disclosure. With live clearing, it
+clears at the end of its inclusion block. Existing fixed-price winners still use fixed-price
+replacements that must exceed their previous maximum. New hashless bids are fixed-price.
 
-Earlier disclosures in the replacement's clearing block may raise the paid price or evict the
-miner. A hashless automatic replacement is rejected if its minimum has fallen below that paid
-price or the miner is no longer seated. An unfunded replacement preserves a still-winning offer.
-The existing ceiling remains active while the replacement is queued; only the winning price is
-collected, using the funding wallet's shared budget.
+Earlier disclosures in the replacement's clearing block may raise the paid price or evict the miner.
+A hashless automatic replacement is rejected if its minimum has fallen below that paid price or the
+miner is no longer seated. An unfunded replacement preserves a still-winning offer. The existing
+ceiling remains active while the replacement is queued; only the winning price is collected, using
+the funding wallet's shared budget.
 
 A fresh committed `bid` remains available to replace the public amount or keys with a newly
 committed maximum. An accepted committed opening replaces the previous ceiling with its public
-amount until the new maximum is disclosed. An opening below the incumbent's paid price cannot
-reduce that price or replace its current offer; a valid maximum adjustment can still apply when
-disclosed. An incumbent-only adjustment admitted below the entry cutoff cannot reenter after eviction.
+amount until the new maximum is disclosed. An opening below the incumbent's paid price cannot reduce
+that price or replace its current offer; a valid maximum adjustment can still apply when disclosed.
+An incumbent-only adjustment admitted below the entry cutoff cannot reenter after eviction.
 
 Successful immediate changes emit `BidMaxUpdated` without incrementing bid-activity or
 accepted-price statistics. Later automatic price increases are counted normally. Lowering a maximum
 does not refund paid funds; it frees unused headroom for other bids from the same funding account.
 
-The funding account must cover the entire maximum when disclosing it; an existing paid bid counts
-toward replacement funding. The maximum is checked again during that block's clearing. Only the
-winning price is collected, and the full maximum is not held. Automatic bids pay the smallest
-winning price allowed by their public bid and maximum. Accepted prices cannot decrease. Fixed-price
-bids win maximum ties, followed by original submission order. Losing commitments retain collateral
-while a maximum can still be disclosed. Once a disclosure is processed or the deadline expires,
-unused collateral is released. Fixed-price submissions resolve in their inclusion block. Resolved
-commitments allow subsequent submissions and saltless maximum updates without waiting for the
-original deadline. Expiry never replays an applied maximum or removes a winning opening. New
-submissions close before activation, but already queued bids retain their full five-block disclosure
-window, including when random bidding closure occurs.
+Disclosing a maximum sets a price ceiling. At clearing, the wallet can use its spendable balance and
+the bids it has already paid for seats in that auction. Only the winning price is collected.
+Automatic bids pay the smallest winning price allowed by their public bid and maximum. Accepted
+prices cannot decrease. Fixed-price bids win maximum ties, followed by original submission order.
+Losing commitments retain collateral while a maximum can still be disclosed. Once a disclosure is
+processed or the deadline expires, unused collateral is released. Fixed-price submissions resolve in
+their inclusion block. Resolved commitments allow subsequent submissions and saltless maximum
+updates without waiting for the original deadline. Expiry never replays an applied maximum or
+removes a winning opening. New submissions close before activation, but already queued bids retain
+their full five-block disclosure window, including when random bidding closure occurs.
 
 When upgrading from mining-slot storage version 12, the new replacement rule takes effect
-immediately. If you already hold a winning automatic bid in the current auction, you can replace
-its minimum without a new hash as soon as the upgrade lands. That auction keeps its five-block
+immediately. If you already hold a winning automatic bid in the current auction, you can replace its
+minimum without a new hash as soon as the upgrade lands. That auction keeps its five-block
 settlement delay. A replacement included in block B settles at the end of B+5, and bids already
 pending at the upgrade settle on their original schedule. If the chain is upgrading from an earlier
 version that only supported fixed-price bids, the current auction finishes with fixed-price bidding.
@@ -380,9 +380,11 @@ Polkadot.js looking up `BlockRewards -> BlockRewardsByCohort (your cohort)`. The
 floor that started at 0.5 Argons per block and will grow to 5 argons per block over the course of a
 year. _Argonots_ - Argonots per block have been set to low amounts to start and will grow over the
 course of a year to 5 Ownership Tokens per block, then they will decrease by half every 2.1 million
-blocks (blocks are on average every minute). You can view your accumulated Ownership tokens using
-the [Chainstate](https://polkadot.js.org/apps/?rpc=wss://rpc.testnet.argonprotocol.org#/chainstate)
-tab in Polkadot.js and looking up `Ownership -> Accounts (your account)`.
+blocks (blocks are on average every minute). From runtime 162, mining rewards accrue in Treasury
+Positions. Call `treasuryPositions.collect()` from the earning account to transfer the available
+ARGON and Argonots to your wallet. You can view your collected Ownership tokens using the
+[Chainstate](https://polkadot.js.org/apps/?rpc=wss://rpc.testnet.argonprotocol.org#/chainstate) tab
+in Polkadot.js and looking up `Ownership -> Accounts (your account)`.
 ![Polkadot.js - Ownership](images/pjs-ownership.png)
 
 ### 5. Learn other Mining Rules

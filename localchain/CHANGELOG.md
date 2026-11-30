@@ -1,12 +1,15 @@
 # Changelog
 
-## [v1.6.0](https://github.com/argonprotocol/mainchain/compare/v1.5.2...49eebcf05108aa63f262f219a46daf610051fb6c) (2026-11-14)
+## [v1.7.0](https://github.com/argonprotocol/mainchain/compare/v1.6.0...3add5e8975e19bf8c211de93f750cd31655f36f8) (2026-11-30)
+
+## [v1.6.0](https://github.com/argonprotocol/mainchain/compare/v1.5.2...v1.6.0) (2026-11-14)
 
 ### Features
 
-* **account-security:** protect exits with independent signers ([5533e70](https://github.com/argonprotocol/mainchain/commit/5533e70042dfefbfdc511d5a3f650fcb83ad71de))
+* **account-security:** protect exits with independent signers
+([5533e70](https://github.com/argonprotocol/mainchain/commit/5533e70042dfefbfdc511d5a3f650fcb83ad71de))
 
-## [v1.5.2](https://github.com/argonprotocol/mainchain/compare/v1.5.1...70a57c2636a0af43e19776d6115dc6e7a2222b13) (2026-10-15)
+### [v1.5.2](https://github.com/argonprotocol/mainchain/compare/v1.5.1...v1.5.2) (2026-10-15)
 
 ### [v1.5.1](https://github.com/argonprotocol/mainchain/compare/v1.5.0...v1.5.1) (2026-10-15)
 

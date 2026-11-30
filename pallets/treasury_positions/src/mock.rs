@@ -23,6 +23,7 @@ impl pallet_balances::Config for Test {
 	type ExistentialDeposit = ConstU128<10>;
 }
 impl Config for Test {
+	type BurnEventHandler = ();
 	type OwnershipCurrency = Ownership;
 	type BlockRewardAccountsProvider = MockMiningAccounts;
 	type BitcoinPositionProvider = ();

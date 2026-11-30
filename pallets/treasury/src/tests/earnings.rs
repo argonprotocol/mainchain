@@ -1,4 +1,5 @@
 use super::*;
+use crate::mock::BurnedArgons;
 
 #[test]
 fn pool_proofs_fund_once_and_collect_transfers_existing_issuance() {
@@ -358,9 +359,11 @@ fn frame_funding_commits_once_and_failed_collect_preserves_each_owners_backing()
 			assert_eq!(Balances::balance(&BidPoolAccountId::get()), 0);
 			assert_eq!(RewardReserves::<Test>::get().argonot_stakes, 877_704);
 			assert_eq!(CollectTotals::<Test>::get().funded.stake_earnings, 222_296);
+			assert_eq!(BurnedArgons::get(), 566_667);
 			let issuance = Balances::total_issuance();
 			assert_ok!(Treasury::distribute_bid_pool(1));
 			assert_eq!(Balances::total_issuance(), issuance);
+			assert_eq!(BurnedArgons::get(), 566_667);
 			assert_eq!(Balances::balance(&account(2)), 0);
 
 			assert_ok!(TreasuryPositions::collect(origin(3)));
@@ -409,7 +412,7 @@ fn frame_close_initializes_custody_for_a_small_auction_and_preserves_quantity_bo
 		assert_eq!(
 			reserves.marketing +
 				reserves.bitcoin_liquids +
-				300 + reserves.stabilizer_pools +
+				reserves.stabilizer_pools +
 				reserves.liquidity_buys,
 			8_500
 		);
@@ -430,10 +433,13 @@ fn frame_close_initializes_custody_for_a_small_auction_and_preserves_quantity_bo
 }
 
 #[test]
-fn bitcoin_earnings_use_frozen_promises_against_the_target_and_burn_the_unfilled_share() {
-	for (promised, auction, reserve, earned) in
-		[(50, 100, 0, 1_500_000), (200, 100, 0, 3_000_000), (50, 0, 2_000_000, 95_041)]
-	{
+fn bitcoin_earnings_send_unfilled_allocations_to_stabilizer_buys() {
+	for (promised, auction, reserve, earned, burned, buy_budget) in [
+		(0, 100, 0, 0, 100_000_000, 80_000_000),
+		(50, 100, 0, 1_500_000, 98_500_000, 78_500_000),
+		(200, 100, 0, 3_000_000, 97_000_000, 77_000_000),
+		(50, 0, 2_000_000, 95_041, 0, 0),
+	] {
 		new_test_ext().execute_with(|| {
 			CurrentFrameId::set(0);
 			RewardTaperingPolicy::<Test>::mutate(|policy| {
@@ -464,6 +470,8 @@ fn bitcoin_earnings_use_frozen_promises_against_the_target_and_burn_the_unfilled
 				));
 			}
 			assert_ok!(Treasury::distribute_bid_pool(1));
+			assert_eq!(BurnedArgons::get(), burned);
+			assert_eq!(Treasury::available_budget(), buy_budget);
 			assert_eq!(Balances::balance(&account(2)), 0);
 			let issuance = Balances::total_issuance();
 			assert_eq!(
@@ -478,14 +486,10 @@ fn bitcoin_earnings_use_frozen_promises_against_the_target_and_burn_the_unfilled
 			assert_ok!(TreasuryPositions::collect(origin(2)));
 			assert_eq!(Balances::balance(&account(2)), earned);
 			assert_eq!(Balances::total_issuance(), issuance);
-			assert_eq!(
-				PositionsByAccount::<Test>::get(account(2))
-					.unwrap()
-					.earning_positions
-					.bitcoin_liquidity
-					.quantity,
-				0
-			);
+			let remaining_quantity = PositionsByAccount::<Test>::get(account(2))
+				.map(|position| position.earning_positions.bitcoin_liquidity.quantity)
+				.unwrap_or_default();
+			assert_eq!(remaining_quantity, 0);
 		});
 	}
 }
@@ -612,15 +616,17 @@ fn bid_pool_reserves_remain_unissued_when_auction_budgets_are_reserved_or_return
 		assert_eq!(Treasury::available_budget(), 0);
 		assert_eq!(Balances::balance(&BidPoolAccountId::get()), 100 * MICROGONS_PER_ARGON);
 		assert_eq!(Balances::total_issuance(), 300 * MICROGONS_PER_ARGON);
+		assert_eq!(BurnedArgons::get(), 0);
 
 		assert_ok!(Treasury::distribute_bid_pool(1));
 		assert_eq!(Balances::balance(&BidPoolAccountId::get()), 0);
 		assert_eq!(Balances::total_issuance(), 200 * MICROGONS_PER_ARGON);
+		assert_eq!(BurnedArgons::get(), 100 * MICROGONS_PER_ARGON);
 		let reserves = RewardReserves::<Test>::get();
 		assert_eq!(reserves.marketing, 10 * MICROGONS_PER_ARGON);
 		assert_eq!(reserves.bitcoin_liquids, 0);
 		assert_eq!(reserves.stabilizer_pools, 10 * MICROGONS_PER_ARGON);
-		assert_eq!(reserves.liquidity_buys, 77 * MICROGONS_PER_ARGON);
+		assert_eq!(reserves.liquidity_buys, 80 * MICROGONS_PER_ARGON);
 		System::assert_has_event(
 			Event::<Test>::FrameEarningsAllocated {
 				frame_id: 1,
@@ -636,7 +642,7 @@ fn bid_pool_reserves_remain_unissued_when_auction_budgets_are_reserved_or_return
 		);
 
 		assert_ok!(Treasury::reserve_budget(9 * MICROGONS_PER_ARGON));
-		assert_eq!(Treasury::available_budget(), 68 * MICROGONS_PER_ARGON);
+		assert_eq!(Treasury::available_budget(), 71 * MICROGONS_PER_ARGON);
 		assert_eq!(Balances::total_issuance(), 200 * MICROGONS_PER_ARGON);
 		assert_noop!(
 			with_storage_layer(|| -> DispatchResult {
@@ -645,12 +651,12 @@ fn bid_pool_reserves_remain_unissued_when_auction_budgets_are_reserved_or_return
 			}),
 			DispatchError::Other("return failed")
 		);
-		assert_eq!(Treasury::available_budget(), 68 * MICROGONS_PER_ARGON);
+		assert_eq!(Treasury::available_budget(), 71 * MICROGONS_PER_ARGON);
 		assert_ok!(Treasury::return_budget(4_500_000));
-		assert_eq!(Treasury::available_budget(), 72_500_000);
+		assert_eq!(Treasury::available_budget(), 75_500_000);
 		assert_eq!(Balances::balance(&owner), 200 * MICROGONS_PER_ARGON);
 		assert_eq!(Balances::total_issuance(), 200 * MICROGONS_PER_ARGON);
-		assert_noop!(Treasury::reserve_budget(72_500_001), TokenError::FundsUnavailable);
+		assert_noop!(Treasury::reserve_budget(75_500_001), TokenError::FundsUnavailable);
 	});
 }
 
@@ -981,7 +987,6 @@ fn bond_reserve_shares_floor_without_spending_other_allocations() {
 		assert_eq!(reserves.argon_bonds, 0);
 		let reserved = reserves.marketing +
 			reserves.bitcoin_liquids +
-			3 * MICROGONS_PER_ARGON +
 			reserves.stabilizer_pools +
 			reserves.liquidity_buys;
 		assert_eq!(reserved + 5_000_500 + vault_paid, bid_revenue + 500);

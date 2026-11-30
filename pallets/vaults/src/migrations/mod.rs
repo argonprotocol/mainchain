@@ -6,7 +6,7 @@ use argon_primitives::{
 		CollectAmounts, CollectSource, TreasuryPositionProvider, TreasuryPositionProviderWeightInfo,
 	},
 	vault::{SecuritizationScheduleEntry, VaultTerms},
-	VaultId,
+	BurnEventHandler, VaultId,
 };
 use codec::{Decode, Encode};
 use frame_support::{
@@ -155,6 +155,7 @@ impl<T: Config> OnRuntimeUpgrade for CollectMigration<T> {
 			return T::DbWeight::get().reads(1)
 		}
 		let mut accounts = 0u64;
+		let mut expired_accounts = 0u64;
 		let mut retired_entries = 0u64;
 		let result = with_storage_layer(|| -> DispatchResult {
 			T::PositionProvider::prepare_collect()?;
@@ -183,13 +184,15 @@ impl<T: Config> OnRuntimeUpgrade for CollectMigration<T> {
 				// A failed historical expiry could remove a revenue row but leave its backing held.
 				let expired = held.saturating_sub(recorded);
 				if !expired.is_zero() {
-					T::Currency::burn_held(
+					let burned = T::Currency::burn_held(
 						&crate::HoldReason::PendingCollect.into(),
 						account,
 						expired,
 						Precision::Exact,
 						Fortitude::Force,
 					)?;
+					T::BurnEventHandler::on_argon_burn(&burned);
+					expired_accounts.saturating_accrue(1);
 				}
 				if recorded.is_zero() {
 					continue
@@ -231,6 +234,10 @@ impl<T: Config> OnRuntimeUpgrade for CollectMigration<T> {
 			)
 			.saturating_add(PositionWeights::<T>::prepare_collect())
 			.saturating_add(account_weight.saturating_mul(accounts))
+			.saturating_add(T::DbWeight::get().reads_writes(
+				expired_accounts.saturating_mul(2),
+				expired_accounts.saturating_mul(2),
+			))
 	}
 }
 
@@ -291,6 +298,7 @@ mod tests {
 				ExistentialDeposit::get()
 			);
 			assert_eq!(Balances::total_issuance(), issuance);
+			assert_eq!(BurnedArgons::get(), 0);
 
 			RevenuePerFrameByVault::<Test>::mutate(last_vault, |frames| {
 				frames[0].uncollected_revenue = 100;
@@ -301,6 +309,7 @@ mod tests {
 			assert!(!PendingCosignByVaultId::<Test>::contains_key(1));
 			assert!(!OrphanedUtxoAccountsByVaultId::<Test>::contains_key(1, 2));
 			assert_eq!(Balances::total_issuance(), issuance - 25);
+			assert_eq!(BurnedArgons::get(), 25);
 			for account in [1, 2] {
 				assert_eq!(
 					Balances::balance_on_hold(&HoldReason::PendingCollect.into(), &account),
@@ -336,6 +345,7 @@ mod tests {
 			assert_eq!(vault_earnings(1), 0);
 			assert!(RevenuePerFrameByVault::<Test>::get(1).is_empty());
 			assert_eq!(Balances::total_issuance(), issuance - 45);
+			assert_eq!(BurnedArgons::get(), 45);
 		});
 	}
 }

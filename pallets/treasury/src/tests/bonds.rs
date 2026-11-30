@@ -1031,7 +1031,7 @@ fn same_frame_flexibility_changes_preserve_frozen_earning_quantities() {
 		let vault_paid: Balance =
 			LastVaultProfits::get().iter().map(|earnings| earnings.earnings_for_vault).sum();
 		assert!(vault_paid > 0);
-		assert_eq!(Treasury::available_budget(), 77 * MICROGONS_PER_ARGON - vault_paid - 1_500_000);
+		assert_eq!(Treasury::available_budget(), 80 * MICROGONS_PER_ARGON - vault_paid - 1_500_000);
 		assert_eq!(
 			PositionsByAccount::<Test>::get(account(10)).unwrap().collected.bond_earnings,
 			1500000

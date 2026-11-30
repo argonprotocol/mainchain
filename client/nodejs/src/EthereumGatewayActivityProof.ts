@@ -407,18 +407,26 @@ export async function captureGatewayActivityStorageProofs(
     const cached = options.cache?.get(locator.locatorIndex);
     let activities: GatewayActivityLog[];
     if (cached) {
-      // Re-decode saved events and check their root against the freshly proven locator.
-      activities = verifyLocatorActivities(
-        cached.proof.activityLogs.map((log, logIndex) => ({
-          activity: {
-            ...cached.activities[logIndex],
-            ...decodeEthereumGatewayActivityLog(log),
-          },
-          log,
-        })),
-        locator,
-        hashContext,
+      const activityBlock = await executionClient.getBlock({ blockNumber: locator.blockNumber });
+      const cachedBlockIsCanonical = cached.activities.every(
+        activity => activity.blockHash.toLowerCase() === activityBlock.hash?.toLowerCase(),
       );
+      if (cachedBlockIsCanonical) {
+        // Re-decode saved events and check their root against the freshly proven locator.
+        activities = verifyLocatorActivities(
+          cached.proof.activityLogs.map((log, logIndex) => ({
+            activity: {
+              ...cached.activities[logIndex],
+              ...decodeEthereumGatewayActivityLog(log),
+            },
+            log,
+          })),
+          locator,
+          hashContext,
+        );
+      } else {
+        activities = await readAndVerifyLocatorActivities(executionClient, locator, hashContext);
+      }
     } else {
       activities = await readAndVerifyLocatorActivities(executionClient, locator, hashContext);
     }

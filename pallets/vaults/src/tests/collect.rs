@@ -2,6 +2,30 @@ use super::*;
 use frame_support::traits::tokens::Imbalance;
 
 #[test]
+fn collecting_mining_earnings_keeps_an_empty_vault_out_of_the_revenue_index() {
+	new_test_ext().execute_with(|| {
+		for operator in [1, 2] {
+			set_argons(operator, 100_000);
+			assert_ok!(Vaults::create(RuntimeOrigin::signed(operator), default_vault()));
+		}
+		record_vault_earnings(1, 1_000);
+		assert_ok!(TreasuryPositions::mint_mining_reward(&2, CollectSource::MiningEarnings, 100));
+
+		let balance = Balances::free_balance(2);
+		assert_ok!(TreasuryPositions::collect(RuntimeOrigin::signed(2)));
+		assert_eq!(Balances::free_balance(2), balance + 100);
+		assert!(!RevenuePerFrameByVault::<Test>::contains_key(2));
+		assert_eq!(RevenuePerFrameByVaultCount::<Test>::get(), 1);
+
+		CurrentFrameId::set(2);
+		Vaults::on_frame_start(2);
+		assert!(RevenuePerFrameByVault::<Test>::contains_key(1));
+		assert_eq!(RevenuePerFrameByVaultCount::<Test>::get(), 1);
+		assert_eq!(RevenuePerFrameByVault::<Test>::iter_keys().count(), 1);
+	});
+}
+
+#[test]
 fn vaults_can_collect_revenue() {
 	new_test_ext().execute_with(|| {
 		// Go past genesis block so events get deposited
@@ -213,6 +237,7 @@ fn shared_collect_skips_blocked_vault_earnings_and_expires_only_their_backing() 
 		Vaults::on_frame_start(11);
 		assert_eq!(vault_earnings(1), 200);
 		assert_eq!(Balances::total_issuance(), issuance - 100);
+		assert_eq!(BurnedArgons::get(), 100);
 		let totals = pallet_treasury_positions::CollectTotals::<Test>::get();
 		System::assert_has_event(
 			Event::<Test>::VaultRevenueUncollected { vault_id: 1, frame_id: 1, amount: 100 }.into(),
@@ -268,6 +293,7 @@ fn failed_payment_and_expiry_preserve_both_vault_ledgers_for_retry() {
 		CurrentFrameId::set(10);
 		Vaults::on_frame_start(10);
 		assert_eq!(RevenuePerFrameByVault::<Test>::get(1)[0].uncollected_revenue, 100);
+		assert_eq!(BurnedArgons::get(), 0);
 		assert_eq!(vault_earnings(1), 100);
 		assert_eq!(
 			pallet_treasury_positions::CollectTotals::<Test>::get().expired_vault_earnings,
@@ -282,6 +308,7 @@ fn failed_payment_and_expiry_preserve_both_vault_ledgers_for_retry() {
 		assert_eq!(RevenuePerFrameByVaultCount::<Test>::get(), 0);
 		assert_eq!(vault_earnings(1), 0);
 		assert_eq!(Balances::total_issuance(), issuance - 100);
+		assert_eq!(BurnedArgons::get(), 100);
 		assert_eq!(
 			pallet_treasury_positions::CollectTotals::<Test>::get().expired_vault_earnings,
 			100

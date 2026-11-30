@@ -37,6 +37,7 @@ parameter_types! {
 	pub static CirculatingArgon: Balance = 0;
 	pub static CollectClaimFrames: Vec<StabilizerPoolFrameClaim> = Vec::new();
 	pub storage SettledClaimFrame: u64 = 0;
+	pub storage BurnedArgons: Balance = 0;
 }
 
 pub struct MockStabilizerPoolSettlement;
@@ -366,6 +367,13 @@ impl TreasuryVaultProvider for StaticTreasuryVaultProvider {
 	}
 }
 
+pub struct TestBurnEventHandler;
+impl argon_primitives::BurnEventHandler<Balance> for TestBurnEventHandler {
+	fn on_argon_burn(amount: &Balance) {
+		BurnedArgons::set(&BurnedArgons::get().saturating_add(*amount));
+	}
+}
+
 pub struct StaticBitcoinMintedProvider;
 impl BitcoinMintedProvider<Balance> for StaticBitcoinMintedProvider {
 	fn minted_bitcoin_microgons() -> Balance {
@@ -441,6 +449,7 @@ impl MiningFrameProvider for StaticMiningFrameTransitionProvider {
 }
 
 impl pallet_treasury::Config for Test {
+	type BurnEventHandler = TestBurnEventHandler;
 	type PositionProvider = TreasuryPositions;
 	type StabilizerPoolRewardHistoryFrames = ConstU32<13>;
 	type OperationalAccountProvider = MockUpstreamAccounts;
@@ -516,6 +525,7 @@ pub(crate) fn new_test_ext() -> TestState {
 }
 
 impl pallet_treasury_positions::Config for Test {
+	type BurnEventHandler = ();
 	type OwnershipCurrency = Ownership;
 	type BlockRewardAccountsProvider = ();
 	type BitcoinPositionProvider = ();

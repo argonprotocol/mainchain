@@ -362,6 +362,38 @@ mod tests {
 	use super::*;
 
 	#[test]
+	fn expired_vault_earnings_attribute_half_the_burn_to_bitcoin() {
+		use argon_primitives::treasury::{CollectSource, TreasuryPositionProvider};
+		use argon_runtime::{Balances, Runtime, RuntimeGenesisConfig, System, TreasuryPositions};
+		use frame_support::{assert_noop, assert_ok};
+		use polkadot_sdk::{sp_io::TestExternalities, sp_runtime::BuildStorage};
+
+		TestExternalities::new(RuntimeGenesisConfig::default().build_storage().unwrap())
+			.execute_with(|| {
+				System::set_block_number(1);
+				let owner = AccountId::new([20; 32]);
+				let amount = 10 * ARGON;
+				assert_ok!(TreasuryPositions::fund(CollectSource::Vaults, amount));
+				assert_ok!(TreasuryPositions::accrue(&owner, CollectSource::Vaults, amount));
+				let issuance = Balances::total_issuance();
+				let bitcoin_issuance = issuance / 2;
+				pallet_mint::MintedBitcoinMicrogons::<Runtime>::put(bitcoin_issuance);
+
+				assert_ok!(TreasuryPositions::expire_vault_earnings(&owner, amount));
+				assert_eq!(Balances::total_issuance(), issuance - amount);
+				assert_eq!(
+					pallet_mint::MintedBitcoinMicrogons::<Runtime>::get(),
+					bitcoin_issuance - amount / 2
+				);
+				assert_noop!(
+					TreasuryPositions::expire_vault_earnings(&owner, amount),
+					pallet_treasury_positions::Error::<Runtime>::InsufficientVaultEarnings
+				);
+				assert_eq!(pallet_mint::BlockMintAction::<Runtime>::get().1.argon_burned, amount);
+			});
+	}
+
+	#[test]
 	fn mining_auction_settlement_refunds_before_treasury_allocation() {
 		use argon_primitives::treasury::TreasuryPositionProvider;
 		use argon_runtime::{
@@ -396,11 +428,12 @@ mod tests {
 				let pool_account = TreasuryMiningBidPoolAccount::get();
 				assert_ok!(TreasuryPositions::prepare_collect());
 				let initial_issuance = Balances::total_issuance();
+				let initial_bitcoin_issuance = initial_issuance / 4;
+				pallet_mint::MintedBitcoinMicrogons::<Runtime>::put(initial_bitcoin_issuance);
 				let initial_staker_balance = Balances::balance(&staker);
 				let winning_price = 100 * ARGON + MiningSlotBidIncrement::get();
 				let final_pool = 10 * winning_price;
 				let stake_payout = PercentForStakePool::get().mul_floor(final_pool);
-				let bitcoin_burn = PercentForBitcoinLiquidPool::get().mul_floor(final_pool);
 				let marketing_allocation = final_pool / 10;
 				let reserved_from_circulation = final_pool - stake_payout;
 
@@ -532,7 +565,7 @@ mod tests {
 						reserves.bitcoin_liquids +
 						reserves.stabilizer_pools +
 						reserves.liquidity_buys,
-					reserved_from_circulation - bitcoin_burn
+					reserved_from_circulation
 				);
 				assert_eq!(Balances::balance(&staker), initial_staker_balance);
 				assert_ok!(TreasuryPositions::collect(RuntimeOrigin::signed(staker.clone())));
@@ -540,6 +573,19 @@ mod tests {
 				assert_eq!(
 					Balances::total_issuance(),
 					initial_issuance - reserved_from_circulation
+				);
+				let bitcoin_issuance = pallet_mint::MintedBitcoinMicrogons::<Runtime>::get();
+				assert_eq!(
+					bitcoin_issuance,
+					initial_bitcoin_issuance - reserved_from_circulation / 2
+				);
+				assert_eq!(
+					pallet_mint::BlockMintAction::<Runtime>::get().1.argon_burned,
+					reserved_from_circulation
+				);
+				assert_eq!(
+					Balances::total_issuance() - 2 * bitcoin_issuance,
+					initial_issuance - 2 * initial_bitcoin_issuance
 				);
 				assert!(pallet_mining_slot::PendingBids::<Runtime>::iter().next().is_none());
 				assert!(pallet_mining_slot::BidBatches::<Runtime>::iter().next().is_none());

@@ -547,7 +547,7 @@ fn vault_taper_counts_only_reward_eligible_argonot_value() {
 			assert_eq!(reserves.marketing, 100 * MICROGONS_PER_ARGON);
 			assert_eq!(reserves.bitcoin_liquids, 0);
 			assert_eq!(reserves.stabilizer_pools, 100 * MICROGONS_PER_ARGON);
-			assert_eq!(reserves.liquidity_buys, 770 * MICROGONS_PER_ARGON - expected_payout);
+			assert_eq!(reserves.liquidity_buys, 800 * MICROGONS_PER_ARGON - expected_payout);
 		});
 	}
 }
@@ -660,11 +660,10 @@ fn vault_taper_sends_withheld_rewards_to_liquidity_buys() {
 		let paid = LastVaultProfits::get()[0].earnings;
 		let reserves = RewardReserves::<Test>::get();
 		assert_eq!(paid, 2_524_604);
-		assert_eq!(reserves.liquidity_buys, 74_475_396);
+		assert_eq!(reserves.liquidity_buys, 77_475_396);
 		assert_eq!(
 			paid + reserves.marketing +
 				reserves.bitcoin_liquids +
-				3 * MICROGONS_PER_ARGON +
 				reserves.stabilizer_pools +
 				reserves.liquidity_buys,
 			100 * MICROGONS_PER_ARGON

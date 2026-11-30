@@ -119,7 +119,7 @@ impl<T: Config> TreasuryPositionProviderWeightInfo for ProviderWeightAdapter<T> 
 		T::WeightInfo::record_funding()
 	}
 	fn expire_vault_earnings() -> Weight {
-		T::WeightInfo::expire_vault_earnings()
+		T::WeightInfo::expire_vault_earnings().saturating_add(T::DbWeight::get().reads_writes(2, 2))
 	}
 	fn prepare_collect() -> Weight {
 		T::WeightInfo::prepare_collect()
