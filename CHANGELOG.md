@@ -1,76 +1,233 @@
 # Changelog
 
-## [v1.6.0](https://github.com/argonprotocol/mainchain/compare/v1.5.2...49eebcf05108aa63f262f219a46daf610051fb6c) (2026-11-14)
+## [v1.7.0](https://github.com/argonprotocol/mainchain/compare/v1.6.0...3add5e8975e19bf8c211de93f750cd31655f36f8) (2026-11-30)
 
 ### Features
 
-* **stabilizer:** remove inflation uplift from pool sales ([1ea24f0](https://github.com/argonprotocol/mainchain/commit/1ea24f04ec195684d402ea093b8e41d39457cf77))
-* **mining:** clear opening bids and maximum disclosures in their inclusion block ([1678975](https://github.com/argonprotocol/mainchain/commit/167897525ce5f127c92586f91a273f71e94bfd57))
-* **mining:** allow single-call max bid updates with the current bid as the minimum (#692) ([4f5b015](https://github.com/argonprotocol/mainchain/commit/4f5b015ccb0f763b21f870b1a396f86f0f43cb1f)), closes [#692](https://github.com/argonprotocol/mainchain/issues/692)
-* **account-security:** protect exits with independent signers ([5533e70](https://github.com/argonprotocol/mainchain/commit/5533e70042dfefbfdc511d5a3f650fcb83ad71de))
-* repay liquids through stabilizer buys ([0d3501f](https://github.com/argonprotocol/mainchain/commit/0d3501fcdd9a4309a4ec5390321d8dd402249a68))
-* support local Uniswap fixtures and file oracle prices (#680) ([b031c54](https://github.com/argonprotocol/mainchain/commit/b031c548e4c86191150ccef8fc54054e6fffc319)), closes [#680](https://github.com/argonprotocol/mainchain/issues/680)
-* **ethereum:** support Gloas light-client updates ([7015cef](https://github.com/argonprotocol/mainchain/commit/7015cef9028a31690b98ba276bbea7d650cf0fe5))
-* **stabilizer:** add frame valuation and secure gateway syncing ([26a3645](https://github.com/argonprotocol/mainchain/commit/26a364598997981fbc986a8b68f5dec9724ac36e))
-* **ethereum:** add Uniswap purchase syncing ([904e8f1](https://github.com/argonprotocol/mainchain/commit/904e8f180f3f8918fb287c243e181fcc3fa2f21a))
-* **stabilizer:** reward liquidity purchases through auctions ([0183885](https://github.com/argonprotocol/mainchain/commit/0183885e9146f892135f8abf27515f770760c91f))
-* **stabilization:** add Uniswap v4 position checkpoints ([9601a93](https://github.com/argonprotocol/mainchain/commit/9601a93c262aa5a7bd8c2596b4fad4f59dd85cfb))
-* add purchase reward auction flows ([c9e832a](https://github.com/argonprotocol/mainchain/commit/c9e832a30b068d5d35051b19193ffd1d462aaf05))
-* **oracle:** support combined Uniswap v3 and v4 sources ([9776b9d](https://github.com/argonprotocol/mainchain/commit/9776b9dbcaa2fa24f184f1a542e3ca308a163a3f))
-* Preserve legacy bid rules and test auction lifecycles and treasury payouts ([a4f2287](https://github.com/argonprotocol/mainchain/commit/a4f22879354e601a0033dda2193c6ee93d57995c))
+* **mining-slot:** preserve or raise automatic bid maxima on hashless
+replacement
+([658849f](https://github.com/argonprotocol/mainchain/commit/658849ff3573c80d4ce45ec0bde2f12ed80e3d9b))
+* collect mining rewards through treasury positions
+([d2109f7](https://github.com/argonprotocol/mainchain/commit/d2109f79a59efc745ab6a0c74f2557572c2a95e4))
+* add manual earnings collection
+([3f634d8](https://github.com/argonprotocol/mainchain/commit/3f634d843211ed07fc1e70e3c29255dd7773ea6a))
+* preserve stabilizer enrollment across NFT rollovers
+([5441d65](https://github.com/argonprotocol/mainchain/commit/5441d65a4970ed9e2d1a6d395eb48f7e5831dfeb))
+* **treasury:** configure Argonot rewards and use nominal upstream targets
+([89c2a6b](https://github.com/argonprotocol/mainchain/commit/89c2a6bdf515b5d94f65d77ba953f794314e99db))
+* **stabilizer-pools:** finalize account reward collection
+([899638a](https://github.com/argonprotocol/mainchain/commit/899638a5d7d8ffcacb079fb073e1add727e12262))
+* **treasury-positions:** accrue stabilizer rewards
+([922e50a](https://github.com/argonprotocol/mainchain/commit/922e50a48a54e097c2c08846c91c80c6a9ff5d88))
+* **stabilizer-pools:** submit proof-backed claims
+([efaf883](https://github.com/argonprotocol/mainchain/commit/efaf883e001132828ad2d805a1754daa741dfa5e))
+* **stabilizer-pools:** finalize frame participation
+([dcb963f](https://github.com/argonprotocol/mainchain/commit/dcb963f1d9663f60bc6444e1718c63ba4dd90507))
+* **stabilizer-pools:** track registered range liquidity
+([fd4f1b2](https://github.com/argonprotocol/mainchain/commit/fd4f1b28f9140a6fdde360dcef7ab643b7140eff))
+* **stabilizer-pools:** retain attributed frame prices
+([5d363bc](https://github.com/argonprotocol/mainchain/commit/5d363bcbe8d30e88ec59a6a6e7ea525f11035064))
+* **stabilizer-pools:** sample a frame price
+([f6682df](https://github.com/argonprotocol/mainchain/commit/f6682dffae4789bdfca16c67c51dbe831f9b778b))
+* **stabilizer-pools:** configure the reward price band
+([174a06d](https://github.com/argonprotocol/mainchain/commit/174a06d84330be4e42fb5d6460959bdd9da8e3bf))
+* **stabilizer-pools:** value shared liquidity ranges
+([8f1bc9b](https://github.com/argonprotocol/mainchain/commit/8f1bc9bc1a1ba8d3bbbffe4a3a4eda8f7b5e0680))
+* **treasury:** configure stabilizer circulation reference
+([d321633](https://github.com/argonprotocol/mainchain/commit/d3216338a132c39bcae1370bc99dc9b3f9885cce))
+* **treasury:** fund stabilizer pool rewards
+([949a4ef](https://github.com/argonprotocol/mainchain/commit/949a4efad3efa9a99e93b228714a48fd68115be8))
+* **treasury:** taper rewards and fund reserve budgets
+([40d117a](https://github.com/argonprotocol/mainchain/commit/40d117a7cef602f6f48e98b91a700f2c33fa01de))
 
 ### Fixes
 
-* **build:** resolve type-generation templates correctly on Windows.
-* **ci:** update runtime council approval fixture ([2013381](https://github.com/argonprotocol/mainchain/commit/2013381a93c971b88288d386ada04847f1012de7))
-* **stabilizer:** retain the best Liquid repayment deal ([59e2163](https://github.com/argonprotocol/mainchain/commit/59e21634a4371c01c99ce1b806a69fb7c3ea0447))
-* **mining:** benchmark full-cohort auction cleanup and regenerate runtime weights ([d16610a](https://github.com/argonprotocol/mainchain/commit/d16610ab037512883f7432068bc03cea6a7118bc))
-* **testing:** use USDC v2 permits in purchase fixtures ([e3c0f4a](https://github.com/argonprotocol/mainchain/commit/e3c0f4af1e91954922f2abe26b8231c70520d74a))
-* **account-security:** reconcile main and refresh metadata ([3668562](https://github.com/argonprotocol/mainchain/commit/36685620281c4344889c31fe727e70734224ba96))
-* **client:** handle empty bytes in EVM purchase hash test (#691) ([c911d61](https://github.com/argonprotocol/mainchain/commit/c911d613cca38642d0fa034b37dcbb1c88ba0dfd)), closes [#691](https://github.com/argonprotocol/mainchain/issues/691)
-* **crosschain-transfer:** preserve outstanding transfer quotes ([83c3c92](https://github.com/argonprotocol/mainchain/commit/83c3c92381641e8b0fb6700ec8e2f37000fe9b1d))
-* **operational-accounts:** bind proofs to complete registrations (#688) ([2effa30](https://github.com/argonprotocol/mainchain/commit/2effa30c99f14631be8a84f1e648a2325593b843)), closes [#688](https://github.com/argonprotocol/mainchain/issues/688)
-* **ethereum:** allow authenticated beacon catch-up (#687) ([247195a](https://github.com/argonprotocol/mainchain/commit/247195a55ee8a90f2d0e4ffb2cd79a80b7555e60)), closes [#687](https://github.com/argonprotocol/mainchain/issues/687)
-* **stabilizer:** authorize liquid repayment senders ([8190a3a](https://github.com/argonprotocol/mainchain/commit/8190a3a3065095521b51435a8d3d42cf16c92cc4))
-* **randomx:** speed up repeated proof verification (#686) ([862caf8](https://github.com/argonprotocol/mainchain/commit/862caf8c79b180ca718980cd0f5950248deb87a9)), closes [#686](https://github.com/argonprotocol/mainchain/issues/686)
-* **ethereum:** decode exact receipt trie envelopes ([eec7338](https://github.com/argonprotocol/mainchain/commit/eec733880583ac099cebe78ca6d016d9044104eb))
-* **sdk:** report unbridgeable beacon sync gaps (#684) ([c44b750](https://github.com/argonprotocol/mainchain/commit/c44b75066fa6d64f6af0468449f6148cce4d672f)), closes [#684](https://github.com/argonprotocol/mainchain/issues/684)
-* **ci:** prepare scan archives for the selected platform (#682) ([5634c98](https://github.com/argonprotocol/mainchain/commit/5634c98009b10bbda8f6bf4ca3b258ff2b024b8f)), closes [#682](https://github.com/argonprotocol/mainchain/issues/682)
-* **stabilizer:** enforce reward auction inclusion cutoff ([b3ac85c](https://github.com/argonprotocol/mainchain/commit/b3ac85c4924fe8b29854fd85363cd98b695d55bb))
-* **ci:** check main-build images for vulnerabilities (#681) ([5a6c09a](https://github.com/argonprotocol/mainchain/commit/5a6c09acfe2b4323a4dd23dd68d1d319a01e150b)), closes [#681](https://github.com/argonprotocol/mainchain/issues/681)
-* **runtime:** restore spec version 161 and regenerate metadata ([a3d2e45](https://github.com/argonprotocol/mainchain/commit/a3d2e458a5c091b67bba6e8ec04c7ecb168c799f))
-* **npm:** restore publishing and exclude test fixtures ([546f682](https://github.com/argonprotocol/mainchain/commit/546f6824724b627799162e80f0c86408336fc1cc))
-* **deps:** harden Ethereum proofs and integer shifts ([bab9d59](https://github.com/argonprotocol/mainchain/commit/bab9d59e3b3d622088fa91f9dafa0f8c4fdee656))
-* **ci:** stabilize verification and enable Slither ([20e4ee3](https://github.com/argonprotocol/mainchain/commit/20e4ee30524522411d1c6a6f8a1c6633895b9683))
-* **e2e:** initialize optional stabilizer pool price ([c483bcd](https://github.com/argonprotocol/mainchain/commit/c483bcd23a3c4ac17bc4e188fa963b508b163900))
-* **ci:** install fuzz tools with stable Rust ([0dea26b](https://github.com/argonprotocol/mainchain/commit/0dea26b4be0291211d43600bfbea6f7c960aaceb))
-* **price-index:** keep fixed-size generated calls inline ([8294b07](https://github.com/argonprotocol/mainchain/commit/8294b07a656fe08bfa202ea1c05fb0eb44eb3da6))
-* **treasury:** align vault reward allocations ([83203ee](https://github.com/argonprotocol/mainchain/commit/83203ee59a7bf30160be570591fcd7e84812ad7c))
-* **stabilizer:** align pool naming and CI integration ([80be216](https://github.com/argonprotocol/mainchain/commit/80be21601219e9fa8ec08ee10cd706674ed96e10))
-* **testing:** prevent macOS startup hangs and data collisions ([fe1c617](https://github.com/argonprotocol/mainchain/commit/fe1c6172ebc8aaed947149202b234d3de4bb8171))
-* **sdk:** leave bid compatibility to applications ([406455e](https://github.com/argonprotocol/mainchain/commit/406455e3e3429191cb523ca477fa04411834eaa2))
-* **sdk:** keep general clients native ([92a628a](https://github.com/argonprotocol/mainchain/commit/92a628a7031475576b6eb9c17cc388291154c453))
-* Fix E2E miner registration to wait for open auctions and safely retry cutoff races ([f6edb73](https://github.com/argonprotocol/mainchain/commit/f6edb73079f43c669c57465b991aa49f84234fbe))
-* Fix legacy auction bid admission during the activation block ([8c6e794](https://github.com/argonprotocol/mainchain/commit/8c6e794e6d0353d13053712785eb3a996d4c9a2a))
-* dropped runtime spec from 163 to 161 ([9affb25](https://github.com/argonprotocol/mainchain/commit/9affb2519985a16485d20df76d9740142da8cf25))
-* **treasury:** reward vault Bitcoin and bonds by network share ([df421fa](https://github.com/argonprotocol/mainchain/commit/df421fab306b3c6ae6cd4243484f32531cfc3dba))
-* **ci:** scope try-runtime secrets to explicit references ([0d9caab](https://github.com/argonprotocol/mainchain/commit/0d9caab6d2086d947e32a8be6af6581e633ef43b))
-* **mining:** bind reveals to frames, use a five-block window, correct bid statistics, refresh bindings and weights ([8f9eacc](https://github.com/argonprotocol/mainchain/commit/8f9eacc9a82bf09e02f549627a2c4e773bbad6a9))
-* **bitcoin:** finalize guarantee accounting and expiry ([4e335dd](https://github.com/argonprotocol/mainchain/commit/4e335dd50fb1ba82e36b62c361ff28d0515f08a1))
-* **bitcoin:** preserve independent liquid guarantees ([dbfe101](https://github.com/argonprotocol/mainchain/commit/dbfe10183e14f6bad367deb740b8062b087efa34))
-* **ci:** run tests with bounded parallelism ([5e69c9d](https://github.com/argonprotocol/mainchain/commit/5e69c9df6abf550311226d6e9c2f75af9bb281c3))
-* **runtime:** restore dependency for fee-control tests ([29ca489](https://github.com/argonprotocol/mainchain/commit/29ca489d9a89edd47c342c544a1aaeacf694ee17))
-* **treasury:** backfill only flexible bond holder earnings ([bc95c53](https://github.com/argonprotocol/mainchain/commit/bc95c532a259ecec96decda1886f206c1cfd5635))
-* **ci:** reduce RandomX startup load in tests ([a41b98e](https://github.com/argonprotocol/mainchain/commit/a41b98e5d18286b09f228d89a44ae6ad9d25187b))
+* **client:** refresh receipt coordinates after event block reorgs
+([3add5e8](https://github.com/argonprotocol/mainchain/commit/3add5e8975e19bf8c211de93f750cd31655f36f8))
+* **rewards:** correct burn attribution and stabilizer buy funding
+([8e1182d](https://github.com/argonprotocol/mainchain/commit/8e1182d309c6a772303d4c31abdcc16292087b78))
+* **treasury:** restore default-feature test builds (#717)
+([5fd40a5](https://github.com/argonprotocol/mainchain/commit/5fd40a5ae99df662dfb5e448cfdae11a254821ce)),
+closes [#717](https://github.com/argonprotocol/mainchain/issues/717)
+* **oracle:** retry transient Ethereum RPC failures (#716)
+([cc2a2d9](https://github.com/argonprotocol/mainchain/commit/cc2a2d94b006cf14c98043de6ea250bb92d9a3b7)),
+closes [#716](https://github.com/argonprotocol/mainchain/issues/716)
+* satisfy Clippy in Bitcoin download setup
+([372c4d8](https://github.com/argonprotocol/mainchain/commit/372c4d8405a0d0f6183109288bdeb715fafd3231))
+* update vulnerable dependencies and Bitcoin test binary
+([27e6c25](https://github.com/argonprotocol/mainchain/commit/27e6c259886356993bef956fa3539327538fa26c))
+* fund vote-mining test bids from collected rewards (#712)
+([0f1257c](https://github.com/argonprotocol/mainchain/commit/0f1257cf68d1732cb2f7337baec7aa2b4d16f292)),
+closes [#712](https://github.com/argonprotocol/mainchain/issues/712)
+* **mining-slot:** use a cohort type alias to satisfy Clippy
+([a4e8730](https://github.com/argonprotocol/mainchain/commit/a4e8730a6efb289adc2a32c24966049df89a9170))
+* collect rewards before funding bitcoin test vaults
+([78b0052](https://github.com/argonprotocol/mainchain/commit/78b00525af5a067461479358f6a0cbd7edec8c01))
+* **mining-slot:** rank winners and publish final bidder positions
+([5c41bdd](https://github.com/argonprotocol/mainchain/commit/5c41bdd0a88f8048432990eab50c04844f039351))
+* make position unpublishing free and deduplicate reports
+([2cba99b](https://github.com/argonprotocol/mainchain/commit/2cba99b37597252c44d00eea9b006238281d0d96))
+* skip upstream rewards when support minimums lapse
+([610e255](https://github.com/argonprotocol/mainchain/commit/610e2555447034ab47cbac31c773909a4aeb9d25))
+* configure mint provider in bitcoin lock tests
+([77b31c5](https://github.com/argonprotocol/mainchain/commit/77b31c575437141066fbfaff2e9e4a50c63db030))
+* reconcile expired vault holds during collect migration
+([8f1b009](https://github.com/argonprotocol/mainchain/commit/8f1b0095eaa3fb58d745c0eb209416df39e6a790))
+* derive vault payout frame from locked capital
+([f1878f4](https://github.com/argonprotocol/mainchain/commit/f1878f4783c3947efaede895aa496f385199de27))
+* Update Bitcoin Docker image to Debian Bookworm slim
+([c1fb932](https://github.com/argonprotocol/mainchain/commit/c1fb932c6dbe74b64a872d41944f9503a83b15df))
+* **ethereum:** verify deployments with minimal source bundles (#703)
+([270525d](https://github.com/argonprotocol/mainchain/commit/270525da6910c0b32db334515bbda66def3ce60f)),
+closes [#703](https://github.com/argonprotocol/mainchain/issues/703)
+* **client:** refresh gateway proofs without historical logs (#700)
+([0331b72](https://github.com/argonprotocol/mainchain/commit/0331b7288ef28ed316ba48e807d87b409c399288)),
+closes [#700](https://github.com/argonprotocol/mainchain/issues/700)
+* **ethereum:** preserve RLP bytes in beacon proofs (#702)
+([77f477a](https://github.com/argonprotocol/mainchain/commit/77f477a7dab575417e024ffeb686b7adc944eac7)),
+closes [#702](https://github.com/argonprotocol/mainchain/issues/702)
+* **ci:** correct solochain upgrade proposal hashes (#701)
+([e588a9b](https://github.com/argonprotocol/mainchain/commit/e588a9bd91e5baa1ee3b98feed5c11c298db929f)),
+closes [#701](https://github.com/argonprotocol/mainchain/issues/701)
 
-## [v1.5.2](https://github.com/argonprotocol/mainchain/compare/v1.5.1...70a57c2636a0af43e19776d6115dc6e7a2222b13) (2026-10-15)
+## [v1.6.0](https://github.com/argonprotocol/mainchain/compare/v1.5.2...v1.6.0) (2026-11-14)
 
 ### Features
+
+* **stabilizer:** remove inflation uplift from pool sales
+([1ea24f0](https://github.com/argonprotocol/mainchain/commit/1ea24f04ec195684d402ea093b8e41d39457cf77))
+* **mining:** clear opening bids and maximum disclosures in their inclusion
+block
+([1678975](https://github.com/argonprotocol/mainchain/commit/167897525ce5f127c92586f91a273f71e94bfd57))
+* **account-security:** protect exits with independent signers
+([5533e70](https://github.com/argonprotocol/mainchain/commit/5533e70042dfefbfdc511d5a3f650fcb83ad71de))
+* **mining:** allow single-call max bid updates with the current bid as the
+minimum (#692)
+([4f5b015](https://github.com/argonprotocol/mainchain/commit/4f5b015ccb0f763b21f870b1a396f86f0f43cb1f)),
+closes [#692](https://github.com/argonprotocol/mainchain/issues/692)
+* repay liquids through stabilizer buys
+([0d3501f](https://github.com/argonprotocol/mainchain/commit/0d3501fcdd9a4309a4ec5390321d8dd402249a68))
+* support local Uniswap fixtures and file oracle prices (#680)
+([b031c54](https://github.com/argonprotocol/mainchain/commit/b031c548e4c86191150ccef8fc54054e6fffc319)),
+closes [#680](https://github.com/argonprotocol/mainchain/issues/680)
+* **stabilizer:** add frame valuation and secure gateway syncing
+([26a3645](https://github.com/argonprotocol/mainchain/commit/26a364598997981fbc986a8b68f5dec9724ac36e))
+* **stabilization:** add Uniswap v4 position checkpoints
+([9601a93](https://github.com/argonprotocol/mainchain/commit/9601a93c262aa5a7bd8c2596b4fad4f59dd85cfb))
+* **ethereum:** support Gloas light-client updates
+([7015cef](https://github.com/argonprotocol/mainchain/commit/7015cef9028a31690b98ba276bbea7d650cf0fe5))
+* **stabilizer:** reward liquidity purchases through auctions
+([0183885](https://github.com/argonprotocol/mainchain/commit/0183885e9146f892135f8abf27515f770760c91f))
+* **ethereum:** add Uniswap purchase syncing
+([904e8f1](https://github.com/argonprotocol/mainchain/commit/904e8f180f3f8918fb287c243e181fcc3fa2f21a))
+* add purchase reward auction flows
+([c9e832a](https://github.com/argonprotocol/mainchain/commit/c9e832a30b068d5d35051b19193ffd1d462aaf05))
+* Preserve legacy bid rules and test auction lifecycles and treasury payouts
+([a4f2287](https://github.com/argonprotocol/mainchain/commit/a4f22879354e601a0033dda2193c6ee93d57995c))
+* **oracle:** support combined Uniswap v3 and v4 sources
+([9776b9d](https://github.com/argonprotocol/mainchain/commit/9776b9dbcaa2fa24f184f1a542e3ca308a163a3f))
+
+### Fixes
+
+* **ci:** update runtime council approval fixture
+([2013381](https://github.com/argonprotocol/mainchain/commit/2013381a93c971b88288d386ada04847f1012de7))
+* **stabilizer:** retain the best Liquid repayment deal
+([59e2163](https://github.com/argonprotocol/mainchain/commit/59e21634a4371c01c99ce1b806a69fb7c3ea0447))
+* **mining:** benchmark full-cohort auction cleanup and regenerate runtime
+weights
+([d16610a](https://github.com/argonprotocol/mainchain/commit/d16610ab037512883f7432068bc03cea6a7118bc))
+* **testing:** use USDC v2 permits in purchase fixtures
+([e3c0f4a](https://github.com/argonprotocol/mainchain/commit/e3c0f4af1e91954922f2abe26b8231c70520d74a))
+* **account-security:** reconcile main and refresh metadata
+([3668562](https://github.com/argonprotocol/mainchain/commit/36685620281c4344889c31fe727e70734224ba96))
+* **client:** handle empty bytes in EVM purchase hash test (#691)
+([c911d61](https://github.com/argonprotocol/mainchain/commit/c911d613cca38642d0fa034b37dcbb1c88ba0dfd)),
+closes [#691](https://github.com/argonprotocol/mainchain/issues/691)
+* **crosschain-transfer:** preserve outstanding transfer quotes
+([83c3c92](https://github.com/argonprotocol/mainchain/commit/83c3c92381641e8b0fb6700ec8e2f37000fe9b1d))
+* **operational-accounts:** bind proofs to complete registrations (#688)
+([2effa30](https://github.com/argonprotocol/mainchain/commit/2effa30c99f14631be8a84f1e648a2325593b843)),
+closes [#688](https://github.com/argonprotocol/mainchain/issues/688)
+* **stabilizer:** authorize liquid repayment senders
+([8190a3a](https://github.com/argonprotocol/mainchain/commit/8190a3a3065095521b51435a8d3d42cf16c92cc4))
+* **ethereum:** allow authenticated beacon catch-up (#687)
+([247195a](https://github.com/argonprotocol/mainchain/commit/247195a55ee8a90f2d0e4ffb2cd79a80b7555e60)),
+closes [#687](https://github.com/argonprotocol/mainchain/issues/687)
+* **randomx:** speed up repeated proof verification (#686)
+([862caf8](https://github.com/argonprotocol/mainchain/commit/862caf8c79b180ca718980cd0f5950248deb87a9)),
+closes [#686](https://github.com/argonprotocol/mainchain/issues/686)
+* **ethereum:** decode exact receipt trie envelopes
+([eec7338](https://github.com/argonprotocol/mainchain/commit/eec733880583ac099cebe78ca6d016d9044104eb))
+* **sdk:** report unbridgeable beacon sync gaps (#684)
+([c44b750](https://github.com/argonprotocol/mainchain/commit/c44b75066fa6d64f6af0468449f6148cce4d672f)),
+closes [#684](https://github.com/argonprotocol/mainchain/issues/684)
+* **stabilizer:** enforce reward auction inclusion cutoff
+([b3ac85c](https://github.com/argonprotocol/mainchain/commit/b3ac85c4924fe8b29854fd85363cd98b695d55bb))
+* **ci:** prepare scan archives for the selected platform (#682)
+([5634c98](https://github.com/argonprotocol/mainchain/commit/5634c98009b10bbda8f6bf4ca3b258ff2b024b8f)),
+closes [#682](https://github.com/argonprotocol/mainchain/issues/682)
+* **ci:** check main-build images for vulnerabilities (#681)
+([5a6c09a](https://github.com/argonprotocol/mainchain/commit/5a6c09acfe2b4323a4dd23dd68d1d319a01e150b)),
+closes [#681](https://github.com/argonprotocol/mainchain/issues/681)
+* **npm:** restore publishing and exclude test fixtures
+([546f682](https://github.com/argonprotocol/mainchain/commit/546f6824724b627799162e80f0c86408336fc1cc))
+* **runtime:** restore spec version 161 and regenerate metadata
+([a3d2e45](https://github.com/argonprotocol/mainchain/commit/a3d2e458a5c091b67bba6e8ec04c7ecb168c799f))
+* **deps:** harden Ethereum proofs and integer shifts
+([bab9d59](https://github.com/argonprotocol/mainchain/commit/bab9d59e3b3d622088fa91f9dafa0f8c4fdee656))
+* **ci:** stabilize verification and enable Slither
+([20e4ee3](https://github.com/argonprotocol/mainchain/commit/20e4ee30524522411d1c6a6f8a1c6633895b9683))
+* **ci:** install fuzz tools with stable Rust
+([0dea26b](https://github.com/argonprotocol/mainchain/commit/0dea26b4be0291211d43600bfbea6f7c960aaceb))
+* **e2e:** initialize optional stabilizer pool price
+([c483bcd](https://github.com/argonprotocol/mainchain/commit/c483bcd23a3c4ac17bc4e188fa963b508b163900))
+* **price-index:** keep fixed-size generated calls inline
+([8294b07](https://github.com/argonprotocol/mainchain/commit/8294b07a656fe08bfa202ea1c05fb0eb44eb3da6))
+* **stabilizer:** align pool naming and CI integration
+([80be216](https://github.com/argonprotocol/mainchain/commit/80be21601219e9fa8ec08ee10cd706674ed96e10))
+* **treasury:** align vault reward allocations
+([83203ee](https://github.com/argonprotocol/mainchain/commit/83203ee59a7bf30160be570591fcd7e84812ad7c))
+* **testing:** prevent macOS startup hangs and data collisions
+([fe1c617](https://github.com/argonprotocol/mainchain/commit/fe1c6172ebc8aaed947149202b234d3de4bb8171))
+* **sdk:** leave bid compatibility to applications
+([406455e](https://github.com/argonprotocol/mainchain/commit/406455e3e3429191cb523ca477fa04411834eaa2))
+* **sdk:** keep general clients native
+([92a628a](https://github.com/argonprotocol/mainchain/commit/92a628a7031475576b6eb9c17cc388291154c453))
+* Fix E2E miner registration to wait for open auctions and safely retry cutoff
+races
+([f6edb73](https://github.com/argonprotocol/mainchain/commit/f6edb73079f43c669c57465b991aa49f84234fbe))
+* Fix legacy auction bid admission during the activation block
+([8c6e794](https://github.com/argonprotocol/mainchain/commit/8c6e794e6d0353d13053712785eb3a996d4c9a2a))
+* dropped runtime spec from 163 to 161
+([9affb25](https://github.com/argonprotocol/mainchain/commit/9affb2519985a16485d20df76d9740142da8cf25))
+* **mining:** bind reveals to frames, use a five-block window, correct bid
+statistics, refresh bindings and weights
+([8f9eacc](https://github.com/argonprotocol/mainchain/commit/8f9eacc9a82bf09e02f549627a2c4e773bbad6a9))
+* **ci:** scope try-runtime secrets to explicit references
+([0d9caab](https://github.com/argonprotocol/mainchain/commit/0d9caab6d2086d947e32a8be6af6581e633ef43b))
+* **bitcoin:** finalize guarantee accounting and expiry
+([4e335dd](https://github.com/argonprotocol/mainchain/commit/4e335dd50fb1ba82e36b62c361ff28d0515f08a1))
+* **bitcoin:** preserve independent liquid guarantees
+([dbfe101](https://github.com/argonprotocol/mainchain/commit/dbfe10183e14f6bad367deb740b8062b087efa34))
+* **treasury:** reward vault Bitcoin and bonds by network share
+([df421fa](https://github.com/argonprotocol/mainchain/commit/df421fab306b3c6ae6cd4243484f32531cfc3dba))
+* **treasury:** backfill only flexible bond holder earnings
+([bc95c53](https://github.com/argonprotocol/mainchain/commit/bc95c532a259ecec96decda1886f206c1cfd5635))
+* **ci:** run tests with bounded parallelism
+([5e69c9d](https://github.com/argonprotocol/mainchain/commit/5e69c9df6abf550311226d6e9c2f75af9bb281c3))
+* **ci:** reduce RandomX startup load in tests
+([a41b98e](https://github.com/argonprotocol/mainchain/commit/a41b98e5d18286b09f228d89a44ae6ad9d25187b))
+* **runtime:** restore dependency for fee-control tests
+([29ca489](https://github.com/argonprotocol/mainchain/commit/29ca489d9a89edd47c342c544a1aaeacf694ee17))
+
+### [v1.5.2](https://github.com/argonprotocol/mainchain/compare/v1.5.1...v1.5.2) (2026-10-15)
+
+#### Features
 
 * **treasury:** make upstream reward participation configurable
 ([832ea90](https://github.com/argonprotocol/mainchain/commit/832ea90c326c514d2148cec39bdcbc1f58ab454f))
 
-### Fixes
+#### Fixes
 
 * **treasury:** start upstream participation factor at five percent
 ([4e76bb3](https://github.com/argonprotocol/mainchain/commit/4e76bb3a07ed6229ffffad51c8506601705482d0))
