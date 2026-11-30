@@ -428,6 +428,7 @@ mod tests {
 				TreasuryMigration::on_runtime_upgrade();
 				if lot_count == 10 {
 					assert_eq!(crate::EncumberedBondLotsByAccount::<Test>::get(&owner).len(), 10);
+					#[cfg(feature = "try-runtime")]
 					assert_ok!(Treasury::try_state(1));
 				} else {
 					assert_eq!(crate::EncumberedBondLotsByAccount::<Test>::get(&owner).len(), 1);
@@ -436,6 +437,7 @@ mod tests {
 							.reserved_microgons,
 						MICROGONS_PER_ARGON / 2
 					);
+					#[cfg(feature = "try-runtime")]
 					assert_ok!(Treasury::try_state(1));
 					assert_noop!(
 						Treasury::liquidate_bond_lot(origin(2), 0),
@@ -451,6 +453,7 @@ mod tests {
 						MICROGONS_PER_ARGON / 2,
 						Some(&[id])
 					));
+					#[cfg(feature = "try-runtime")]
 					assert_ok!(Treasury::try_state(2));
 				}
 				TreasuryMigration::on_runtime_upgrade();
@@ -461,6 +464,7 @@ mod tests {
 				let issuance = Balances::total_issuance();
 				for block in 3..=4 {
 					Treasury::on_initialize(block);
+					#[cfg(feature = "try-runtime")]
 					assert_ok!(Treasury::try_state(block));
 				}
 				assert!(!PendingBondCollateralByAccount::<Test>::contains_key(&owner));

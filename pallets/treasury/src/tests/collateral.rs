@@ -362,10 +362,12 @@ fn ten_reserved_lots_can_be_topped_up_and_fully_burned() {
 		assert!(!PendingBondCollateralByAccount::<Test>::contains_key(&owner));
 		assert_eq!(Treasury::encumbered_bond_microgons(&owner), 0);
 		assert_eq!(BondLotIdsByAccount::<Test>::iter_prefix(&owner).count(), 1);
+		#[cfg(feature = "try-runtime")]
 		assert_ok!(Treasury::try_state(1));
 		Treasury::on_initialize(System::block_number() + 2);
 		assert!(!PendingBondCollateralByAccount::<Test>::contains_key(&owner));
 		assert_eq!(Treasury::encumbered_bond_microgons(&owner), 0);
+		#[cfg(feature = "try-runtime")]
 		assert_ok!(Treasury::try_state(1));
 	});
 }
@@ -425,6 +427,7 @@ fn explicit_collateral_ids_choose_backing_and_reject_invalid_or_duplicate_lots()
 			Balances::balance_on_hold(&HoldReason::ContributedToTreasury.into(), &owner),
 			10 * MICROGONS_PER_ARGON
 		);
+		#[cfg(feature = "try-runtime")]
 		assert_ok!(Treasury::try_state(2));
 	});
 }
