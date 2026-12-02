@@ -122,9 +122,12 @@ pub(crate) mod utils {
 	) -> anyhow::Result<Balance> {
 		Ok(test_node
 			.client
-			.fetch_storage(&storage().mining_slot().argonots_per_mining_seat(), FetchAt::Finalized)
+			.live
+			.storage()
+			.at_latest()
 			.await?
-			.unwrap_or_default())
+			.fetch_or_default(&storage().mining_slot().argonots_per_mining_seat())
+			.await?)
 	}
 
 	pub(crate) async fn force_set_ownership_balance(
