@@ -144,7 +144,7 @@ impl BlockRewardAccountsProvider<u64> for StaticBlockRewardAccountsProvider {
 
 impl pallet_mint::Config for Test {
 	type PositionProvider = TreasuryPositions;
-	type WeightInfo = ();
+	type WeightInfo = MintWeights;
 	type Currency = Balances;
 	type Balance = Balance;
 	type MaxPendingMintsPerUtxo = MaxPendingMintsPerUtxo;
@@ -155,6 +155,24 @@ impl pallet_mint::Config for Test {
 	type MaxPossibleMiners = MaxMiners;
 	type MiningFrameProvider = StaticMiningFrameProvider;
 	type BitcoinMintPayoutPercentPerFrame = BitcoinMintPayoutPercentPerFrame;
+}
+
+parameter_types! {
+	pub static VisitedMints: u32 = 0;
+}
+
+pub struct MintWeights;
+impl crate::weights::WeightInfo for MintWeights {
+	fn on_initialize(visited_mints: u32) -> Weight {
+		VisitedMints::set(visited_mints);
+		Weight::zero()
+	}
+	fn provider_mint_requested() -> Weight {
+		Weight::zero()
+	}
+	fn provider_mint_repaid() -> Weight {
+		Weight::zero()
+	}
 }
 
 pub fn new_test_ext() -> TestState {

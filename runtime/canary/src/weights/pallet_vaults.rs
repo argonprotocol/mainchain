@@ -256,6 +256,17 @@ impl<T: frame_system::Config> pallet_vaults::WeightInfo for WeightInfo<T> {
 		Weight::from_parts(8_000_000, 30106)
 			.saturating_add(T::DbWeight::get().reads(2))
 		}
+	/// Storage: `Vaults::VaultsById` (r:1 w:1)
+	/// Proof: `Vaults::VaultsById` (`max_values`: None, `max_size`: Some(26641), added: 29116, mode: `MaxEncodedLen`)
+	fn provider_commit_securitization_for_bonds() -> Weight {
+		// Proof Size summary in bytes:
+		//  Measured:  `26660`
+		//  Estimated: `30106`
+		// Minimum execution time: 162_000_000 picoseconds.
+		Weight::from_parts(168_000_000, 30106)
+			.saturating_add(T::DbWeight::get().reads(1))
+			.saturating_add(T::DbWeight::get().writes(1))
+		}
 	/// Storage: `Vaults::VaultIdByOperator` (r:1 w:0)
 	/// Proof: `Vaults::VaultIdByOperator` (`max_values`: None, `max_size`: Some(44), added: 2519, mode: `MaxEncodedLen`)
 	/// Storage: `Vaults::VaultsById` (r:1 w:0)

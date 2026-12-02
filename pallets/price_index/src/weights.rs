@@ -6,6 +6,7 @@ use pallet_prelude::*;
 
 /// Weight functions needed for this pallet.
 pub trait WeightInfo {
+	fn provider_get_argon_cpi() -> Weight;
 	fn provider_get_redemption_prices() -> Weight;
 	fn provider_get_average_cpi_for_ticks() -> Weight;
 	fn provider_is_feeless() -> Weight;
@@ -38,6 +39,9 @@ where
 	}
 }
 impl<T: crate::Config> PriceProviderWeightInfo for ProviderWeightAdapter<T> {
+	fn get_argon_cpi() -> Weight {
+		T::WeightInfo::provider_get_argon_cpi().saturating_add(ClockWeights::<T>::current_tick())
+	}
 	fn get_redemption_prices() -> Weight {
 		T::WeightInfo::provider_get_redemption_prices()
 			.saturating_add(ClockWeights::<T>::current_tick().saturating_mul(3))
@@ -65,6 +69,9 @@ impl<T: crate::Config> PriceProviderWeightInfo for ProviderWeightAdapter<T> {
 
 // For backwards compatibility and tests.
 impl WeightInfo for () {
+	fn provider_get_argon_cpi() -> Weight {
+		Weight::zero()
+	}
 	fn provider_get_redemption_prices() -> Weight {
 		Weight::zero()
 	}

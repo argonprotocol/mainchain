@@ -135,6 +135,7 @@ where
 
 	fn buy_bonds() -> Weight {
 		Base::buy_bonds()
+			.saturating_add(VaultWeights::<T>::commit_securitization_for_bonds())
 			.saturating_add(PositionWeights::<T>::account_quantity_updated().saturating_mul(2))
 			.saturating_add(VaultWeights::<T>::get_vault_operator())
 			.saturating_add(PositionWeights::<T>::bond_principal())
@@ -166,6 +167,7 @@ where
 
 	fn set_bond_lot_flexible() -> Weight {
 		Base::set_bond_lot_flexible()
+			.saturating_add(VaultWeights::<T>::commit_securitization_for_bonds())
 			.saturating_add(PositionWeights::<T>::account_quantity_updated().saturating_mul(2))
 			.saturating_add(VaultWeights::<T>::get_vault_operator())
 	}

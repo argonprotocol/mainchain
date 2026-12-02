@@ -30,7 +30,9 @@ pub mod pallet {
 		ArgonCPI, BitcoinFissionMinting, BitcoinMintedProvider, BlockRewardAccountsProvider,
 		BlockRewardsEventHandler, BurnEventHandler, PriceProvider,
 	};
-	use pallet_prelude::argon_primitives::{MiningFrameProvider, MiningFrameTransitionProvider};
+	use pallet_prelude::argon_primitives::{
+		MiningFrameProvider, MiningFrameTransitionProvider, MiningFrameTransitionProviderWeightInfo,
+	};
 	use sp_runtime::FixedPointNumber;
 
 	pub(super) const STORAGE_VERSION: StorageVersion = StorageVersion::new(4);
@@ -170,7 +172,7 @@ pub mod pallet {
 		<T as Config>::Balance: From<u128>,
 	{
 		fn on_initialize(n: BlockNumberFor<T>) -> Weight {
-			let frame_weight = weights::mining_frame::<T>();
+			let mut hooks_weight = weights::block_hooks::<T>();
 
 			let mut block_mint_action = <BlockMintAction<T>>::mutate(|(b, data)| {
 				// if this is for a different block, clear it first (this can be set from other
@@ -185,14 +187,17 @@ pub mod pallet {
 			// only mint when cpi is negative or 0
 			if argon_cpi.is_positive() {
 				log::trace!("Argon cpi is positive. Nothing to mint.");
-				return T::DbWeight::get().reads(2).saturating_add(frame_weight);
+				return T::DbWeight::get().reads_writes(1, 1).saturating_add(hooks_weight);
 			}
 
 			let mut bitcoin_mint = MintedBitcoinMicrogons::<T>::get();
 			let mining_mint = T::Currency::total_issuance().saturating_sub(bitcoin_mint);
 			let mut available_bitcoin_to_mint = mining_mint.saturating_sub(bitcoin_mint);
-			let mut payout_window_utxo_count = 0;
+			let mut visited_mints = 0;
 			if available_bitcoin_to_mint > T::Balance::zero() {
+				hooks_weight.saturating_accrue(
+					<T::MiningFrameProvider as MiningFrameTransitionProvider>::Weights::get_current_frame_id(),
+				);
 				let current_frame_id = T::MiningFrameProvider::get_current_frame_id();
 				let next_utxo_index = NextPendingBitcoinMintIndex::<T>::get();
 				let mut queue_cursor = PendingMintQueueState::<T>::get();
@@ -206,14 +211,11 @@ pub mod pallet {
 					.payout_start_index
 					.saturating_add(MintIndex::from(T::MaxPendingMintPayoutWindowSize::get()))
 					.min(next_utxo_index);
-				payout_window_utxo_count = frame_limit
-					.saturating_sub(queue_cursor.payout_start_index)
-					.try_into()
-					.unwrap_or(u32::MAX);
 
 				while available_bitcoin_to_mint > T::Balance::zero() &&
 					queue_cursor.payout_cursor_index < frame_limit
 				{
+					visited_mints += 1;
 					let pending_index = queue_cursor.payout_cursor_index;
 
 					let Some(mut mint) = PendingBitcoinMintsByIndex::<T>::get(pending_index) else {
@@ -288,7 +290,7 @@ pub mod pallet {
 			}
 			MintedBitcoinMicrogons::<T>::put(bitcoin_mint);
 			BlockMintAction::<T>::put((n, block_mint_action));
-			T::WeightInfo::on_initialize(payout_window_utxo_count).saturating_add(frame_weight)
+			T::WeightInfo::on_initialize(visited_mints).saturating_add(hooks_weight)
 		}
 
 		fn on_finalize(_n: BlockNumberFor<T>) {

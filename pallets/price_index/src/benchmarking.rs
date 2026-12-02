@@ -226,6 +226,20 @@ mod benchmarks {
 	}
 
 	#[benchmark]
+	fn provider_get_argon_cpi() {
+		let mut index = benchmark_price_index(10);
+		index.argon_usd_target_price = FixedU128::from_rational(101u128, 100u128);
+		Current::<T>::put(index);
+		let cpi;
+
+		#[block]
+		{
+			cpi = <Pallet<T> as PriceProvider<T::Balance>>::get_argon_cpi();
+		}
+		assert!(cpi.is_some_and(|value| value.is_positive()));
+	}
+
+	#[benchmark]
 	fn provider_get_redemption_prices() {
 		let mut index = benchmark_price_index(10);
 		index.argon_usd_target_price = FixedU128::from_u32(1_000);

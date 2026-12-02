@@ -47,6 +47,7 @@ pub trait WeightInfo {
 	fn on_frame_start(vault_count: u32) -> Weight;
 	fn provider_get_registration_vault_data() -> Weight;
 	fn provider_get_committed_securitization() -> Weight;
+	fn provider_commit_securitization_for_bonds() -> Weight;
 	fn provider_get_held_argonots() -> Weight;
 	fn provider_encumber_argonots() -> Weight;
 	fn provider_release_encumbered_argonots() -> Weight;
@@ -204,6 +205,9 @@ where
 	fn provider_get_committed_securitization() -> Weight {
 		Base::provider_get_committed_securitization()
 	}
+	fn provider_commit_securitization_for_bonds() -> Weight {
+		Base::provider_commit_securitization_for_bonds()
+	}
 
 	fn provider_get_held_argonots() -> Weight {
 		Base::provider_get_held_argonots()
@@ -302,11 +306,7 @@ impl<T: crate::Config> TreasuryVaultProviderWeightInfo for ProviderWeightAdapter
 	}
 
 	fn commit_securitization_for_bonds() -> Weight {
-		// This path scans the bounded daily schedule. Resecuritization covers the same
-		// maximum schedule walk and additional storage writes.
-		<T as crate::Config>::WeightInfo::provider_resecuritize(
-			MAX_SECURITIZATION_RELEASE_SCHEDULE_ENTRIES,
-		)
+		<T as crate::Config>::WeightInfo::provider_commit_securitization_for_bonds()
 	}
 
 	fn commit_securitization_for_rewards() -> Weight {
@@ -439,6 +439,9 @@ impl WeightInfo for () {
 	}
 
 	fn provider_get_committed_securitization() -> Weight {
+		Weight::zero()
+	}
+	fn provider_commit_securitization_for_bonds() -> Weight {
 		Weight::zero()
 	}
 

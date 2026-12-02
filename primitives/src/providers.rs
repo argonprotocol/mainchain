@@ -1065,6 +1065,8 @@ impl UniswapPurchaseProviderWeightInfo for () {
 }
 
 pub trait PriceProviderWeightInfo {
+	/// Current ARGON CPI lookup, including quote freshness checks.
+	fn get_argon_cpi() -> Weight;
 	/// Current BTC, target ARGON and redemption R-value lookups used by a redemption quote.
 	fn get_redemption_prices() -> Weight;
 	fn get_average_cpi_for_ticks() -> Weight;
@@ -1076,6 +1078,9 @@ pub trait PriceProviderWeightInfo {
 }
 
 impl PriceProviderWeightInfo for () {
+	fn get_argon_cpi() -> Weight {
+		Weight::zero()
+	}
 	fn get_redemption_prices() -> Weight {
 		Weight::zero()
 	}

@@ -29,15 +29,18 @@ type FrameWeights<T> =
 type PriceWeights<T> =
 	<<T as Config>::PriceProvider as PriceProvider<<T as Config>::Balance>>::Weights;
 
-/// Reserve both hooks' frame checks on every block, plus settlement when a frame starts.
-pub fn mining_frame<T: Config>() -> Weight {
-	let frame_checks = FrameWeights::<T>::is_new_frame_started().saturating_mul(2);
+/// Reserve the CPI read and both hooks' frame checks, plus settlement when a frame starts.
+pub fn block_hooks<T: Config>() -> Weight {
+	let block_weight = FrameWeights::<T>::is_new_frame_started()
+		.saturating_mul(2)
+		.saturating_add(PriceWeights::<T>::get_argon_cpi());
 	if T::MiningFrameProvider::is_new_frame_started().is_none() {
-		return frame_checks
+		return block_weight
 	}
 
 	let settlement =
 		T::WeightInfo::on_finalize()
+			.saturating_add(PriceWeights::<T>::get_argon_cpi())
 			.saturating_add(Positions::<T>::allocate_mining_mint())
 			.saturating_add(Positions::<T>::mining_seats_changed().saturating_mul(u64::from(
 				T::BlockRewardAccountsProvider::max_mining_seat_changes(),
@@ -46,7 +49,7 @@ pub fn mining_frame<T: Config>() -> Weight {
 			.saturating_add(Accounts::<T>::get_mining_seat_changes())
 			.saturating_add(PriceWeights::<T>::get_average_cpi_for_ticks())
 			.saturating_add(PriceWeights::<T>::get_liquidity_change_needed());
-	frame_checks.saturating_add(settlement)
+	block_weight.saturating_add(settlement)
 }
 
 pub struct FissionMintingWeightAdapter<T>(PhantomData<T>);

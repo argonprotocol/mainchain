@@ -123,7 +123,7 @@ impl Config for Test {
 	type PurchaseHoldFrames = PurchaseHoldFrames;
 	type LiquidRepaymentRewardPercent = RepaymentRewardPercent;
 	type MaxLiquidRepaysPerBlock = ConstU32<1>;
-	type WeightInfo = ();
+	type WeightInfo = BuyWeights;
 }
 
 impl pallet_treasury_positions::Config for Test {
@@ -307,5 +307,66 @@ impl TickProvider<Block> for CurrentTick {
 	}
 	fn blocks_at_tick(_tick: Tick) -> Vec<H256> {
 		Vec::new()
+	}
+}
+
+parameter_types! {
+	pub static RepaymentAttempts: u32 = 0;
+	pub static RepaymentPriceScans: Vec<u32> = vec![];
+}
+
+pub struct BuyWeights;
+impl crate::weights::WeightInfo for BuyWeights {
+	fn provider_stabilizer_pool_price_source() -> Weight {
+		Weight::zero()
+	}
+
+	fn oldest_pending_purchase_tick() -> Weight {
+		Weight::zero()
+	}
+	fn process_repayment_prices(reads: u32) -> Weight {
+		RepaymentPriceScans::mutate(|scans| scans.push(reads));
+		Weight::zero()
+	}
+	fn has_pending_liquid_repayment() -> Weight {
+		Weight::zero()
+	}
+
+	fn process_reward_payouts(_accounts: u32) -> Weight {
+		Weight::zero()
+	}
+	fn process_liquid_repayment() -> Weight {
+		RepaymentAttempts::mutate(|count| *count += 1);
+		Weight::zero()
+	}
+	fn prune_prices(_max_entries: u32) -> Weight {
+		Weight::zero()
+	}
+	fn record_prices() -> Weight {
+		Weight::zero()
+	}
+	fn record_purchase() -> Weight {
+		Weight::zero()
+	}
+	fn record_purchase_first_hold() -> Weight {
+		Weight::zero()
+	}
+	fn bid() -> Weight {
+		Weight::zero()
+	}
+	fn process_payouts(_: u32) -> Weight {
+		Weight::zero()
+	}
+	fn process_auctions(_: u32) -> Weight {
+		Weight::zero()
+	}
+	fn set_approved_pool() -> Weight {
+		Weight::zero()
+	}
+	fn set_matching_rate() -> Weight {
+		Weight::zero()
+	}
+	fn on_frame_start() -> Weight {
+		Weight::zero()
 	}
 }

@@ -780,7 +780,7 @@ pub mod pallet {
 		///
 		/// The purchase either creates a bond lot or fails.
 		#[pallet::call_index(4)]
-		#[pallet::weight(T::WeightInfo::buy_bonds().saturating_add(<T::TreasuryVaultProvider as TreasuryVaultProvider>::Weights::commit_securitization_for_bonds()))]
+		#[pallet::weight(T::WeightInfo::buy_bonds())]
 		pub fn buy_bonds(
 			origin: OriginFor<T>,
 			vault_id: VaultId,
@@ -1038,7 +1038,7 @@ pub mod pallet {
 		}
 
 		#[pallet::call_index(7)]
-		#[pallet::weight(T::WeightInfo::set_bond_lot_flexible().saturating_add(<T::TreasuryVaultProvider as TreasuryVaultProvider>::Weights::commit_securitization_for_bonds()))]
+		#[pallet::weight(T::WeightInfo::set_bond_lot_flexible())]
 		pub fn set_bond_lot_flexible(
 			origin: OriginFor<T>,
 			bond_lot_id: BondLotId,

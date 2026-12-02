@@ -21,6 +21,16 @@ use core::marker::PhantomData;
 /// Weight functions for `pallet_price_index`.
 pub struct WeightInfo<T>(PhantomData<T>);
 impl<T: frame_system::Config> pallet_price_index::WeightInfo for WeightInfo<T> {
+	/// Storage: `PriceIndex::Current` (r:1 w:0)
+	/// Proof: `PriceIndex::Current` (`max_values`: Some(1), `max_size`: Some(138), added: 633, mode: `MaxEncodedLen`)
+	fn provider_get_argon_cpi() -> Weight {
+		// Proof Size summary in bytes:
+		//  Measured:  `110`
+		//  Estimated: `1623`
+		// Minimum execution time: 2_000_000 picoseconds.
+		Weight::from_parts(2_000_000, 1623)
+			.saturating_add(T::DbWeight::get().reads(1))
+		}
 	/// Storage: `PriceIndex::Operator` (r:1 w:0)
 	/// Proof: `PriceIndex::Operator` (`max_values`: Some(1), `max_size`: Some(32), added: 527, mode: `MaxEncodedLen`)
 	fn provider_is_feeless() -> Weight {

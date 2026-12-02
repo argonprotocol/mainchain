@@ -1,7 +1,9 @@
 use super::*;
 use frame_support::traits::Hooks;
 use pallet_prelude::{
-	argon_primitives::{bitcoin::BitcoinLockId, BitcoinFissionMinting},
+	argon_primitives::{
+		bitcoin::BitcoinLockId, BitcoinFissionMinting, MiningFrameTransitionProvider,
+	},
 	benchmarking::{
 		set_benchmark_block_reward_accounts_count, set_benchmark_mining_clock,
 		set_benchmark_price_provider_state, BenchmarkMiningClock, BenchmarkPriceProviderState,
@@ -58,35 +60,66 @@ mod benchmarks {
 		u: Linear<0, MAX_PENDING_MINT_PAYOUT_WINDOW_BENCH>,
 	) -> Result<(), BenchmarkError> {
 		let utxo_count = u;
-		let max_pending_mints_per_utxo = T::MaxPendingMintsPerUtxo::get().max(1);
+		let pending_mints_per_lock = T::MaxPendingMintsPerUtxo::get();
+		let later_mints_per_lock = pending_mints_per_lock.saturating_sub(1);
+		let window_end = MintIndex::from(T::MaxPendingMintPayoutWindowSize::get());
+		let payout_cursor_index = window_end - MintIndex::from(utxo_count);
 		let queued_amount = T::Balance::from(1u128);
 		let max_amount_per_frame = Pallet::<T>::get_bitcoin_mint_payout_cap(queued_amount);
-		let minimum_balance = T::Currency::minimum_balance();
-		for i in 0..utxo_count {
-			let lock_id =
-				i.saturating_div(max_pending_mints_per_utxo).saturating_add(1) as BitcoinLockId;
-			let account_id = account("mint-queue", i, 0);
-			let initial_balance = minimum_balance.saturating_add(queued_amount);
-			T::Currency::mint_into(&account_id, initial_balance)
-				.map_err(|_| BenchmarkError::Stop("failed to seed benchmark mint account"))?;
+		let initial_balance = T::Currency::minimum_balance().saturating_add(queued_amount);
+		let funding_account = account("mint-window", 0, 0);
+		T::Currency::mint_into(&funding_account, initial_balance)?;
+
+		// A previously paid partial mint keeps the cohort's start pinned. Resume its tail so
+		// exactly u entries are visited even when later entitlements fill each Lock's index.
+		if payout_cursor_index > 0 {
+			let lock_id = BitcoinLockId::from(utxo_count) + 1;
 			PendingBitcoinMintsByIndex::<T>::insert(
-				i as MintIndex,
+				0,
 				PendingBitcoinMint::<T> {
 					fission_id: 0,
 					lock_id,
-					account_id,
-					remaining_amount: queued_amount,
+					account_id: funding_account,
+					remaining_amount: 2u128.into(),
 					max_amount_per_frame,
 				},
 			);
-			PendingMintIndicesByLockId::<T>::try_mutate(lock_id, |pending_indices| {
-				pending_indices
-					.try_push(i as MintIndex)
-					.map_err(|_| BenchmarkError::Stop("pending mint lookup capacity exceeded"))
-			})?;
+			PendingMintIndicesByLockId::<T>::insert(
+				lock_id,
+				BoundedVec::<MintIndex, T::MaxPendingMintsPerUtxo>::try_from(vec![0]).unwrap(),
+			);
 		}
-		NextPendingBitcoinMintIndex::<T>::put(utxo_count as MintIndex);
 
+		for i in 0..utxo_count {
+			let lock_id = BitcoinLockId::from(i) + 1;
+			let account_id = account("mint-queue", i, 0);
+			T::Currency::mint_into(&account_id, initial_balance)?;
+			let later_mint_start =
+				window_end + MintIndex::from(i) * MintIndex::from(later_mints_per_lock);
+			let mut pending_indices = BoundedVec::<MintIndex, T::MaxPendingMintsPerUtxo>::default();
+			for mint_number in 0..pending_mints_per_lock {
+				let pending_index = if mint_number == 0 {
+					payout_cursor_index + MintIndex::from(i)
+				} else {
+					later_mint_start + MintIndex::from(mint_number - 1)
+				};
+				PendingBitcoinMintsByIndex::<T>::insert(
+					pending_index,
+					PendingBitcoinMint::<T> {
+						fission_id: mint_number.into(),
+						lock_id,
+						account_id: account_id.clone(),
+						remaining_amount: queued_amount,
+						max_amount_per_frame,
+					},
+				);
+				pending_indices.try_push(pending_index).unwrap();
+			}
+			PendingMintIndicesByLockId::<T>::insert(lock_id, pending_indices);
+		}
+		let next_mint_index =
+			window_end + MintIndex::from(utxo_count) * MintIndex::from(later_mints_per_lock);
+		NextPendingBitcoinMintIndex::<T>::put(next_mint_index);
 		MintedBitcoinMicrogons::<T>::put(T::Balance::from(0u128));
 
 		set_benchmark_mining_clock(BenchmarkMiningClock {
@@ -102,6 +135,11 @@ mod benchmarks {
 			circulation: 200_000,
 		});
 		frame_system::Pallet::<T>::set_block_number(1u32.into());
+		PendingMintQueueState::<T>::put(MintQueueCursor {
+			payout_start_index: 0,
+			payout_cursor_index,
+			payout_cursor_frame_id: Some(T::MiningFrameProvider::get_current_frame_id()),
+		});
 
 		#[block]
 		{
@@ -109,15 +147,19 @@ mod benchmarks {
 		}
 
 		let queue_cursor = PendingMintQueueState::<T>::get();
-		assert_eq!(NextPendingBitcoinMintIndex::<T>::get(), utxo_count as MintIndex);
-		assert_eq!(queue_cursor.payout_start_index, utxo_count as MintIndex);
-		assert_eq!(queue_cursor.payout_cursor_index, utxo_count as MintIndex);
+		assert_eq!(NextPendingBitcoinMintIndex::<T>::get(), next_mint_index);
+		assert_eq!(queue_cursor.payout_cursor_index, window_end);
+		if payout_cursor_index > 0 {
+			assert_eq!(queue_cursor.payout_start_index, 0);
+		} else {
+			assert_eq!(queue_cursor.payout_start_index, window_end);
+		}
 		for i in 0..utxo_count {
-			assert!(PendingBitcoinMintsByIndex::<T>::get(i as MintIndex).is_none());
-			assert!(PendingMintIndicesByLockId::<T>::get(
-				i.saturating_div(max_pending_mints_per_utxo).saturating_add(1) as BitcoinLockId
-			)
-			.is_empty());
+			assert!(PendingBitcoinMintsByIndex::<T>::get(payout_cursor_index + MintIndex::from(i))
+				.is_none());
+			let pending_indices = PendingMintIndicesByLockId::<T>::get(BitcoinLockId::from(i) + 1);
+			assert_eq!(pending_indices.len(), later_mints_per_lock as usize);
+			assert!(pending_indices.iter().all(|index| *index >= window_end));
 		}
 		assert_eq!(MintedBitcoinMicrogons::<T>::get(), T::Balance::from(utxo_count as u128));
 
