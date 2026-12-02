@@ -17,7 +17,6 @@ mod tests;
 
 #[cfg(feature = "runtime-benchmarks")]
 mod benchmarking;
-pub mod migrations;
 #[cfg(feature = "try-runtime")]
 mod try_state;
 pub mod weights;
@@ -419,8 +418,6 @@ pub mod pallet {
 		ArgonotsBelowEncumberedBacking,
 		/// The vault's frame ledger differs from its aggregate earnings in Positions.
 		VaultRevenueMismatch,
-		/// Vault revenue must be moved from legacy holds into Collect custody first.
-		CollectMigrationIncomplete,
 	}
 
 	impl<T> From<VaultError> for Error<T> {
@@ -1259,10 +1256,6 @@ pub mod pallet {
 			let vault = VaultsById::<T>::get(vault_id).ok_or(Error::<T>::VaultNotFound)?;
 
 			ensure!(vault.operator_account_id == *who, Error::<T>::NoPermissions);
-			ensure!(
-				StorageVersion::get::<Self>() == STORAGE_VERSION,
-				Error::<T>::CollectMigrationIncomplete
-			);
 			if let Some((frame, _)) = PendingCosignsByVault::<T>::iter_key_prefix(vault_id).next() {
 				ensure!(
 					u64::from_be_bytes(frame) > T::CurrentFrameId::get(),
@@ -1282,10 +1275,6 @@ pub mod pallet {
 			operator: &T::AccountId,
 			amount: T::Balance,
 		) -> DispatchResult {
-			ensure!(
-				StorageVersion::get::<Self>() == STORAGE_VERSION,
-				Error::<T>::CollectMigrationIncomplete
-			);
 			T::PositionProvider::prepare_collect()?;
 			let custody =
 				T::PositionProvider::collect_account().ok_or(DispatchError::Unavailable)?;
@@ -1366,9 +1355,6 @@ pub mod pallet {
 	impl<T: Config> OnNewSlot<T::AccountId> for Pallet<T> {
 		type Key = BlockSealAuthorityId;
 		fn on_frame_start(frame_id: FrameId) {
-			if StorageVersion::get::<Self>() != STORAGE_VERSION {
-				return
-			}
 			let ended_frame_id = frame_id.saturating_sub(1);
 			let collect_expired_frame =
 				frame_id.checked_sub(T::RevenueCollectionExpirationFrames::get());
@@ -1575,10 +1561,6 @@ pub mod pallet {
 			ensure!(earnings_for_vault <= funding.peek(), TokenError::FundsUnavailable);
 
 			let payment_result = with_storage_layer(|| {
-				ensure!(
-					StorageVersion::get::<Self>() == STORAGE_VERSION,
-					Error::<T>::CollectMigrationIncomplete
-				);
 				Self::mutate_frame_revenue(vault_id, frame_id, |revenue| {
 					revenue.treasury_total_earnings = earnings;
 					revenue.treasury_vault_earnings = earnings_for_vault;

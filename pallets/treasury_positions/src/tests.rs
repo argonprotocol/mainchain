@@ -420,6 +420,7 @@ fn linked_collection_pays_both_currencies_to_the_caller_and_rolls_back_on_failur
 			assert_ok!(TreasuryPositions::fund(source, amount));
 			assert_ok!(TreasuryPositions::accrue(&9, source, amount));
 		}
+		CurrentFrame::set(2);
 		assert_noop!(
 			TreasuryPositions::collect_for(RuntimeOrigin::signed(8), 10),
 			Error::<Test>::NotLinkedAccount
@@ -440,6 +441,7 @@ fn linked_collection_pays_both_currencies_to_the_caller_and_rolls_back_on_failur
 
 		assert_ok!(TreasuryPositions::fund(CollectSource::MiningArgonots, 5));
 		assert_ok!(TreasuryPositions::accrue(&9, CollectSource::MiningArgonots, 5));
+		CurrentFrame::set(3);
 		assert_ok!(TreasuryPositions::collect_for(RuntimeOrigin::signed(8), 9));
 		assert_eq!(Balances::balance(&8), 54);
 		assert_eq!(Ownership::balance(&8), 10);
@@ -461,6 +463,46 @@ fn linked_collection_pays_both_currencies_to_the_caller_and_rolls_back_on_failur
 		assert_eq!(PositionsByAccount::<Test>::get(9).unwrap().collected, collected);
 		assert_eq!(Balances::balance(&8), 54);
 		assert_eq!(Ownership::balance(&8), 10);
+	});
+}
+
+#[test]
+fn mining_rewards_preserve_closed_frames_when_new_rewards_arrive() {
+	new_test_ext().execute_with(|| {
+		assert_ok!(TreasuryPositions::mint_mining_reward(&9, CollectSource::MiningEarnings, 30));
+		assert_ok!(TreasuryPositions::mint_mining_reward(&9, CollectSource::MiningArgonots, 10));
+		assert_ok!(TreasuryPositions::fund(CollectSource::StabilizerBuys, 11));
+		assert_ok!(TreasuryPositions::accrue(&9, CollectSource::StabilizerBuys, 11));
+		assert_ok!(TreasuryPositions::collect(RuntimeOrigin::signed(9)));
+		assert_eq!(Balances::balance(&9), 11);
+		assert_eq!(Ownership::balance(&9), 0);
+
+		CurrentFrame::set(4);
+		assert_ok!(TreasuryPositions::mint_mining_reward(&9, CollectSource::MiningEarnings, 7));
+		assert_ok!(TreasuryPositions::mint_mining_reward(&9, CollectSource::MiningArgonots, 10));
+		let position = PositionsByAccount::<Test>::get(9).unwrap();
+		assert_eq!(position.collect_accrued.mining_earnings, 30);
+		assert_eq!(position.collect_accrued.mining_micronots, 10);
+		assert_eq!(
+			position.pending_mining_rewards,
+			Some(PendingMiningRewards { frame_id: 4, microgons: 7, micronots: 10 })
+		);
+		assert_ok!(TreasuryPositions::collect_for(RuntimeOrigin::signed(8), 9));
+		assert_eq!(Balances::balance(&8), 30);
+		assert_eq!(Ownership::balance(&8), 10);
+		assert_ok!(TreasuryPositions::collect_for(RuntimeOrigin::signed(8), 9));
+		assert_eq!(Balances::balance(&8), 30);
+
+		CurrentFrame::set(5);
+		assert_ok!(TreasuryPositions::collect_for(RuntimeOrigin::signed(8), 9));
+		assert_ok!(TreasuryPositions::collect_for(RuntimeOrigin::signed(8), 9));
+		assert_eq!(Balances::balance(&8), 37);
+		assert_eq!(Ownership::balance(&8), 20);
+		assert_eq!(PositionsByAccount::<Test>::get(9).unwrap().pending_mining_rewards, None);
+		let totals = CollectTotals::<Test>::get();
+		assert_eq!(totals.funded, totals.collected);
+		assert_eq!(Balances::balance(&TreasuryPositions::account_id()), 10);
+		assert_eq!(Ownership::balance(&TreasuryPositions::account_id()), 10);
 	});
 }
 
@@ -506,33 +548,5 @@ fn mining_index_overflow_skips_the_frame_before_funding() {
 		assert_eq!(MiningMintIndex::<Test>::get().microgons_per_seat, u128::MAX);
 		assert_eq!(MiningMintIndex::<Test>::get().last_processed_frame, Some(2));
 		assert_eq!(TreasuryPositions::allocate_mining_mint(2, 1, 1), Ok(false));
-	});
-}
-
-#[test]
-fn migrated_source_claims_are_backed_before_new_funding() {
-	new_test_ext().execute_with(|| {
-		TreasuryPositions::migrate_accrued(
-			&9,
-			CollectAmounts { stabilizer_pool_earnings: 20, ..Default::default() },
-		);
-		TreasuryPositions::migrate_accrued(
-			&11,
-			CollectAmounts { stabilizer_buy_earnings: 17, ..Default::default() },
-		);
-		assert_eq!(PendingCollectBacking::<Test>::get().unwrap().total_argons(), 37);
-		assert_eq!(Balances::total_issuance(), 0);
-
-		assert_ok!(TreasuryPositions::fund(CollectSource::StabilizerPools, 100));
-		assert_ok!(TreasuryPositions::accrue(&10, CollectSource::StabilizerPools, 100));
-		assert_ok!(TreasuryPositions::collect(RuntimeOrigin::signed(10)));
-		assert_ok!(TreasuryPositions::collect(RuntimeOrigin::signed(9)));
-		assert_ok!(TreasuryPositions::collect(RuntimeOrigin::signed(11)));
-		assert_eq!(Balances::balance(&10), 100);
-		assert_eq!(Balances::balance(&9), 20);
-		assert_eq!(Balances::balance(&11), 17);
-		assert_eq!(Balances::balance(&TreasuryPositions::account_id()), 10);
-		assert_eq!(Balances::total_issuance(), 147);
-		assert!(!PendingCollectBacking::<Test>::exists());
 	});
 }

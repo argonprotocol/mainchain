@@ -19,7 +19,6 @@ mod tests;
 
 #[cfg(feature = "runtime-benchmarks")]
 mod benchmarking;
-pub mod migrations;
 #[cfg(feature = "try-runtime")]
 mod try_state;
 pub mod weights;

@@ -10,6 +10,7 @@ fn collecting_mining_earnings_keeps_an_empty_vault_out_of_the_revenue_index() {
 		}
 		record_vault_earnings(1, 1_000);
 		assert_ok!(TreasuryPositions::mint_mining_reward(&2, CollectSource::MiningEarnings, 100));
+		CurrentFrameId::set(2);
 
 		let balance = Balances::free_balance(2);
 		assert_ok!(TreasuryPositions::collect(RuntimeOrigin::signed(2)));

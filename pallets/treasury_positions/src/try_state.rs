@@ -37,6 +37,14 @@ pub(crate) fn check<T: Config>() -> Result<(), sp_runtime::TryRuntimeError> {
 		micronots = micronots
 			.checked_add(&position.collect_accrued.mining_micronots)
 			.ok_or("Mining micronot accrual overflows")?;
+		if let Some(pending) = position.pending_mining_rewards {
+			accrued = accrued
+				.checked_add(&pending.microgons)
+				.ok_or("Pending mining ARGON accrual overflows")?;
+			micronots = micronots
+				.checked_add(&pending.micronots)
+				.ok_or("Pending mining micronot accrual overflows")?;
+		}
 		bonds = bonds
 			.checked_add(position.quantities.bonds)
 			.ok_or("Treasury Positions account bond quantities overflow")?;
@@ -64,23 +72,13 @@ pub(crate) fn check<T: Config>() -> Result<(), sp_runtime::TryRuntimeError> {
 		.checked_sub(&checked_total(funding.collected)?)
 		.and_then(|total| total.checked_sub(&funding.expired_vault_earnings))
 		.ok_or("Collected amounts exceed Collect funding")?;
-	let pending_backing = PendingCollectBacking::<T>::get().unwrap_or_default();
-	let pending = checked_total(pending_backing)?;
-	let liabilities = outstanding.checked_add(&pending).ok_or("Collect obligations overflow")?;
-	ensure!(accrued <= liabilities, "Account accrual exceeds Collect backing");
+	ensure!(accrued <= outstanding, "Account accrual exceeds Collect backing");
 	let outstanding_micronots = funding
 		.funded
 		.mining_micronots
 		.checked_sub(&funding.collected.mining_micronots)
 		.ok_or("Collected micronots exceed funding")?;
-	let pending_micronots = PendingCollectBacking::<T>::get().unwrap_or_default().mining_micronots;
-	ensure!(
-		micronots <=
-			outstanding_micronots
-				.checked_add(&pending_micronots)
-				.ok_or("Micronot obligations overflow")?,
-		"Micronot accrual exceeds backing"
-	);
+	ensure!(micronots <= outstanding_micronots, "Micronot accrual exceeds backing");
 
 	if !outstanding.is_zero() {
 		let required = outstanding
@@ -301,6 +299,41 @@ mod tests {
 			assert_eq!(
 				TreasuryPositions::try_state(1),
 				Err("Collect amount totals overflow".into())
+			);
+		});
+	}
+
+	#[test]
+	fn try_state_includes_pending_mining_rewards_in_backing_obligations() {
+		new_test_ext().execute_with(|| {
+			assert_ok!(TreasuryPositions::mint_mining_reward(
+				&9,
+				CollectSource::MiningEarnings,
+				30
+			));
+			assert_ok!(TreasuryPositions::mint_mining_reward(
+				&9,
+				CollectSource::MiningArgonots,
+				10
+			));
+			assert_ok!(TreasuryPositions::try_state(1));
+
+			PositionsByAccount::<Test>::mutate(9, |position| {
+				position.as_mut().unwrap().pending_mining_rewards.as_mut().unwrap().microgons += 1;
+			});
+			assert_eq!(
+				TreasuryPositions::try_state(1),
+				Err("Account accrual exceeds Collect backing".into())
+			);
+
+			PositionsByAccount::<Test>::mutate(9, |position| {
+				let pending = position.as_mut().unwrap().pending_mining_rewards.as_mut().unwrap();
+				pending.microgons -= 1;
+				pending.micronots += 1;
+			});
+			assert_eq!(
+				TreasuryPositions::try_state(1),
+				Err("Micronot accrual exceeds backing".into())
 			);
 		});
 	}
