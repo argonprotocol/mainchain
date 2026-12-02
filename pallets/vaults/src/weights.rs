@@ -19,6 +19,9 @@ use pallet_prelude::*;
 
 /// Weight functions needed for pallet_vaults.
 pub trait WeightInfo {
+	fn provider_extend_securitization_hold(guarantees: u32) -> Weight;
+	fn provider_shrink_securitization(release_schedule_entries: u32) -> Weight;
+
 	fn provider_update_pending_cosign() -> Weight {
 		Weight::zero()
 	}
@@ -60,7 +63,7 @@ pub trait WeightInfo {
 	fn provider_reserve_securitization(release_schedule_entries: u32) -> Weight;
 	fn provider_resecuritize(release_schedule_entries: u32) -> Weight;
 	fn provider_resecuritize_unfunded(release_schedule_entries: u32) -> Weight;
-	fn provider_burn(release_schedule_entries: u32) -> Weight;
+	fn provider_burn(guarantees: u32) -> Weight;
 	fn provider_get_top_vaults_by_securitization(vaults: u32) -> Weight;
 	fn provider_commit_securitization_for_rewards() -> Weight;
 	fn provider_record_vault_frame_earnings() -> Weight;
@@ -123,6 +126,13 @@ where
 	CollectBlockerWeight: CollectBlockerProviderWeightInfo,
 	OperationalAccountProviderWeight: OperationalAccountProviderWeightInfo,
 {
+	fn provider_extend_securitization_hold(guarantees: u32) -> Weight {
+		Base::provider_extend_securitization_hold(guarantees)
+	}
+	fn provider_shrink_securitization(entries: u32) -> Weight {
+		Base::provider_shrink_securitization(entries)
+	}
+
 	fn provider_update_pending_cosign() -> Weight {
 		Base::provider_update_pending_cosign()
 	}
@@ -271,8 +281,8 @@ where
 			.saturating_add(TickProviderWeight::current_tick())
 	}
 
-	fn provider_burn(release_schedule_entries: u32) -> Weight {
-		Base::provider_burn(release_schedule_entries)
+	fn provider_burn(guarantees: u32) -> Weight {
+		Base::provider_burn(guarantees)
 			.saturating_add(TreasuryPoolWeights::<T>::vault_securitization_changed())
 			.saturating_add(PositionWeights::<T>::network_securitized_satoshis_updated())
 	}
@@ -372,6 +382,13 @@ impl<T: crate::Config> BitcoinVaultProviderWeightInfo for ProviderWeightAdapter<
 		)
 	}
 
+	fn extend_securitization_hold(guarantees: u32) -> Weight {
+		T::WeightInfo::provider_extend_securitization_hold(guarantees)
+	}
+	fn shrink_securitization() -> Weight {
+		T::WeightInfo::provider_shrink_securitization(MAX_SECURITIZATION_RELEASE_SCHEDULE_ENTRIES)
+	}
+
 	fn resecuritize() -> Weight {
 		<T as crate::Config>::WeightInfo::provider_resecuritize(
 			MAX_SECURITIZATION_RELEASE_SCHEDULE_ENTRIES,
@@ -381,13 +398,20 @@ impl<T: crate::Config> BitcoinVaultProviderWeightInfo for ProviderWeightAdapter<
 		))
 	}
 
-	fn burn() -> Weight {
-		<T as crate::Config>::WeightInfo::provider_burn(MAX_SECURITIZATION_RELEASE_SCHEDULE_ENTRIES)
+	fn burn(guarantees: u32) -> Weight {
+		<T as crate::Config>::WeightInfo::provider_burn(guarantees)
 	}
 }
 
 // For backwards compatibility and tests.
 impl WeightInfo for () {
+	fn provider_extend_securitization_hold(_guarantees: u32) -> Weight {
+		Weight::zero()
+	}
+	fn provider_shrink_securitization(_release_schedule_entries: u32) -> Weight {
+		Weight::zero()
+	}
+
 	fn provider_collect_earnings() -> Weight {
 		Weight::zero()
 	}
@@ -476,7 +500,7 @@ impl WeightInfo for () {
 	fn provider_resecuritize_unfunded(_release_schedule_entries: u32) -> Weight {
 		Weight::zero()
 	}
-	fn provider_burn(_release_schedule_entries: u32) -> Weight {
+	fn provider_burn(_guarantees: u32) -> Weight {
 		Weight::zero()
 	}
 	fn provider_get_top_vaults_by_securitization(_vaults: u32) -> Weight {

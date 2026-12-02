@@ -6,7 +6,7 @@ extern crate alloc;
 
 use argon_primitives::{
 	amount_rank::AmountRankId,
-	bitcoin::{BitcoinLockId, FissionId, LiquidId, LiquidRepayPrices, Satoshis},
+	bitcoin::{BitcoinHeight, BitcoinLockId, FissionId, LiquidId, LiquidRepayPrices, Satoshis},
 	treasury::{PositionQuantity, TreasuryPositionProvider},
 	vault::{BitcoinSecuritizationBasis, CosignerGuarantee},
 	BitcoinFissionLockProvider, BitcoinFissionMinting, BitcoinFissionsProvider,
@@ -335,6 +335,10 @@ pub mod pallet {
 		LiquidRepaymentPending,
 		/// Fissions can join an existing Liquid only during its original creation tick.
 		LiquidCreationWindowClosed,
+		/// The source Lock participates in an unsigned extension proposal.
+		LockRolloverPending,
+		/// A successor must have no existing allocation before receiving another Lock's Fissions.
+		SuccessorHasActiveFissions,
 	}
 
 	impl<T: Config> From<BitcoinFissionLockError> for Error<T> {
@@ -344,6 +348,7 @@ pub mod pallet {
 				BitcoinFissionLockError::NoPermissions => Self::NoPermissions,
 				BitcoinFissionLockError::LockNotFunded => Self::LockNotFunded,
 				BitcoinFissionLockError::LockReleasePending => Self::LockReleasePending,
+				BitcoinFissionLockError::LockRolloverPending => Self::LockRolloverPending,
 				BitcoinFissionLockError::InsufficientFundedSatoshis =>
 					Self::InsufficientFundedSatoshis,
 				BitcoinFissionLockError::InsufficientSecuritization =>
@@ -637,7 +642,6 @@ pub mod pallet {
 			)
 			.map_err(|_| Error::<T>::InsufficientFunds)?;
 			Self::record_repayment(&account_id, redemption, liquidity)?;
-			FissionIdsByOwnerAndLiquid::<T>::remove((&account_id, liquid_id), fission_id);
 			Ok(())
 		}
 	}
@@ -754,7 +758,6 @@ impl<T: Config> BitcoinFissionsProvider<T::AccountId, T::Balance> for Pallet<T> 
 				break;
 			}
 
-			let closes_fission = satoshis == fission.satoshis;
 			let (committed_microgons, burned_microgons) = if partial {
 				quote(satoshis, fission.microgons_at_target_per_btc)?
 			} else {
@@ -769,9 +772,6 @@ impl<T: Config> BitcoinFissionsProvider<T::AccountId, T::Balance> for Pallet<T> 
 			total_burned =
 				total_burned.checked_add(&burned_microgons).ok_or(Error::<T>::Overflow)?;
 			total_liquidity_repaid.saturating_accrue(liquidity_repaid);
-			if closes_fission {
-				FissionIdsByOwnerAndLiquid::<T>::remove((account_id, liquid_id), id);
-			}
 
 			if partial {
 				break;
@@ -782,6 +782,57 @@ impl<T: Config> BitcoinFissionsProvider<T::AccountId, T::Balance> for Pallet<T> 
 		if total_burned > T::Balance::zero() {
 			burn_callback(total_burned)?;
 		}
+		Self::record_repayment(account_id, total_burned, total_liquidity_repaid)?;
+		Ok(total_burned)
+	}
+
+	#[require_transactional]
+	fn redeem_lock_satoshis(
+		account_id: &T::AccountId,
+		lock_id: BitcoinLockId,
+		satoshis: Satoshis,
+		max_redemption_amount: T::Balance,
+	) -> Result<T::Balance, DispatchError> {
+		let mut remaining = satoshis;
+		let mut total_burned = T::Balance::zero();
+		let mut total_liquidity_repaid = T::Balance::zero();
+		for id in FissionIdsByLockId::<T>::get(lock_id) {
+			if remaining == 0 {
+				break;
+			}
+			let fission =
+				FissionByOwnerAndId::<T>::get(account_id, id).ok_or(Error::<T>::FissionNotFound)?;
+			let liquid_id = fission.liquid_id;
+			ensure!(
+				!T::LiquidRepaymentProvider::has_pending_repayment(account_id, liquid_id),
+				Error::<T>::LiquidRepaymentPending
+			);
+
+			let repaid_satoshis = remaining.min(fission.satoshis);
+			let redemption = T::LockProvider::calculate_redemption_amount(
+				repaid_satoshis,
+				fission.microgons_at_target_per_btc,
+			)
+			.map_err(Error::<T>::from)?;
+			total_burned = total_burned.checked_add(&redemption).ok_or(Error::<T>::Overflow)?;
+			ensure!(total_burned <= max_redemption_amount, Error::<T>::RepaymentBudgetExceeded);
+
+			let liquidity =
+				Self::apply_repayment(account_id, id, fission, repaid_satoshis, redemption)?;
+			total_liquidity_repaid =
+				total_liquidity_repaid.checked_add(&liquidity).ok_or(Error::<T>::Overflow)?;
+			remaining -= repaid_satoshis;
+		}
+		ensure!(remaining == 0, Error::<T>::RepaymentExceedsFission);
+
+		T::Currency::burn_from(
+			account_id,
+			total_burned,
+			Preservation::Expendable,
+			Precision::Exact,
+			Fortitude::Force,
+		)
+		.map_err(|_| Error::<T>::InsufficientFunds)?;
 		Self::record_repayment(account_id, total_burned, total_liquidity_repaid)?;
 		Ok(total_burned)
 	}
@@ -808,6 +859,52 @@ impl<T: Config> BitcoinFissionsProvider<T::AccountId, T::Balance> for Pallet<T> 
 				))
 			})
 			.collect()
+	}
+
+	#[require_transactional]
+	fn extend_lock_guarantees(
+		account_id: &T::AccountId,
+		lock_id: BitcoinLockId,
+		expiration: BitcoinHeight,
+	) -> DispatchResult {
+		for id in FissionIdsByLockId::<T>::get(lock_id) {
+			FissionByOwnerAndId::<T>::try_mutate(account_id, id, |entry| -> DispatchResult {
+				let fission = entry.as_mut().ok_or(Error::<T>::FissionNotFound)?;
+				ensure!(fission.lock_id == lock_id, Error::<T>::LockNotFound);
+				fission
+					.cosigner_guarantee
+					.extend_hold_until(expiration)
+					.map_err(|_| Error::<T>::Overflow)?;
+				Ok(())
+			})?;
+		}
+		Ok(())
+	}
+
+	#[require_transactional]
+	fn move_to_lock(
+		account_id: &T::AccountId,
+		predecessor_lock_id: BitcoinLockId,
+		successor_lock_id: BitcoinLockId,
+	) -> DispatchResult {
+		ensure!(
+			FissionIdsByLockId::<T>::get(successor_lock_id).is_empty(),
+			Error::<T>::SuccessorHasActiveFissions
+		);
+		let ids = FissionIdsByLockId::<T>::get(predecessor_lock_id);
+		for id in &ids {
+			FissionByOwnerAndId::<T>::try_mutate(account_id, id, |entry| -> DispatchResult {
+				let fission = entry.as_mut().ok_or(Error::<T>::FissionNotFound)?;
+				ensure!(fission.lock_id == predecessor_lock_id, Error::<T>::LockNotFound);
+				fission.lock_id = successor_lock_id;
+				Ok(())
+			})?;
+		}
+		FissionIdsByLockId::<T>::remove(predecessor_lock_id);
+		if !ids.is_empty() {
+			FissionIdsByLockId::<T>::insert(successor_lock_id, ids);
+		}
+		Ok(())
 	}
 
 	fn close_for_lock(
@@ -910,6 +1007,7 @@ impl<T: Config> Pallet<T> {
 		// Close a fully repaid Fission, or retain its remaining allocation and guarantee.
 		if fission.satoshis == 0 {
 			FissionByOwnerAndId::<T>::remove(account_id, fission_id);
+			FissionIdsByOwnerAndLiquid::<T>::remove((account_id, fission.liquid_id), fission_id);
 			FissionIdsByLockId::<T>::mutate_exists(fission.lock_id, |ids| {
 				if let Some(ids) = ids.as_mut() {
 					ids.remove(&fission_id);

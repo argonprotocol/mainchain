@@ -78,7 +78,7 @@ fn watches_a_lock_address_until_explicitly_unwatched() {
 }
 
 #[test]
-fn attaches_every_output_without_classifying_it() {
+fn consumer_registers_the_backing_outputs() {
 	MinimumSatoshisPerUtxo::set(1);
 	new_test_ext().execute_with(|| {
 		ConfirmedBitcoinBlockTip::<Test>::put(block(10));
@@ -115,6 +115,7 @@ fn consumer_can_select_the_funding_output() {
 			RuntimeOrigin::none(),
 			sync(2, vec![funding(1, funding_ref.clone(), 100, 2)], vec![]),
 		));
+		assert!(UtxoRefsByLockId::<Test>::get(1).contains(&funding_ref));
 	});
 }
 
@@ -217,11 +218,70 @@ fn outputs_over_the_tracking_limit_still_reach_the_consumer() {
 	});
 }
 
-fn select_funding(_: (BitcoinLockId, UtxoRef, u64)) -> DispatchResult {
-	Ok(())
+#[test]
+fn sync_refunds_unused_callback_weight_but_charges_failed_attempts() {
+	MinimumSatoshisPerUtxo::set(1);
+	new_test_ext().execute_with(|| {
+		ConfirmedBitcoinBlockTip::<Test>::put(block(2));
+		assert_ok!(BitcoinUtxos::watch_for_utxo(1, script([1; 34])));
+		assert_ok!(BitcoinUtxos::watch_for_utxo(2, script([2; 34])));
+		for value in 3..=5 {
+			assert_ok!(BitcoinUtxos::utxo_detected(2, utxo_ref(value), 100, 2));
+		}
+		let spent = (3..=4)
+			.map(|value| BitcoinUtxoSpendV2 {
+				lock_id: 2,
+				utxo_ref: Some(utxo_ref(value)),
+				bitcoin_height: 2,
+			})
+			.collect();
+		let report = funding(1, utxo_ref(1), 100, 2);
+		let result =
+			BitcoinUtxos::sync(RuntimeOrigin::none(), sync(2, vec![report.clone(), report], spent))
+				.unwrap();
+		// One funding callback and two spend callbacks ran; the duplicate needed no work.
+		assert_eq!(result.actual_weight, Some(Weight::from_parts(75, 6)));
+		assert_eq!(UtxoRefsByLockId::<Test>::get(2).len(), 1);
+
+		InherentIncluded::<Test>::set(false);
+		UtxoDetectedCallback::set(Some(fail_detection));
+		let result = BitcoinUtxos::sync(
+			RuntimeOrigin::none(),
+			sync(2, vec![funding(1, utxo_ref(2), 100, 2)], vec![]),
+		)
+		.unwrap();
+		assert_eq!(result.actual_weight, Some(Weight::from_parts(100, 10)));
+		assert!(!UtxoRefsByLockId::<Test>::get(1).contains(&utxo_ref(2)));
+
+		InherentIncluded::<Test>::set(false);
+		SpentCallback::set(Some(fail_spend));
+		let result = BitcoinUtxos::sync(
+			RuntimeOrigin::none(),
+			sync(
+				2,
+				vec![],
+				vec![BitcoinUtxoSpendV2 {
+					lock_id: 2,
+					utxo_ref: Some(utxo_ref(5)),
+					bitcoin_height: 2,
+				}],
+			),
+		)
+		.unwrap();
+		assert_eq!(result.actual_weight, Some(Weight::from_parts(100, 10)));
+		assert!(UtxoRefsByLockId::<Test>::get(2).contains(&utxo_ref(5)));
+	});
+}
+
+fn select_funding((lock_id, utxo_ref, _): (BitcoinLockId, UtxoRef, u64)) -> DispatchResult {
+	BitcoinUtxos::set_funding_utxos(lock_id, vec![utxo_ref])
 }
 
 fn fail_detection(_: (BitcoinLockId, UtxoRef, u64)) -> DispatchResult {
+	Err(DispatchError::Other("failed"))
+}
+
+fn fail_spend(_: (BitcoinLockId, UtxoRef, u64)) -> DispatchResult {
 	Err(DispatchError::Other("failed"))
 }
 

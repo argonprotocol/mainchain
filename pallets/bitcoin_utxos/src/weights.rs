@@ -6,6 +6,9 @@ use pallet_prelude::*;
 
 /// Weight functions needed for pallet_bitcoin_utxos.
 pub trait WeightInfo {
+	fn provider_set_funding_utxos() -> Weight;
+	fn provider_ignore_orphaned_utxo() -> Weight;
+
 	fn provider_get_block_height_change() -> Weight;
 	fn provider_get_confirmed_height() -> Weight;
 	fn provider_is_feeless() -> Weight;
@@ -49,6 +52,14 @@ where
 	Base: WeightInfo,
 	EventHandlerWeight: BitcoinUtxoEventsWeightInfo,
 {
+	fn provider_set_funding_utxos() -> Weight {
+		Base::provider_set_funding_utxos()
+	}
+
+	fn provider_ignore_orphaned_utxo() -> Weight {
+		Base::provider_ignore_orphaned_utxo()
+	}
+
 	fn provider_get_block_height_change() -> Weight {
 		Base::provider_get_block_height_change()
 	}
@@ -97,6 +108,14 @@ where
 
 pub struct ProviderWeightAdapter<T>(PhantomData<T>);
 impl<T: crate::Config> BitcoinUtxoTrackerWeightInfo for ProviderWeightAdapter<T> {
+	fn set_funding_utxos() -> Weight {
+		T::WeightInfo::provider_set_funding_utxos()
+	}
+
+	fn ignore_orphaned_utxo() -> Weight {
+		T::WeightInfo::provider_ignore_orphaned_utxo()
+	}
+
 	fn get_block_height_change() -> Weight {
 		T::WeightInfo::provider_get_block_height_change()
 	}
@@ -134,6 +153,14 @@ where
 
 // For backwards compatibility and tests.
 impl WeightInfo for () {
+	fn provider_set_funding_utxos() -> Weight {
+		Weight::zero()
+	}
+
+	fn provider_ignore_orphaned_utxo() -> Weight {
+		Weight::zero()
+	}
+
 	fn provider_get_block_height_change() -> Weight {
 		Weight::zero()
 	}

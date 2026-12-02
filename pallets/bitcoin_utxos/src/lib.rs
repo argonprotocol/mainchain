@@ -30,7 +30,7 @@ pub mod pallet {
 		inherents::{
 			BitcoinInherentData, BitcoinInherentError, BitcoinUtxoFunding, BitcoinUtxoSyncV2,
 		},
-		BitcoinUtxoEvents, BitcoinUtxoTracker,
+		BitcoinUtxoEvents, BitcoinUtxoEventsWeightInfo, BitcoinUtxoTracker, UtxoDetection,
 	};
 
 	const STORAGE_VERSION: StorageVersion = StorageVersion::new(3);
@@ -45,9 +45,13 @@ pub mod pallet {
 
 		type EventHandler: BitcoinUtxoEvents<Self::AccountId>;
 
-		/// Maximum number of outputs tracked for a single Lock address.
+		/// Maximum backing outputs tracked for one Lock.
 		#[pallet::constant]
 		type MaxUtxosPerLock: Get<u32>;
+
+		/// Maximum cosigned orphan returns remembered within one Bitcoin sync boundary.
+		#[pallet::constant]
+		type MaxIgnoredUtxos: Get<u32>;
 
 		/// Minimum output size tracked and reported for a watched Lock address.
 		type MinimumSatoshisPerUtxo: Get<Satoshis>;
@@ -63,7 +67,7 @@ pub mod pallet {
 	pub type UtxoAddressByLockId<T: Config> =
 		StorageMap<_, Twox64Concat, BitcoinLockId, UtxoAddress, OptionQuery>;
 
-	/// Every output observed at a watched Lock address, retained until explicitly removed.
+	/// Backing outputs registered by the consumer for spend detection.
 	#[pallet::storage]
 	pub type UtxoRefsByLockId<T: Config> = StorageMap<
 		_,
@@ -92,6 +96,12 @@ pub mod pallet {
 	/// The last synched bitcoin block
 	#[pallet::storage]
 	pub type SynchedBitcoinBlock<T: Config> = StorageValue<_, BitcoinBlock, OptionQuery>;
+
+	/// Cosigned orphan returns excluded from backing while the last synced block can replay.
+	/// Clear only after processing that boundary and advancing the Bitcoin sync height.
+	#[pallet::storage]
+	pub type IgnoredOrphanedUtxos<T: Config> =
+		StorageValue<_, BoundedBTreeSet<UtxoRef, T::MaxIgnoredUtxos>, ValueQuery>;
 
 	/// Bitcoin Oracle Operator Account
 	#[pallet::storage]
@@ -155,6 +165,10 @@ pub mod pallet {
 		InvalidBitcoinScript,
 		/// Duplicated BitcoinLockId. Already in use
 		DuplicateLockId,
+		/// Backing outputs require an existing watched address.
+		UtxoAddressNotWatched,
+		/// Too many orphan returns are awaiting Bitcoin sync advancement.
+		MaxIgnoredUtxosExceeded,
 	}
 
 	#[pallet::genesis_config]
@@ -207,7 +221,10 @@ pub mod pallet {
 				),
 				DispatchClass::Mandatory
 			))]
-		pub fn sync(origin: OriginFor<T>, utxo_sync: BitcoinUtxoSyncV2) -> DispatchResult {
+		pub fn sync(
+			origin: OriginFor<T>,
+			utxo_sync: BitcoinUtxoSyncV2,
+		) -> DispatchResultWithPostInfo {
 			ensure_none(origin)?;
 			log::info!(
 				"Bitcoin UTXO sync submitted (spent: {:?}, funded {})",
@@ -225,20 +242,36 @@ pub mod pallet {
 				sync_to_block.block_height <= current_confirmed.block_height,
 				Error::<T>::InvalidBitcoinSyncHeight
 			);
-			if let Some(existing_sync) = SynchedBitcoinBlock::<T>::get() {
+			let previous_sync = SynchedBitcoinBlock::<T>::get();
+			if let Some(existing_sync) = &previous_sync {
 				ensure!(
 					sync_to_block.block_height >= existing_sync.block_height,
 					Error::<T>::InvalidBitcoinSyncHeight
 				);
 			}
 
+			let callback_bound =
+				<T::EventHandler as BitcoinUtxoEvents<T::AccountId>>::Weights::utxo_detected();
+			let spent_callback_bound =
+				<T::EventHandler as BitcoinUtxoEvents<T::AccountId>>::Weights::spent();
+			let mut actual_weight = T::WeightInfo::sync(spent.len() as u32, funded.len() as u32)
+				.saturating_sub(callback_bound.saturating_mul(funded.len() as u64))
+				.saturating_sub(spent_callback_bound.saturating_mul(spent.len() as u64));
+			let ignored_orphans = IgnoredOrphanedUtxos::<T>::get();
 			for BitcoinUtxoFunding { lock_id, utxo_ref, satoshis, bitcoin_height, .. } in funded {
+				if ignored_orphans.contains(&utxo_ref) {
+					continue;
+				}
 				let result = with_storage_layer(|| {
 					Self::utxo_detected(lock_id, utxo_ref, satoshis, bitcoin_height)
 				});
-				if let Err(error) = result {
-					log::warn!("Failed to process UTXO {lock_id}: {error:?}");
-					Self::deposit_event(Event::UtxoDetectedError { lock_id, error });
+				match result {
+					Ok(weight) => actual_weight.saturating_accrue(weight.min(callback_bound)),
+					Err(error) => {
+						actual_weight.saturating_accrue(callback_bound);
+						log::warn!("Failed to process UTXO {lock_id}: {error:?}");
+						Self::deposit_event(Event::UtxoDetectedError { lock_id, error });
+					},
 				}
 			}
 
@@ -246,14 +279,28 @@ pub mod pallet {
 				let result = with_storage_layer(|| {
 					Self::utxo_spent(spend.lock_id, spend.utxo_ref, spend.bitcoin_height)
 				});
-				if let Err(error) = result {
-					log::warn!("Failed to mark UTXO {} as spent: {error:?}", spend.lock_id);
-					Self::deposit_event(Event::UtxoSpentError { lock_id: spend.lock_id, error });
+				match result {
+					Ok(weight) => actual_weight.saturating_accrue(weight.min(spent_callback_bound)),
+					Err(error) => {
+						actual_weight.saturating_accrue(spent_callback_bound);
+						log::warn!("Failed to mark UTXO {} as spent: {error:?}", spend.lock_id);
+						Self::deposit_event(Event::UtxoSpentError {
+							lock_id: spend.lock_id,
+							error,
+						});
+					},
 				}
 			}
 
+			// The old boundary was still in this scan. Forget its return receipts only after
+			// processing it, once subsequent scans can no longer replay those outputs.
+			if previous_sync
+				.is_none_or(|previous| previous.block_height < sync_to_block.block_height)
+			{
+				IgnoredOrphanedUtxos::<T>::kill();
+			}
 			SynchedBitcoinBlock::<T>::set(Some(sync_to_block));
-			Ok(())
+			Ok(Some(actual_weight).into())
 		}
 
 		/// Sets the most recent confirmed bitcoin block height (only executable by the Oracle
@@ -332,6 +379,28 @@ pub mod pallet {
 			};
 			LockIdByScriptPubkey::<T>::insert(script_pubkey, lock_id);
 			UtxoAddressByLockId::<T>::insert(lock_id, address);
+			Ok(())
+		}
+
+		fn set_funding_utxos(
+			lock_id: BitcoinLockId,
+			funding_utxos: Vec<UtxoRef>,
+		) -> DispatchResult {
+			ensure!(
+				UtxoAddressByLockId::<T>::contains_key(lock_id),
+				Error::<T>::UtxoAddressNotWatched
+			);
+			let mut tracked = BoundedBTreeSet::<_, T::MaxUtxosPerLock>::new();
+			for utxo_ref in funding_utxos {
+				tracked.try_insert(utxo_ref).map_err(|_| Error::<T>::MaxUtxosExceeded)?;
+			}
+			UtxoRefsByLockId::<T>::insert(lock_id, tracked);
+			Ok(())
+		}
+
+		fn ignore_orphaned_utxo(utxo_ref: UtxoRef) -> DispatchResult {
+			IgnoredOrphanedUtxos::<T>::try_mutate(|refs| refs.try_insert(utxo_ref))
+				.map_err(|_| Error::<T>::MaxIgnoredUtxosExceeded)?;
 			Ok(())
 		}
 
@@ -421,62 +490,68 @@ pub mod pallet {
 			utxo_ref: UtxoRef,
 			satoshis: Satoshis,
 			bitcoin_height: BitcoinHeight,
-		) -> DispatchResult {
+		) -> Result<Weight, DispatchError> {
 			if satoshis < T::MinimumSatoshisPerUtxo::get() {
 				tracing::info!(lock_id = ?lock_id, satoshis = ?satoshis,
 					"UTXO below minimum tracking threshold");
-				return Ok(())
+				return Ok(Weight::zero())
 			}
 
-			let Some(address) = UtxoAddressByLockId::<T>::get(lock_id) else { return Ok(()) };
+			let Some(address) = UtxoAddressByLockId::<T>::get(lock_id) else {
+				return Ok(Weight::zero())
+			};
 			if LockIdByScriptPubkey::<T>::get(address.script_pubkey) != Some(lock_id) {
 				tracing::info!(lock_id = ?lock_id, "UTXO address is not being watched");
-				return Ok(())
+				return Ok(Weight::zero())
 			}
 
 			if UtxoRefsByLockId::<T>::get(lock_id).contains(&utxo_ref) {
 				tracing::info!(lock_id = ?lock_id, satoshis = ?satoshis, utxo_ref = ?utxo_ref, bitcoin_height,
 					"UTXO duplicate received");
-				return Ok(());
+				return Ok(Weight::zero());
 			}
 
-			// Let the consumer classify the output before bounded tracker retention. Bitcoin Locks
-			// records outputs beyond its Lock limit as orphans.
-			T::EventHandler::utxo_detected(lock_id, utxo_ref.clone(), satoshis, bitcoin_height)?;
-			let is_tracked = UtxoRefsByLockId::<T>::try_mutate(lock_id, |refs| {
-				refs.try_insert(utxo_ref.clone()).map_err(|_| ())
-			});
-			if is_tracked.is_err() {
-				tracing::info!(lock_id = ?lock_id, satoshis = ?satoshis, utxo_ref = ?utxo_ref, bitcoin_height,
-					"UTXO handled but not retained because the lock tracking limit was reached");
-			}
+			// The consumer classifies the output and registers backing through set_funding_utxos.
+			let detection = T::EventHandler::utxo_detected(
+				lock_id,
+				utxo_ref.clone(),
+				satoshis,
+				bitcoin_height,
+			)?;
+			let callback_weight = match detection {
+				UtxoDetection::New(weight) => weight,
+				UtxoDetection::Duplicate(weight) => return Ok(weight),
+			};
 			Self::deposit_event(Event::UtxoDetected {
 				lock_id,
 				utxo_ref,
 				satoshis_received: satoshis,
 				bitcoin_height,
 			});
-			Ok(())
+			Ok(callback_weight)
 		}
 
 		pub fn utxo_spent(
 			lock_id: BitcoinLockId,
 			utxo_ref: Option<UtxoRef>,
 			block_height: BitcoinHeight,
-		) -> DispatchResult {
+		) -> Result<Weight, DispatchError> {
 			let refs = match utxo_ref {
 				Some(utxo_ref) => alloc::vec![utxo_ref],
 				None => UtxoRefsByLockId::<T>::get(lock_id).into_iter().collect(),
 			};
+			let mut weight = Weight::zero();
 			for utxo_ref in refs {
 				if !UtxoRefsByLockId::<T>::get(lock_id).contains(&utxo_ref) {
 					continue
 				}
-				T::EventHandler::spent(lock_id, utxo_ref.clone(), block_height)?;
 
+				let spent_weight = T::EventHandler::spent(lock_id, utxo_ref.clone(), block_height)?;
 				Self::deposit_event(Event::UtxoSpent { lock_id, utxo_ref, block_height });
+
+				weight.saturating_accrue(spent_weight);
 			}
-			Ok(())
+			Ok(weight)
 		}
 	}
 

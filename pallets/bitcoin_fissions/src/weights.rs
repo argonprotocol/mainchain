@@ -14,6 +14,11 @@ use argon_primitives::{
 use pallet_prelude::*;
 
 pub trait WeightInfo {
+	fn provider_redeem_lock_satoshis() -> Weight;
+	fn provider_redeem_lock_satoshis_complete() -> Weight;
+	fn provider_extend_lock_guarantees() -> Weight;
+	fn provider_move_to_lock() -> Weight;
+
 	fn provider_has_repayment_window(fissions: u32) -> Weight;
 	fn provider_next_r_value_high_water() -> Weight;
 	fn record_r_value() -> Weight;
@@ -64,6 +69,26 @@ where
 	MintingWeight: BitcoinFissionMintingWeightInfo,
 	LockProviderWeight: BitcoinFissionLockProviderWeightInfo,
 {
+	fn provider_redeem_lock_satoshis() -> Weight {
+		let count = u64::from(T::MaxFissionsPerLock::get());
+		Base::provider_redeem_lock_satoshis().max(Base::provider_redeem_lock_satoshis_complete())
+			.saturating_add(LockProviderWeight::calculate_redemption_amount().saturating_mul(count))
+			.saturating_add(LockProviderWeight::fuse_satoshis().saturating_mul(count))
+			.saturating_add(<T::LiquidRepaymentProvider as LiquidRepaymentProvider<T::AccountId>>::Weights::has_pending_repayment().saturating_mul(count))
+			.saturating_add(PositionProviderWeights::<T>::account_quantity_updated())
+			.saturating_add(MintingWeight::record_mint_repayment())
+			.saturating_add(<T::OperationalAccountsHook as OperationalAccountsHook<T::AccountId, T::Balance>>::Weights::account_bitcoin_amount_changed())
+	}
+	fn provider_redeem_lock_satoshis_complete() -> Weight {
+		Self::provider_redeem_lock_satoshis()
+	}
+	fn provider_extend_lock_guarantees() -> Weight {
+		Base::provider_extend_lock_guarantees()
+	}
+	fn provider_move_to_lock() -> Weight {
+		Base::provider_move_to_lock()
+	}
+
 	fn provider_has_repayment_window(fissions: u32) -> Weight {
 		Base::provider_has_repayment_window(fissions).saturating_add(
 			LockProviderWeight::has_repayment_window().saturating_mul(fissions.into()),
@@ -194,12 +219,35 @@ impl<T: Config> BitcoinFissionsProviderWeightInfo for ProviderWeightAdapter<T> {
 		T::WeightInfo::provider_get_lock_fission_guarantees()
 	}
 
+	fn redeem_lock_satoshis() -> Weight {
+		T::WeightInfo::provider_redeem_lock_satoshis()
+	}
+	fn move_to_lock() -> Weight {
+		T::WeightInfo::provider_move_to_lock()
+	}
+	fn extend_lock_guarantees() -> Weight {
+		T::WeightInfo::provider_extend_lock_guarantees()
+	}
+
 	fn close_for_lock() -> Weight {
 		T::WeightInfo::lock_spent(T::MaxFissionsPerLock::get())
 	}
 }
 
 impl WeightInfo for () {
+	fn provider_redeem_lock_satoshis() -> Weight {
+		Weight::zero()
+	}
+	fn provider_redeem_lock_satoshis_complete() -> Weight {
+		Weight::zero()
+	}
+	fn provider_extend_lock_guarantees() -> Weight {
+		Weight::zero()
+	}
+	fn provider_move_to_lock() -> Weight {
+		Weight::zero()
+	}
+
 	fn provider_has_repayment_window(_: u32) -> Weight {
 		Weight::zero()
 	}

@@ -8,7 +8,7 @@ use pallet_prelude::*;
 use polkadot_sdk::frame_support::traits::StorageInstance;
 
 use crate as pallet_bitcoin_fissions;
-use crate::{Error, FissionByOwnerAndId, FissionIdsByOwnerAndLiquid};
+use crate::{Error, FissionByOwnerAndId};
 use argon_primitives::{
 	bitcoin::{BitcoinHeight, BitcoinLockId, FissionId, Satoshis},
 	providers::{
@@ -344,8 +344,6 @@ pub fn repay_fission(
 	with_storage_layer(|| {
 		let fission = FissionByOwnerAndId::<Test>::get(account_id, fission_id)
 			.ok_or(Error::<Test>::FissionNotFound)?;
-		let liquid_id = fission.liquid_id;
-		let closes = satoshis == fission.satoshis;
 		let amount = MockLockProvider::calculate_redemption_amount(
 			satoshis,
 			fission.microgons_at_target_per_btc,
@@ -362,9 +360,6 @@ pub fn repay_fission(
 		)
 		.map_err(|_| Error::<Test>::InsufficientFunds)?;
 		BitcoinFissions::record_repayment(account_id, amount, liquidity)?;
-		if closes {
-			FissionIdsByOwnerAndLiquid::<Test>::remove((account_id, liquid_id), fission_id);
-		}
 		Ok(amount)
 	})
 }

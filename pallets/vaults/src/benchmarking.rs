@@ -1032,82 +1032,90 @@ mod benchmarks {
 	}
 
 	#[benchmark]
-	fn provider_burn(
+	fn provider_extend_securitization_hold(g: Linear<1, 51>) -> Result<(), BenchmarkError> {
+		let (vault_id, guarantee) =
+			held_guarantees::<T>(g, MAX_SECURITIZATION_RELEASE_SCHEDULE_ENTRIES)?;
+		let guarantees = vec![guarantee; g as usize];
+		#[block]
+		{
+			<Pallet<T> as BitcoinVaultProvider>::extend_securitization_hold(
+				vault_id,
+				&guarantees,
+				10_000,
+				10_001,
+			)
+			.map_err(|_| BenchmarkError::Stop("collateral maturity extension failed"))?;
+		}
+		assert!(VaultsById::<T>::get(vault_id).unwrap().securitization_locked > 0u128.into());
+		Ok(())
+	}
+
+	#[benchmark]
+	fn provider_shrink_securitization(
 		e: Linear<1, MAX_SECURITIZATION_RELEASE_SCHEDULE_ENTRIES>,
 	) -> Result<(), BenchmarkError> {
-		let operator: T::AccountId = account("provider_burn_operator", 0, 0);
-		let collateral = 2_500 * MICROGONS_PER_ARGON;
-		let mut securitization = CosignerGuarantee {
-			basis: BitcoinSecuritizationBasis {
-				satoshis: 100_000_000,
-				microgons_at_target_per_btc: collateral.into(),
-				tick: 0,
-			},
-			guaranteed_microgons: collateral.into(),
-			fund_hold_extensions: Default::default(),
-		};
-		let vault_id = create_vault::<T>(&operator, 13, 5_000 * MICROGONS_PER_ARGON)?;
-		let original = securitization.clone();
-		let funded_satoshis = securitization.basis.satoshis / 1_000;
-		let mut remaining = collateral;
-		for index in 0..e {
-			let amount = if index == e - 1 { remaining } else { collateral / u128::from(e) };
-			remaining -= amount;
-			let height = get_rounded_up_bitcoin_day_height(10_000) + 144 * u64::from(index + 1);
-			securitization
-				.fund_hold_extensions
-				.try_insert(height, amount.into())
-				.map_err(|_| BenchmarkError::Stop("unable to seed Lock extension"))?;
+		let (vault_id, guarantee) = held_guarantees::<T>(1, e)?;
+		#[block]
+		{
+			<Pallet<T> as BitcoinVaultProvider>::shrink_securitization(
+				vault_id, &guarantee, 10_000, false,
+			)
+			.map_err(|_| BenchmarkError::Stop("collateral shrink failed"))?;
 		}
+		assert_eq!(VaultsById::<T>::get(vault_id).unwrap().securitization_locked, 0u128.into());
+		Ok(())
+	}
+
+	// Hold schedules are full at every batch size: only guarantee traversal scales with g.
+	#[benchmark]
+	fn provider_burn(g: Linear<1, 51>) -> Result<(), BenchmarkError> {
+		let (vault_id, guarantee) =
+			held_guarantees::<T>(g, MAX_SECURITIZATION_RELEASE_SCHEDULE_ENTRIES)?;
+		let collateral: u128 = guarantee.guaranteed_microgons.into();
+		let funded_satoshis = guarantee.basis.satoshis / 1_000;
+		let total_funded_satoshis = funded_satoshis * u64::from(g);
 		VaultsById::<T>::try_mutate(vault_id, |vault| {
-			let vault =
-				vault.as_mut().ok_or(BenchmarkError::Stop("benchmark vault should exist"))?;
-			vault
-				.reserve_securitization(&securitization, true, 10_000)
-				.map_err(|_| BenchmarkError::Stop("failed to reserve securitization"))?;
-			// The vault's commitment schedule must describe the same inherited maturities as
-			// the Lock being burned. Replace the original commitment before adding the extensions.
-			vault
-				.update_locked_commitments(
-					&original,
-					10_000,
-					0u128.into(),
-					collateral.into(),
-					false,
-				)
-				.map_err(|_| BenchmarkError::Stop("failed to remove original commitment"))?;
-			vault
-				.update_locked_commitments(
-					&securitization,
-					10_000,
-					0u128.into(),
-					collateral.into(),
-					true,
-				)
-				.map_err(|_| BenchmarkError::Stop("failed to seed extended commitments"))?;
+			let vault = vault.as_mut().ok_or(BenchmarkError::Stop("missing Vault"))?;
 			vault
 				.record_bitcoin_lock_funding(
 					Default::default(),
 					BitcoinLockFunding {
-						funded_satoshis,
-						securitized_satoshis: funded_satoshis,
-						activated_securitization: (collateral / 1_000).into(),
+						funded_satoshis: total_funded_satoshis,
+						securitized_satoshis: total_funded_satoshis,
+						activated_securitization: (collateral / 1_000 * u128::from(g)).into(),
 						is_flexible: false,
 					},
 				)
 				.map_err(|_| BenchmarkError::Stop("failed to activate securitization"))?;
 			Ok::<_, BenchmarkError>(())
 		})?;
-		T::PositionProvider::network_securitized_satoshis_updated(0, funded_satoshis.into())?;
+		T::PositionProvider::network_securitized_satoshis_updated(0, total_funded_satoshis.into())?;
 
+		// Full buckets include this Vault, so tracking exercises their complete decode and encode.
+		let mut release_vaults = BoundedBTreeSet::<_, T::MaxVaults>::new();
+		for id in core::iter::once(vault_id).chain(1..=T::MaxVaults::get()) {
+			if release_vaults.is_full() {
+				break;
+			}
+			release_vaults.try_insert(id).unwrap();
+		}
+		for height in guarantee.fund_hold_extensions.keys() {
+			VaultFundsReleasingByHeight::<T>::insert(height, &release_vaults);
+		}
+
+		let guarantees = vec![guarantee; g as usize];
+		let funded_guarantees: Vec<_> =
+			guarantees.iter().map(|guarantee| (guarantee, funded_satoshis)).collect();
+		// Leave one microgon so the scheduled burn traverses every entry and updates the rank.
+		let market_rate = (5_000 * MICROGONS_PER_ARGON * u128::from(g) - 1).into();
 		#[block]
 		{
 			<Pallet<T> as BitcoinVaultProvider>::burn(
 				vault_id,
-				&[(&securitization, funded_satoshis)],
+				&funded_guarantees,
 				10_000,
 				false,
-				(4_000 * MICROGONS_PER_ARGON).into(),
+				market_rate,
 			)
 			.map_err(|_| BenchmarkError::Stop("failed to burn Bitcoin Lock securitization"))?;
 		}
@@ -1116,7 +1124,11 @@ mod benchmarks {
 			.ok_or(BenchmarkError::Stop("vault missing after burn"))?;
 		assert_eq!(vault.securitization_locked, BalanceOf::<T>::zero());
 		assert_eq!(vault.securitized_satoshis, 0);
-		assert_eq!(vault.get_relock_capacity(), (1_000 * MICROGONS_PER_ARGON).into());
+		assert_eq!(vault.get_relock_capacity(), 1u128.into());
+		assert_eq!(
+			VaultFundsReleasingByHeight::<T>::iter().count(),
+			MAX_SECURITIZATION_RELEASE_SCHEDULE_ENTRIES as usize,
+		);
 		Ok(())
 	}
 
@@ -1388,4 +1400,53 @@ mod benchmarks {
 		);
 		Ok(())
 	}
+}
+
+fn held_guarantees<T: Config>(
+	count: u32,
+	entries: u32,
+) -> Result<(VaultId, CosignerGuarantee<BalanceOf<T>>), BenchmarkError> {
+	let operator: T::AccountId = account("rollover-vault-operator", 0, 0);
+	let amount = 2_500 * MICROGONS_PER_ARGON;
+	let vault_id = create_vault::<T>(&operator, 23, amount * u128::from(count) * 2)?;
+	let mut guarantee = CosignerGuarantee {
+		basis: BitcoinSecuritizationBasis {
+			satoshis: 100_000_000,
+			microgons_at_target_per_btc: amount.into(),
+			tick: 0,
+		},
+		guaranteed_microgons: amount.into(),
+		fund_hold_extensions: Default::default(),
+	};
+	let mut remaining = amount;
+	for index in 0..entries {
+		let allocation =
+			if index + 1 == entries { remaining } else { amount / u128::from(entries) };
+		remaining -= allocation;
+		guarantee
+			.fund_hold_extensions
+			.try_insert(
+				get_rounded_up_bitcoin_day_height(10_000) + 144 * u64::from(index),
+				allocation.into(),
+			)
+			.unwrap();
+	}
+	VaultsById::<T>::try_mutate(vault_id, |entry| {
+		let vault = entry.as_mut().ok_or(BenchmarkError::Stop("missing Vault"))?;
+		vault.securitization_locked = (amount * u128::from(count)).into();
+		vault.securitization_pending_activation = vault.securitization_locked;
+		for _ in 0..count {
+			vault
+				.update_locked_commitments(
+					&guarantee,
+					10_000,
+					0u128.into(),
+					guarantee.guaranteed_microgons,
+					true,
+				)
+				.map_err(|_| BenchmarkError::Stop("commitment fixture overflow"))?;
+		}
+		Ok::<_, BenchmarkError>(())
+	})?;
+	Ok((vault_id, guarantee))
 }

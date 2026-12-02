@@ -41,6 +41,134 @@ pub(crate) fn check<T: Config>() -> Result<(), sp_runtime::TryRuntimeError> {
 			.ok_or("Bitcoin Lock vault index references a missing Lock")?;
 		ensure!(lock.vault_id == vault_id, "Bitcoin Lock vault index references the wrong vault");
 	}
+
+	for (lock_id, request) in LockRolloverRequestsById::<T>::iter() {
+		check_rollover_request::<T>(lock_id, &request)?;
+		ensure!(
+			LockRolloverExpirationsByBitcoinHeight::<T>::get(request.expires_at_bitcoin_height)
+				.contains(&lock_id),
+			"Rollover request is missing its expiry index"
+		);
+		if let Some(previous) = LockRolloverAcceptancesById::<T>::get(lock_id) {
+			ensure!(
+				request.successor_lock_id == previous.request.successor_lock_id,
+				"Fee update changes the successor"
+			);
+			ensure!(
+				request.bitcoin_network_fee > previous.request.bitcoin_network_fee,
+				"Fee update does not increase the accepted fee"
+			);
+		}
+	}
+	for (lock_id, accepted) in LockRolloverAcceptancesById::<T>::iter() {
+		let request = &accepted.request;
+		check_rollover_request::<T>(lock_id, request)?;
+		ensure!(
+			accepted.redemption_amount <= request.max_redemption_amount,
+			"Accepted rollover exceeds the owner's spending limit"
+		);
+		let predecessor = LocksById::<T>::get(lock_id).ok_or("Accepted predecessor is missing")?;
+		let satoshis = predecessor
+			.funded_satoshis
+			.checked_sub(request.bitcoin_network_fee)
+			.ok_or("Accepted fee exceeds its inputs")?;
+		ensure!(
+			predecessor.fissioned_satoshis <= satoshis,
+			"Accepted rollover has not repaid enough Bitcoin for its fee"
+		);
+	}
+
+	for (successor_lock_id, predecessor_lock_id) in
+		LockRolloverPredecessorBySuccessorId::<T>::iter()
+	{
+		let pending = LockRolloverRequestsById::<T>::get(predecessor_lock_id)
+			.is_some_and(|request| request.successor_lock_id == successor_lock_id);
+		let accepted = LockRolloverAcceptancesById::<T>::get(predecessor_lock_id)
+			.is_some_and(|entry| entry.request.successor_lock_id == successor_lock_id);
+		ensure!(pending || accepted, "Rollover successor index references no proposal");
+	}
+	for (lock_id, settlement) in PendingLockRolloverSettlements::<T>::iter() {
+		ensure!(
+			LockRolloverAcceptancesById::<T>::contains_key(lock_id),
+			"Rollover settlement is missing its accepted request"
+		);
+		ensure!(
+			Pallet::<T>::is_rollover_funding(
+				lock_id,
+				&settlement.utxo_ref,
+				settlement.satoshis,
+				settlement.bitcoin_height
+			)?,
+			"Rollover settlement does not match its frozen inputs and fee ceiling"
+		);
+		ensure!(
+			PendingLockExpirations::<T>::contains_key(lock_id),
+			"Failed rollover settlement is missing its retry"
+		);
+	}
+	for (height, lock_ids) in LockRolloverExpirationsByBitcoinHeight::<T>::iter() {
+		for lock_id in lock_ids {
+			ensure!(
+				LockRolloverRequestsById::<T>::get(lock_id)
+					.is_some_and(|request| request.expires_at_bitcoin_height == height),
+				"Rollover expiry index references a missing request"
+			);
+		}
+	}
+	Ok(())
+}
+
+fn check_rollover_request<T: Config>(
+	lock_id: BitcoinLockId,
+	request: &LockRolloverRequest<T>,
+) -> Result<(), sp_runtime::TryRuntimeError> {
+	let predecessor = LocksById::<T>::get(lock_id).ok_or("Rollover predecessor Lock is missing")?;
+	let successor = LocksById::<T>::get(request.successor_lock_id)
+		.ok_or("Rollover successor Lock is missing")?;
+	ensure!(
+		predecessor.owner_account == successor.owner_account,
+		"Rollover changes the Lock owner"
+	);
+	ensure!(predecessor.vault_id == successor.vault_id, "Rollover changes the Vault");
+	ensure!(
+		predecessor.owner_pubkey == successor.owner_pubkey,
+		"Rollover changes the owner Bitcoin key"
+	);
+	ensure!(
+		predecessor.vault_pubkey == successor.vault_pubkey,
+		"Rollover changes the Vault Bitcoin key"
+	);
+	ensure!(
+		predecessor.vault_claim_pubkey == successor.vault_claim_pubkey,
+		"Rollover changes the Vault claim key"
+	);
+	ensure!(
+		successor.vault_claim_height > predecessor.vault_claim_height,
+		"Rollover does not extend the claim height"
+	);
+	ensure!(successor.fissioned_satoshis == 0, "Pending successor has active Fissions");
+	ensure!(successor.funded_satoshis == 0, "Pending successor has active funding");
+	ensure!(
+		successor.cosigner_guarantee.guaranteed_microgons.is_zero(),
+		"Pending successor owns collateral"
+	);
+	ensure!(
+		successor.cosigner_guarantee.basis.satoshis == 0,
+		"Pending successor owns guarantee capacity"
+	);
+	ensure!(
+		LockRolloverPredecessorBySuccessorId::<T>::get(request.successor_lock_id) == Some(lock_id),
+		"Rollover successor index disagrees with its request"
+	);
+	let releaser = Pallet::<T>::create_rollover_releaser(
+		&predecessor,
+		successor.utxo_script_pubkey.into(),
+		request.bitcoin_network_fee,
+	)?;
+	ensure!(
+		releaser.psbt.unsigned_tx.compute_txid() == request.expected_transaction_id.clone().into(),
+		"Rollover transaction no longer matches its frozen inputs and successor"
+	);
 	Ok(())
 }
 
