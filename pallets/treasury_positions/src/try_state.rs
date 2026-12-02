@@ -1,4 +1,5 @@
 use crate::{pallet::STORAGE_VERSION, *};
+use alloc::collections::BTreeMap;
 
 pub(crate) fn check<T: Config>() -> Result<(), sp_runtime::TryRuntimeError> {
 	ensure!(
@@ -25,7 +26,18 @@ pub(crate) fn check<T: Config>() -> Result<(), sp_runtime::TryRuntimeError> {
 	let mut bonds = 0u128;
 	let mut stakes = 0u128;
 	let mut fission_liquidity = T::Balance::zero();
-	for position in PositionsByAccount::<T>::iter_values() {
+	let mut active_bids = BTreeMap::<T::AccountId, T::Balance>::new();
+	let mut pending_mining_accounts = BTreeMap::<FrameId, u32>::new();
+	for (account, bid) in T::BlockRewardAccountsProvider::get_active_mining_bids() {
+		let cost = active_bids.entry(account).or_default();
+		*cost = cost.checked_add(&bid.into()).ok_or("Active mining bid costs overflow")?;
+	}
+	for (account, position) in PositionsByAccount::<T>::iter() {
+		ensure!(
+			position.mining_cost_basis_microgons ==
+				active_bids.remove(&account).unwrap_or_default(),
+			"Mining cost basis differs from active accepted bids"
+		);
 		let mining_mints = mining_index
 			.checked_sub(&position.mining_mint_checkpoint)
 			.and_then(|rate| rate.checked_mul(&u128::from(position.mining_seats).into()))
@@ -38,6 +50,9 @@ pub(crate) fn check<T: Config>() -> Result<(), sp_runtime::TryRuntimeError> {
 			.checked_add(&position.collect_accrued.mining_micronots)
 			.ok_or("Mining micronot accrual overflows")?;
 		if let Some(pending) = position.pending_mining_rewards {
+			if !pending.micronots.is_zero() {
+				*pending_mining_accounts.entry(pending.frame_id).or_default() += 1;
+			}
 			accrued = accrued
 				.checked_add(&pending.microgons)
 				.ok_or("Pending mining ARGON accrual overflows")?;
@@ -66,6 +81,18 @@ pub(crate) fn check<T: Config>() -> Result<(), sp_runtime::TryRuntimeError> {
 			);
 		}
 	}
+	ensure!(active_bids.is_empty(), "An active mining rewards account has no Treasury position");
+	for (frame, record) in MiningArgonotPriceByFrame::<T>::iter() {
+		ensure!(record.pending_accounts > 0, "Unused mining frame price was not removed");
+		ensure!(
+			Some(record.pending_accounts) == pending_mining_accounts.remove(&frame),
+			"Mining frame price references differ from pending account rewards"
+		);
+	}
+	ensure!(
+		pending_mining_accounts.is_empty(),
+		"Pending mining rewards have no frame price reference"
+	);
 
 	let funding = CollectTotals::<T>::get();
 	let outstanding = checked_total(funding.funded)?

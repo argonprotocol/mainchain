@@ -45,7 +45,13 @@ where
 	fn allocate_mining_mint(_: FrameId, _: Balance, _: u32) -> Result<bool, DispatchError> {
 		Ok(true)
 	}
-	fn mining_seats_changed(_: &AccountId, _: u32, _: u32) -> DispatchResult {
+	fn mining_seats_changed(
+		_: &AccountId,
+		_: u32,
+		_: u32,
+		_: Balance,
+		_: Balance,
+	) -> DispatchResult {
 		Ok(())
 	}
 	fn mint_mining_reward(_: &AccountId, _: CollectSource, _: Balance) -> DispatchResult {

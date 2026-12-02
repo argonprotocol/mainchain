@@ -134,8 +134,14 @@ impl BlockRewardAccountsProvider<u64> for StaticBlockRewardAccountsProvider {
 	fn get_mint_rewards_accounts() -> Vec<(u64, FrameId)> {
 		MinerRewardsAccounts::get()
 	}
-	fn get_mining_seat_changes() -> (Vec<u64>, Vec<u64>) {
-		(RetiredMiningAccounts::get(), ActivatedMiningAccounts::get())
+	fn get_mining_seat_changes() -> (Vec<(u64, Balance)>, Vec<(u64, Balance)>) {
+		(
+			RetiredMiningAccounts::get().into_iter().map(|account| (account, 100)).collect(),
+			ActivatedMiningAccounts::get()
+				.into_iter()
+				.map(|account| (account, 100))
+				.collect(),
+		)
 	}
 	fn is_compute_block_eligible_for_rewards() -> bool {
 		todo!()
@@ -165,7 +171,7 @@ pub fn new_test_ext() -> TestState {
 		ext.execute_with(|| {
 			TreasuryPositions::in_code_storage_version().put::<TreasuryPositions>();
 			for (account, _) in MinerRewardsAccounts::get() {
-				TreasuryPositions::mining_seats_changed(&account, 0, 1).unwrap();
+				TreasuryPositions::mining_seats_changed(&account, 0, 1, 0, 100).unwrap();
 			}
 		});
 		ext
@@ -211,4 +217,5 @@ impl pallet_treasury_positions::Config for Test {
 	type VaultEarningsProvider = ();
 	type OperationalAccountProvider = ();
 	type WeightInfo = ();
+	type PriceProvider = StaticPriceProvider;
 }

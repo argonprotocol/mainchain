@@ -4846,7 +4846,7 @@ fn mint_cohort_counts_and_account_changes_preserve_closing_frame_membership() {
 				.map(|account_id| Registration::<Test> {
 					account_id,
 					external_funding_account: Some(9),
-					bid: 0,
+					bid: account_id as u128 * 100,
 					argonots: 0,
 					authority_keys: account_id.into(),
 					starting_frame_id: cohort,
@@ -4870,8 +4870,13 @@ fn mint_cohort_counts_and_account_changes_preserve_closing_frame_membership() {
 		let mut cohorts = MiningSlots::get_mint_rewards_cohorts();
 		cohorts.sort();
 		assert_eq!(cohorts, vec![(1, 2), (2, 1)]);
-		assert_eq!(MiningSlots::get_mining_seat_changes(), (vec![9, 9], vec![9]));
-		assert_eq!(MiningSlots::get_active_mining_rewards_accounts(), vec![9, 9]);
+		assert_eq!(
+			MiningSlots::get_mining_seat_changes(),
+			(vec![(9, 100), (9, 200)], vec![(9, 400)])
+		);
+		let mut active_bids = MiningSlots::get_active_mining_bids();
+		active_bids.sort();
+		assert_eq!(active_bids, vec![(9, 300), (9, 400)]);
 	});
 }
 

@@ -2,6 +2,7 @@ use super::*;
 use crate::pallet::STORAGE_VERSION;
 use argon_primitives::MICROGONS_PER_ARGON;
 use frame_benchmarking::v2::*;
+use frame_support::traits::Hooks;
 use frame_system::RawOrigin;
 
 // Whole bond/stake quantities and microgon liquidity at the certification and full-earnings levels.
@@ -13,8 +14,61 @@ mod benchmarks {
 	use super::*;
 
 	#[benchmark]
+	fn on_initialize() {
+		pallet_prelude::benchmarking::reset_benchmark_mining_clock();
+		pallet_prelude::benchmarking::reset_benchmark_price_provider_state();
+		#[cfg(test)]
+		crate::mock::NewFrame::set(Some(1));
+		MiningArgonotPriceByFrame::<T>::insert(
+			0,
+			MiningArgonotFrame::<T::Balance> { pending_accounts: 1, microgons_per_argonot: None },
+		);
+		let price = T::PriceProvider::get_average_microgons_per_argonot(0).unwrap();
+		#[block]
+		{
+			Pallet::<T>::on_initialize(1u32.into());
+		}
+		assert_eq!(
+			MiningArgonotPriceByFrame::<T>::get(0).unwrap().microgons_per_argonot,
+			Some(price)
+		);
+	}
+
+	#[benchmark]
+	fn mining_cost_basis() {
+		let owner: T::AccountId = account("mining-beneficiary", 0, 0);
+		let position = certified_position::<T>();
+		let basis = position.mining_cost_basis_microgons;
+		PositionsByAccount::<T>::insert(&owner, position);
+		#[block]
+		{
+			assert_eq!(Pallet::<T>::mining_cost_basis(&owner), basis);
+		}
+	}
+
+	#[benchmark]
+	fn mining_micronot_value_in_microgons() {
+		let owner: T::AccountId = account("mining-beneficiary", 0, 0);
+		let amount: T::Balance = (FULL_EARNINGS_AMOUNT * MICROGONS_PER_ARGON).into();
+		let mut position = certified_position::<T>();
+		position.pending_mining_rewards =
+			Some(PendingMiningRewards { frame_id: 0, microgons: amount, micronots: amount });
+		let price = T::PriceProvider::get_average_microgons_per_argonot(0).unwrap();
+		let value = Pallet::<T>::micronot_value(amount, price).unwrap();
+		MiningArgonotPriceByFrame::<T>::remove(0);
+		PositionsByAccount::<T>::insert(&owner, position.clone());
+		#[block]
+		{
+			assert_eq!(Pallet::<T>::mining_micronot_value_in_microgons(&owner), Some(value));
+		}
+		assert_eq!(PositionsByAccount::<T>::get(owner), Some(position));
+	}
+
+	#[benchmark]
 	fn allocate_mining_mint() {
 		STORAGE_VERSION.put::<Pallet<T>>();
+		// Seat changes are measured separately and composed by the provider weight adapter.
+		pallet_prelude::benchmarking::set_benchmark_block_reward_accounts_count(0);
 		#[block]
 		{
 			assert!(Pallet::<T>::allocate_mining_mint(1, 1_000_000u128.into(), 1440).unwrap());
@@ -27,6 +81,7 @@ mod benchmarks {
 		let owner: T::AccountId = account("mining-beneficiary", 0, 0);
 		let mut position = certified_position::<T>();
 		position.mining_seats = 144;
+		let original_cost = position.mining_cost_basis_microgons;
 		PositionsByAccount::<T>::insert(&owner, position);
 		MiningMintIndex::<T>::put(MiningMintIndexState {
 			microgons_per_seat: 1_000_000u128.into(),
@@ -34,12 +89,14 @@ mod benchmarks {
 		});
 		#[block]
 		{
-			Pallet::<T>::mining_seats_changed(&owner, 1, 1).unwrap();
+			Pallet::<T>::mining_seats_changed(&owner, 1, 1, 100u128.into(), 200u128.into())
+				.unwrap();
 		}
 		assert_eq!(
-			PositionsByAccount::<T>::get(owner).unwrap().collect_accrued.mining_mints,
+			PositionsByAccount::<T>::get(&owner).unwrap().collect_accrued.mining_mints,
 			144_000_000u128.into()
 		);
+		assert_eq!(Pallet::<T>::mining_cost_basis(&owner), original_cost + 100u128.into());
 	}
 
 	#[benchmark]
@@ -184,6 +241,10 @@ mod benchmarks {
 		};
 		position.pending_mining_rewards =
 			Some(PendingMiningRewards { frame_id: 0, microgons: earnings, micronots: earnings });
+		MiningArgonotPriceByFrame::<T>::insert(
+			0,
+			MiningArgonotFrame::<T::Balance> { pending_accounts: 2, microgons_per_argonot: None },
+		);
 		let mut amounts = position.collect_accrued;
 		amounts.mining_earnings += earnings;
 		amounts.mining_micronots += earnings;
@@ -202,6 +263,7 @@ mod benchmarks {
 		assert_eq!(position.collect_accrued, CollectAmounts::default());
 		assert_eq!(position.collected, amounts);
 		assert!(position.pending_mining_rewards.is_none());
+		assert!(position.mining_micronot_value_in_microgons.is_some());
 	}
 
 	#[benchmark]
@@ -283,18 +345,24 @@ mod benchmarks {
 		let mut position = certified_position::<T>();
 		position.pending_mining_rewards =
 			Some(PendingMiningRewards { frame_id: 0, microgons: amount, micronots: amount });
+		MiningArgonotPriceByFrame::<T>::insert(
+			0,
+			MiningArgonotFrame::<T::Balance> { pending_accounts: 2, microgons_per_argonot: None },
+		);
 		PositionsByAccount::<T>::insert(&owner, position);
 		STORAGE_VERSION.put::<Pallet<T>>();
 
 		#[block]
 		{
-			Pallet::<T>::accrue(&owner, CollectSource::MiningEarnings, amount).unwrap();
+			Pallet::<T>::accrue(&owner, CollectSource::MiningArgonots, amount).unwrap();
 		}
 
 		let position = PositionsByAccount::<T>::get(owner).unwrap();
 		assert_eq!(position.collect_accrued.mining_earnings, amount);
 		assert_eq!(position.collect_accrued.mining_micronots, amount);
-		assert_eq!(position.pending_mining_rewards.unwrap().microgons, amount);
+		assert_eq!(position.pending_mining_rewards.unwrap().micronots, amount);
+		assert_eq!(MiningArgonotPriceByFrame::<T>::get(0).unwrap().pending_accounts, 1);
+		assert!(position.mining_micronot_value_in_microgons.is_some());
 	}
 
 	#[benchmark]
@@ -432,11 +500,15 @@ mod benchmarks {
 			(FULL_EARNINGS_AMOUNT * MICROGONS_PER_ARGON).into()
 		);
 	}
+
+	impl_benchmark_test_suite!(Pallet, crate::mock::new_test_ext(), crate::mock::Test);
 }
 
 // Seed a populated account at certification levels; proof estimates still use MaxEncodedLen.
 fn certified_position<T: Config>() -> Position<T::Balance> {
 	Position {
+		mining_cost_basis_microgons: (CERTIFICATION_AMOUNT * MICROGONS_PER_ARGON).into(),
+		mining_micronot_value_in_microgons: Some(0u128.into()),
 		bond_principal: (CERTIFICATION_AMOUNT * MICROGONS_PER_ARGON).into(),
 		quantities: PositionQuantities {
 			bonds: CERTIFICATION_AMOUNT,

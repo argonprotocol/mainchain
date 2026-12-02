@@ -24,6 +24,7 @@ impl pallet_balances::Config for Test {
 }
 impl Config for Test {
 	type BurnEventHandler = ();
+	type PriceProvider = MockPriceProvider;
 	type OwnershipCurrency = Ownership;
 	type BlockRewardAccountsProvider = MockMiningAccounts;
 	type BitcoinPositionProvider = ();
@@ -46,6 +47,11 @@ frame_support::parameter_types! {
 	pub const TreasuryPositionsPalletId: frame_support::PalletId = frame_support::PalletId(*b"arg/colt");
 	pub static CurrentFrame: FrameId = 1;
 	pub static ActiveMiningAccounts: Vec<u64> = vec![];
+	pub static ActiveMiningBids: Vec<(u64, Balance)> = vec![];
+	pub static MiningSeatChanges: (Vec<(u64, Balance)>, Vec<(u64, Balance)>) = (vec![], vec![]);
+	pub static NewFrame: Option<FrameId> = None;
+	pub static FrameArgonotPrices: BTreeMap<FrameId, u128> = BTreeMap::new();
+	pub static CurrentArgonotPrice: Option<u128> = Some(1_000_000);
 	pub static AfterFrameStart: bool = false;
 	pub static ProvedThrough: BTreeMap<u64, [FrameId; 2]> = BTreeMap::new();
 	pub storage CollectedThrough: BTreeMap<u64, [FrameId; 2]> = BTreeMap::new();
@@ -99,6 +105,11 @@ impl OperationalAccountProvider<u64> for MockOperationalAccounts {
 pub fn new_test_ext() -> polkadot_sdk::sp_io::TestExternalities {
 	CurrentFrame::set(1);
 	ActiveMiningAccounts::set(vec![]);
+	ActiveMiningBids::set(vec![]);
+	MiningSeatChanges::set((vec![], vec![]));
+	NewFrame::set(None);
+	CurrentArgonotPrice::set(Some(1_000_000));
+	FrameArgonotPrices::set((0..=20).map(|frame| (frame, 1_000_000)).collect());
 	ProvedThrough::set(BTreeMap::new());
 	RuntimeGenesisConfig::default().build_storage().unwrap().into()
 }
@@ -109,7 +120,7 @@ impl argon_primitives::MiningFrameTransitionProvider for CurrentFrame {
 		Self::get()
 	}
 	fn is_new_frame_started() -> Option<FrameId> {
-		None
+		NewFrame::get()
 	}
 }
 
@@ -143,7 +154,45 @@ impl BlockRewardAccountsProvider<u64> for MockMiningAccounts {
 	fn get_mint_rewards_accounts() -> Vec<(u64, FrameId)> {
 		ActiveMiningAccounts::get().into_iter().map(|account| (account, 1)).collect()
 	}
+	fn get_active_mining_bids() -> Vec<(u64, Balance)> {
+		ActiveMiningBids::get()
+	}
+	fn get_mining_seat_changes() -> (Vec<(u64, Balance)>, Vec<(u64, Balance)>) {
+		MiningSeatChanges::get()
+	}
 	fn is_compute_block_eligible_for_rewards() -> bool {
 		false
+	}
+}
+
+pub struct MockPriceProvider;
+impl PriceProvider<u128> for MockPriceProvider {
+	type Weights = ();
+	fn get_latest_btc_price_in_usd() -> Option<FixedU128> {
+		None
+	}
+	fn get_latest_argon_price_in_usd() -> Option<FixedU128> {
+		Some(FixedU128::from_u32(1))
+	}
+	fn get_argonot_price_in_usd() -> Option<FixedU128> {
+		CurrentArgonotPrice::get().map(|price| FixedU128::from_rational(price, 1_000_000))
+	}
+	fn get_target_argon_price_in_usd() -> Option<FixedU128> {
+		Some(FixedU128::from_u32(1))
+	}
+	fn get_average_microgons_per_argonot(frame: FrameId) -> Option<u128> {
+		FrameArgonotPrices::get().get(&frame).copied()
+	}
+	fn get_argon_cpi() -> Option<argon_primitives::ArgonCPI> {
+		None
+	}
+	fn get_average_cpi_for_ticks(_: (Tick, Tick)) -> argon_primitives::ArgonCPI {
+		Default::default()
+	}
+	fn get_circulation() -> u128 {
+		0
+	}
+	fn get_redemption_r_value() -> Option<FixedU128> {
+		None
 	}
 }

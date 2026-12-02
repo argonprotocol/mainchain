@@ -536,6 +536,12 @@ pub trait TreasuryPositionProviderWeightInfo {
 	fn mint_mining_reward() -> Weight {
 		Self::fund().saturating_add(Self::accrue())
 	}
+	fn mining_cost_basis() -> Weight {
+		Weight::zero()
+	}
+	fn mining_micronot_value_in_microgons() -> Weight {
+		Weight::zero()
+	}
 
 	fn allocate_mining_mint() -> Weight {
 		Weight::zero()
@@ -622,8 +628,9 @@ pub trait TreasuryPositionProvider<AccountId, Balance: Codec + MaxEncodedLen> {
 	{
 		Err(DispatchError::Unavailable)
 	}
-	/// Attempt a completed frame's expansion mint once. False means it was already attempted.
-	/// Funding failure leaves the index unchanged and consumes the frame; seats must still rotate.
+	/// Attempt a completed frame's expansion mint, then rotate its seats and accepted bid costs.
+	/// False means it was already attempted. Funding failure leaves the index unchanged but still
+	/// rotates seats and consumes the frame.
 	fn allocate_mining_mint(
 		_frame: FrameId,
 		_per_seat: Balance,
@@ -633,8 +640,31 @@ pub trait TreasuryPositionProvider<AccountId, Balance: Codec + MaxEncodedLen> {
 	}
 	/// Settle the old seat count before applying activation or retirement in an accepted mining
 	/// frame.
-	fn mining_seats_changed(_account: &AccountId, _removed: u32, _added: u32) -> DispatchResult {
+	/// Removed and added bid costs are aggregate accepted bids in microgons, alongside seat counts.
+	fn mining_seats_changed(
+		_account: &AccountId,
+		_removed: u32,
+		_added: u32,
+		_removed_cost: Balance,
+		_added_cost: Balance,
+	) -> DispatchResult {
 		Err(DispatchError::Unavailable)
+	}
+	/// Aggregate accepted bid cost of this rewards account's active mining seats, in microgons.
+	fn mining_cost_basis(_account: &AccountId) -> Balance
+	where
+		Balance: Default,
+	{
+		Balance::default()
+	}
+	/// Lifetime ARGON value of earned ARGNOT rewards from completed frames, including closed
+	/// pending rewards. None means a required price was unavailable or the value overflowed.
+	/// This read never collects, settles storage, or changes the earning-frame price.
+	fn mining_micronot_value_in_microgons(_account: &AccountId) -> Option<Balance>
+	where
+		Balance: Default,
+	{
+		Some(Balance::default())
 	}
 	/// Mint a mining block reward into custody and credit its beneficiary after funding succeeds.
 	/// Mining block rewards and fees remain pending until their earning frame closes.

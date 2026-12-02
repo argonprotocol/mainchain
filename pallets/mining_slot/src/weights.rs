@@ -12,6 +12,9 @@ use pallet_prelude::*;
 
 /// Weight functions needed for this pallet.
 pub trait WeightInfo {
+	fn provider_get_active_mining_bids() -> Weight {
+		Weight::zero()
+	}
 	fn provider_get_mint_rewards_cohorts() -> Weight {
 		Weight::zero()
 	}
@@ -112,6 +115,9 @@ where
 	PriceProviderWeight: PriceProviderWeightInfo,
 	OperationalAccountProviderWeight: OperationalAccountProviderWeightInfo,
 {
+	fn provider_get_active_mining_bids() -> Weight {
+		Base::provider_get_active_mining_bids()
+	}
 	fn provider_get_mint_rewards_cohorts() -> Weight {
 		Base::provider_get_mint_rewards_cohorts()
 	}
@@ -277,6 +283,9 @@ impl<T: crate::Config> MiningSlotProviderWeightInfo for ProviderWeightAdapter<T>
 }
 
 impl<T: crate::Config> BlockRewardAccountsProviderWeightInfo for ProviderWeightAdapter<T> {
+	fn get_active_mining_bids() -> Weight {
+		T::WeightInfo::provider_get_active_mining_bids()
+	}
 	fn get_mint_rewards_cohorts() -> Weight {
 		T::WeightInfo::provider_get_mint_rewards_cohorts()
 	}

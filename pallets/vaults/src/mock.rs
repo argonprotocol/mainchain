@@ -471,6 +471,7 @@ impl pallet_treasury_positions::Config for Test {
 	type MiningFrameTransitionProvider = StaticMiningFrameProvider;
 	type Currency = Balances;
 	type WeightInfo = ();
+	type PriceProvider = StaticPriceProvider;
 }
 
 pub fn vault_earnings(account: u64) -> Balance {

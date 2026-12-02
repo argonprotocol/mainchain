@@ -564,7 +564,7 @@ fn it_pays_bitcoin_mints() {
 		IsNewFrameStart::set(Some(2));
 		CurrentFrameId::set(2);
 		MinerRewardsAccounts::set(vec![(10, 1)]);
-		assert_ok!(TreasuryPositions::mining_seats_changed(&10, 0, 1));
+		assert_ok!(TreasuryPositions::mining_seats_changed(&10, 0, 1, 0, 0));
 		BlockMintAction::<Test>::kill();
 		Mint::on_finalize(3);
 		let miner_amount = 10;
@@ -847,12 +847,14 @@ fn frame_mint_settles_retiring_seats_before_new_seats_and_runs_once() {
 		Mint::on_finalize(1);
 		let owner = PositionsByAccount::<Test>::get(1).unwrap();
 		assert_eq!(owner.mining_seats, 1);
+		assert_eq!(owner.mining_cost_basis_microgons, 100);
 		assert_eq!(owner.collect_accrued.mining_mints, 20);
 		assert_eq!(PositionsByAccount::<Test>::get(2).unwrap().mining_mint_checkpoint, 10);
 		let issuance = Balances::total_issuance();
 		Mint::on_finalize(1);
 		assert_eq!(Balances::total_issuance(), issuance);
 		assert_eq!(PositionsByAccount::<Test>::get(2).unwrap().mining_seats, 1);
+		assert_eq!(TreasuryPositions::mining_cost_basis(&2), 100);
 
 		IsNewFrameStart::set(Some(3));
 		MinerRewardsAccounts::set(vec![(1, 1), (2, 2)]);
@@ -873,6 +875,8 @@ fn frame_mint_settles_retiring_seats_before_new_seats_and_runs_once() {
 		assert_eq!(Balances::total_issuance(), issuance);
 		assert_eq!(MiningMintIndex::<Test>::get().last_processed_frame, Some(3));
 		assert_eq!(PositionsByAccount::<Test>::get(1).unwrap().mining_seats, 0);
+		assert_eq!(TreasuryPositions::mining_cost_basis(&1), 0);
+		assert_eq!(TreasuryPositions::mining_cost_basis(&3), 100);
 		assert_eq!(PositionsByAccount::<Test>::get(3).unwrap().mining_seats, 1);
 	});
 }

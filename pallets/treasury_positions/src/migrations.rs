@@ -1,7 +1,16 @@
 #[cfg(feature = "try-runtime")]
 use crate::pallet::STORAGE_VERSION;
-use crate::{Config, EarningPositions, Pallet, Position, PositionsByAccount};
-use argon_primitives::treasury::{PositionQuantities, UpstreamPosition};
+use crate::{
+	weights::{MiningAccountsWeights, MiningFrameWeights, MiningPriceWeights},
+	Config, EarningPositions, Pallet, Position, PositionsByAccount,
+};
+use alloc::collections::BTreeMap;
+use argon_primitives::{
+	treasury::{PositionQuantities, UpstreamPosition},
+	BlockRewardAccountsProvider, BlockRewardAccountsProviderWeightInfo,
+	MiningFrameTransitionProvider, MiningFrameTransitionProviderWeightInfo, PriceProvider,
+	PriceProviderWeightInfo,
+};
 #[cfg(any(test, feature = "try-runtime"))]
 use frame_support::storage::unhashed;
 use frame_support::{migrations::VersionedMigration, traits::UncheckedOnRuntimeUpgrade};
@@ -33,15 +42,18 @@ pub type PendingMiningRewardsMigration<T> = VersionedMigration<
 	<T as frame_system::Config>::DbWeight,
 >;
 
-/// Preserve accrued rewards: V3 did not retain their earning frames, so only new rewards can wait
-/// for frame closure. No balances, funding counters or provider references change.
+/// Preserve rewards and establish their opening ARGNOT valuation from an available price.
+/// V3 has no earning-frame attribution. New rewards use their own completed-frame averages.
 pub struct InitializePendingMiningRewards<T>(PhantomData<T>);
 
 impl<T: Config> UncheckedOnRuntimeUpgrade for InitializePendingMiningRewards<T> {
 	fn on_runtime_upgrade() -> Weight {
+		let price = opening_price::<T>();
+		let bids = active_bid_costs::<T>();
 		let mut accounts = 0u64;
-		PositionsByAccount::<T>::translate::<PositionV3<T::Balance>, _>(|_, previous| {
+		PositionsByAccount::<T>::translate::<PositionV3<T::Balance>, _>(|account, previous| {
 			accounts.saturating_accrue(1);
+			let value = opening_value::<T>(&previous, price);
 			Some(Position {
 				bond_principal: previous.bond_principal,
 				quantities: previous.quantities,
@@ -52,48 +64,107 @@ impl<T: Config> UncheckedOnRuntimeUpgrade for InitializePendingMiningRewards<T> 
 				mining_seats: previous.mining_seats,
 				mining_mint_checkpoint: previous.mining_mint_checkpoint,
 				pending_mining_rewards: None,
+				mining_cost_basis_microgons: bids.get(&account).copied().unwrap_or_default(),
+				mining_micronot_value_in_microgons: value,
 			})
 		});
-		T::DbWeight::get().reads_writes(accounts, accounts)
+		T::DbWeight::get()
+			.reads_writes(accounts, accounts)
+			.saturating_add(MiningAccountsWeights::<T>::get_active_mining_bids())
+			.saturating_add(MiningFrameWeights::<T>::get_current_frame_id())
+			.saturating_add(MiningPriceWeights::<T>::get_average_microgons_per_argonot())
+			// Bound both the direct quote fallback and the retained floor fallback.
+			.saturating_add(
+				MiningPriceWeights::<T>::get_lowest_microgons_per_argonot().saturating_mul(2),
+			)
 	}
 
 	#[cfg(feature = "try-runtime")]
 	fn pre_upgrade() -> Result<Vec<u8>, TryRuntimeError> {
-		let mut positions = Vec::<(T::AccountId, Vec<u8>)>::new();
+		let price = opening_price::<T>();
+		let bids = active_bid_costs::<T>();
+		for account in bids.keys() {
+			ensure!(
+				PositionsByAccount::<T>::contains_key(account),
+				"An active mining account has no V3 position"
+			);
+		}
+		let mut positions = Vec::new();
 		for account in PositionsByAccount::<T>::iter_keys() {
 			let previous = unhashed::get::<PositionV3<T::Balance>>(
 				&PositionsByAccount::<T>::hashed_key_for(&account),
 			)
 			.ok_or("Cannot decode a released V3 position")?;
-			positions.push((account, previous.encode()));
+			let value = opening_value::<T>(&previous, price)
+				.ok_or("Historical ARGNOT earnings have no usable opening valuation")?;
+			let cost = bids.get(&account).copied().unwrap_or_default();
+			positions.push((account, previous.encode(), cost, value));
 		}
 		Ok(positions.encode())
 	}
 
 	#[cfg(feature = "try-runtime")]
 	fn post_upgrade(state: Vec<u8>) -> Result<(), TryRuntimeError> {
-		let positions = Vec::<(T::AccountId, Vec<u8>)>::decode(&mut &state[..])
-			.map_err(|_| "Cannot decode pending mining upgrade snapshot")?;
+		let positions =
+			Vec::<(T::AccountId, Vec<u8>, T::Balance, T::Balance)>::decode(&mut &state[..])
+				.map_err(|_| "Cannot decode mining upgrade snapshot")?;
 		ensure!(
 			StorageVersion::get::<Pallet<T>>() == STORAGE_VERSION,
-			"Pending mining version wrapper did not complete"
+			"Mining migration version wrapper did not complete"
 		);
 		ensure!(
 			PositionsByAccount::<T>::iter_keys().count() == positions.len(),
-			"Pending mining migration changed the account set"
+			"Mining migration changed the account set"
 		);
-		for (account, mut previous) in positions {
-			let position = PositionsByAccount::<T>::get(account)
+		for (account, previous, cost, value) in positions {
+			let position = PositionsByAccount::<T>::get(&account)
 				.ok_or("Migrated mining position is missing")?;
-			// The only layout addition is an empty Option at the end of the V3 encoding.
-			previous.push(0);
 			ensure!(
-				position.encode() == previous,
-				"Pending mining migration changed a V3 position"
+				position.encode().starts_with(&previous),
+				"Mining migration changed preserved V3 data"
+			);
+			ensure!(
+				(
+					position.pending_mining_rewards,
+					position.mining_cost_basis_microgons,
+					position.mining_micronot_value_in_microgons
+				) == (None, cost, Some(value)),
+				"Mining migration initialized incorrect fields"
 			);
 		}
 		Ok(())
 	}
+}
+
+fn opening_price<T: Config>() -> Option<T::Balance> {
+	let completed_frame =
+		T::MiningFrameTransitionProvider::get_current_frame_id().saturating_sub(1);
+	T::PriceProvider::get_average_microgons_per_argonot(completed_frame)
+		.or_else(T::PriceProvider::get_microgons_per_argonot)
+		.or_else(|| T::PriceProvider::get_lowest_microgons_per_argonot(u64::MAX))
+}
+
+fn opening_value<T: Config>(
+	previous: &PositionV3<T::Balance>,
+	price: Option<T::Balance>,
+) -> Option<T::Balance> {
+	let micronots = previous
+		.collect_accrued
+		.mining_micronots
+		.checked_add(&previous.collected.mining_micronots)?;
+	if micronots.is_zero() {
+		return Some(T::Balance::zero())
+	}
+	Pallet::<T>::micronot_value(micronots, price?)
+}
+
+fn active_bid_costs<T: Config>() -> BTreeMap<T::AccountId, T::Balance> {
+	let mut bids = BTreeMap::<T::AccountId, T::Balance>::new();
+	for (account, bid) in T::BlockRewardAccountsProvider::get_active_mining_bids() {
+		let total = bids.entry(account).or_default();
+		total.saturating_accrue(bid.into());
+	}
+	bids
 }
 
 #[cfg(test)]
@@ -105,8 +176,20 @@ mod tests {
 	#[test]
 	fn v3_upgrade_preserves_accrued_rewards_and_gates_only_new_mining_rewards() {
 		new_test_ext().execute_with(|| {
+			FrameArgonotPrices::mutate(|prices| {
+				prices.insert(0, 2_000_000);
+			});
+			CurrentArgonotPrice::set(Some(99_000_000));
+			ActiveMiningBids::set(vec![(9, 111), (9, 222)]);
 			assert_ok!(TreasuryPositions::fund(CollectSource::MiningEarnings, 30));
-			assert_ok!(TreasuryPositions::fund(CollectSource::MiningArgonots, 10));
+			assert_ok!(TreasuryPositions::fund(CollectSource::MiningArgonots, 30));
+			assert_ok!(<Ownership as Mutate<u64>>::transfer(
+				&TreasuryPositions::account_id(),
+				&9,
+				20,
+				Preservation::Preserve
+			));
+			CollectTotals::<Test>::mutate(|totals| totals.collected.mining_micronots = 20);
 			assert_ok!(TreasuryPositions::fund(CollectSource::MiningMints, 14));
 			MiningMintIndex::<Test>::put(MiningMintIndexState {
 				microgons_per_seat: 7,
@@ -121,6 +204,7 @@ mod tests {
 					..Default::default()
 				},
 				mining_seats: 2,
+				collected: CollectAmounts { mining_micronots: 20, ..Default::default() },
 				mining_mint_checkpoint: 7,
 				..Default::default()
 			};
@@ -140,16 +224,23 @@ mod tests {
 			assert_eq!(Ownership::total_issuance(), issuance.1);
 			assert_eq!(CollectTotals::<Test>::get(), funding);
 			assert_eq!(System::providers(&9), providers);
+			assert_eq!(TreasuryPositions::mining_cost_basis(&9), 333);
+			assert_eq!(TreasuryPositions::mining_micronot_value_in_microgons(&9), Some(60));
+			FrameArgonotPrices::mutate(|prices| {
+				prices.insert(0, 50_000_000);
+			});
 
 			assert_ok!(TreasuryPositions::mint_mining_reward(&9, CollectSource::MiningEarnings, 7));
 			PendingMiningRewardsMigration::<Test>::on_runtime_upgrade();
 			assert_ok!(TreasuryPositions::collect(RuntimeOrigin::signed(9)));
 			assert_eq!(Balances::balance(&9), 44);
-			assert_eq!(Ownership::balance(&9), 10);
+			assert_eq!(Ownership::balance(&9), 30);
 			let position = PositionsByAccount::<Test>::get(9).unwrap();
 			assert_eq!(position.bond_principal, 300);
 			assert_eq!(position.mining_seats, 2);
 			assert_eq!(position.mining_mint_checkpoint, 7);
+			assert_eq!(position.mining_cost_basis_microgons, 333);
+			assert_eq!(position.mining_micronot_value_in_microgons, Some(60));
 			assert_eq!(position.pending_mining_rewards.unwrap().microgons, 7);
 
 			CurrentFrame::set(2);
@@ -157,6 +248,31 @@ mod tests {
 			assert_eq!(Balances::balance(&9), 51);
 			#[cfg(feature = "try-runtime")]
 			assert_ok!(TreasuryPositions::try_state(1));
+		});
+	}
+
+	#[test]
+	fn migration_uses_current_quote_when_frame_history_is_unavailable() {
+		new_test_ext().execute_with(|| {
+			FrameArgonotPrices::set(BTreeMap::new());
+			CurrentArgonotPrice::set(Some(3_000_000));
+			assert_ok!(TreasuryPositions::fund(CollectSource::MiningArgonots, 10));
+			let previous = PositionV3::<u128> {
+				collect_accrued: CollectAmounts { mining_micronots: 10, ..Default::default() },
+				..Default::default()
+			};
+			unhashed::put(&PositionsByAccount::<Test>::hashed_key_for(9), &previous);
+			System::inc_providers(&9);
+			StorageVersion::new(3).put::<TreasuryPositions>();
+			#[cfg(feature = "try-runtime")]
+			assert_ok!(PendingMiningRewardsMigration::<Test>::try_on_runtime_upgrade(true));
+			#[cfg(not(feature = "try-runtime"))]
+			PendingMiningRewardsMigration::<Test>::on_runtime_upgrade();
+			CurrentArgonotPrice::set(Some(99_000_000));
+			assert_eq!(TreasuryPositions::mining_micronot_value_in_microgons(&9), Some(30));
+			assert_ok!(TreasuryPositions::collect(RuntimeOrigin::signed(9)));
+			assert_eq!(Ownership::balance(&9), 10);
+			assert_eq!(TreasuryPositions::mining_micronot_value_in_microgons(&9), Some(30));
 		});
 	}
 }
