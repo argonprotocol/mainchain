@@ -991,6 +991,8 @@ impl pallet_treasury_positions::Config for Runtime {
 	);
 	type Balance = Balance;
 	type WeightInfo = weights::pallet_treasury_positions::WeightInfo<Runtime>;
+	type PriceProvider =
+		use_unless_benchmark!(PriceIndex, benchmarking::BenchmarkPriceProvider<Balance>);
 }
 
 impl pallet_stabilizer_pools::Config for Runtime {

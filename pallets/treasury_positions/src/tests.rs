@@ -4,6 +4,202 @@ use alloc::collections::BTreeMap;
 use frame_support::{assert_noop, traits::Hooks};
 
 #[test]
+fn mining_cost_basis_aggregates_active_bids_and_preserves_completed_mints() {
+	new_test_ext().execute_with(|| {
+		assert_ok!(TreasuryPositions::mining_seats_changed(&9, 0, 1, 0, 100));
+		assert_ok!(TreasuryPositions::mining_seats_changed(&9, 0, 1, 0, 200));
+		assert_eq!(TreasuryPositions::mining_cost_basis(&9), 300);
+		assert_eq!(TreasuryPositions::allocate_mining_mint(1, 7, 2), Ok(true));
+
+		assert_ok!(TreasuryPositions::mining_seats_changed(&9, 1, 1, 100, 40));
+		let position = PositionsByAccount::<Test>::get(9).unwrap();
+		assert_eq!(position.mining_seats, 2);
+		assert_eq!(position.mining_cost_basis_microgons, 240);
+		assert_eq!(position.collect_accrued.mining_mints, 14);
+		assert_noop!(
+			TreasuryPositions::mining_seats_changed(&9, 1, 0, 241, 0),
+			ArithmeticError::Underflow
+		);
+		assert_noop!(
+			TreasuryPositions::mining_seats_changed(&9, 0, 1, 0, u128::MAX),
+			ArithmeticError::Overflow
+		);
+		assert_eq!(PositionsByAccount::<Test>::get(9).unwrap(), position);
+
+		let providers = System::providers(&8);
+		assert_noop!(
+			TreasuryPositions::mining_seats_changed(&8, 1, 0, 1, 0),
+			ArithmeticError::Underflow
+		);
+		assert_eq!(System::providers(&8), providers);
+		assert_ok!(TreasuryPositions::mining_seats_changed(&9, 2, 0, 240, 0));
+		assert_eq!(TreasuryPositions::mining_cost_basis(&9), 0);
+		assert_eq!(PositionsByAccount::<Test>::get(9).unwrap().mining_seats, 0);
+	});
+}
+
+#[cfg(feature = "try-runtime")]
+#[test]
+fn mining_cost_basis_reconciles_to_the_canonical_active_bids() {
+	new_test_ext().execute_with(|| {
+		ActiveMiningBids::set(vec![(9, 100), (9, 200)]);
+		assert_ok!(TreasuryPositions::mining_seats_changed(&9, 0, 2, 0, 300));
+		assert_ok!(TreasuryPositions::try_state(1));
+		PositionsByAccount::<Test>::mutate(9, |position| {
+			position.as_mut().unwrap().mining_cost_basis_microgons = 299;
+		});
+		assert!(TreasuryPositions::try_state(1).is_err());
+	});
+}
+
+#[test]
+fn mining_micronot_value_uses_each_frozen_frame_and_survives_delayed_linked_collection() {
+	new_test_ext().execute_with(|| {
+		FrameArgonotPrices::mutate(|prices| {
+			prices.insert(1, 2_000_000);
+		});
+		assert_ok!(TreasuryPositions::mint_mining_reward(&9, CollectSource::MiningEarnings, 30));
+		assert_ok!(TreasuryPositions::mint_mining_reward(
+			&9,
+			CollectSource::MiningArgonots,
+			500_000
+		));
+		assert_ok!(TreasuryPositions::mint_mining_reward(
+			&9,
+			CollectSource::MiningArgonots,
+			1_000_000
+		));
+		assert_eq!(TreasuryPositions::mining_micronot_value_in_microgons(&9), Some(0));
+		assert_ok!(TreasuryPositions::collect(RuntimeOrigin::signed(9)));
+		assert_eq!(Ownership::balance(&9), 0);
+
+		NewFrame::set(Some(2));
+		TreasuryPositions::on_initialize(1);
+		assert_eq!(
+			MiningArgonotPriceByFrame::<Test>::get(1).unwrap().microgons_per_argonot,
+			Some(2_000_000)
+		);
+		FrameArgonotPrices::mutate(|prices| {
+			prices.insert(1, 99_000_000);
+		});
+		TreasuryPositions::on_initialize(1);
+		assert_eq!(
+			MiningArgonotPriceByFrame::<Test>::get(1).unwrap().microgons_per_argonot,
+			Some(2_000_000)
+		);
+		FrameArgonotPrices::set(BTreeMap::new());
+		CurrentArgonotPrice::set(Some(99_000_000));
+		NewFrame::set(None);
+		CurrentFrame::set(100);
+		let before = PositionsByAccount::<Test>::get(9).unwrap();
+		assert_eq!(TreasuryPositions::mining_micronot_value_in_microgons(&9), Some(3_000_000));
+		assert_eq!(PositionsByAccount::<Test>::get(9).unwrap(), before);
+
+		assert_ok!(TreasuryPositions::mint_mining_reward(&9, CollectSource::MiningEarnings, 7));
+		assert_ok!(TreasuryPositions::mint_mining_reward(
+			&9,
+			CollectSource::MiningArgonots,
+			250_000
+		));
+		let position = PositionsByAccount::<Test>::get(9).unwrap();
+		assert_eq!(position.mining_micronot_value_in_microgons, Some(3_000_000));
+		assert_eq!(position.collect_accrued.mining_micronots, 1_500_000);
+		assert_eq!(position.pending_mining_rewards.unwrap().micronots, 250_000);
+		assert_ok!(TreasuryPositions::collect_for(RuntimeOrigin::signed(8), 9));
+		assert_eq!(Ownership::balance(&8), 1_500_000);
+		assert_eq!(TreasuryPositions::mining_micronot_value_in_microgons(&9), Some(3_000_000));
+
+		FrameArgonotPrices::mutate(|prices| {
+			prices.insert(100, 4_000_000);
+		});
+		NewFrame::set(Some(101));
+		TreasuryPositions::on_initialize(2);
+		CurrentFrame::set(101);
+		FrameArgonotPrices::set(BTreeMap::new());
+		assert_eq!(TreasuryPositions::mining_micronot_value_in_microgons(&9), Some(4_000_000));
+		assert_ok!(TreasuryPositions::collect_for(RuntimeOrigin::signed(8), 9));
+		assert_ok!(TreasuryPositions::collect_for(RuntimeOrigin::signed(8), 9));
+		let position = PositionsByAccount::<Test>::get(9).unwrap();
+		assert_eq!(position.mining_micronot_value_in_microgons, Some(4_000_000));
+		assert_eq!(position.collected.mining_micronots, 1_750_000);
+		assert_eq!(Ownership::balance(&8), 1_750_000);
+		assert_eq!(CollectTotals::<Test>::get().funded, CollectTotals::<Test>::get().collected);
+	});
+}
+
+#[test]
+fn mining_frame_prices_are_deleted_only_after_the_last_account_settles() {
+	new_test_ext().execute_with(|| {
+		assert_ok!(TreasuryPositions::mint_mining_reward(&9, CollectSource::MiningArgonots, 10));
+		assert_ok!(TreasuryPositions::mint_mining_reward(&9, CollectSource::MiningArgonots, 10));
+		assert_ok!(TreasuryPositions::mint_mining_reward(&10, CollectSource::MiningArgonots, 10));
+		assert_eq!(MiningArgonotPriceByFrame::<Test>::get(1).unwrap().pending_accounts, 2);
+		CurrentFrame::set(2);
+		NewFrame::set(Some(2));
+		TreasuryPositions::on_initialize(1);
+		let frame = MiningArgonotPriceByFrame::<Test>::get(1).unwrap();
+		assert_eq!(frame.microgons_per_argonot, Some(1_000_000));
+		assert_eq!(TreasuryPositions::mining_micronot_value_in_microgons(&9), Some(20));
+		assert_eq!(MiningArgonotPriceByFrame::<Test>::get(1), Some(frame));
+
+		assert_ok!(TreasuryPositions::collect(RuntimeOrigin::signed(9)));
+		assert_eq!(MiningArgonotPriceByFrame::<Test>::get(1).unwrap().pending_accounts, 1);
+		assert_ok!(TreasuryPositions::collect(RuntimeOrigin::signed(9)));
+		assert_eq!(MiningArgonotPriceByFrame::<Test>::get(1).unwrap().pending_accounts, 1);
+		assert_ok!(TreasuryPositions::collect(RuntimeOrigin::signed(10)));
+		assert!(!MiningArgonotPriceByFrame::<Test>::contains_key(1));
+		NewFrame::set(Some(3));
+		TreasuryPositions::on_initialize(2);
+		assert_eq!(MiningArgonotPriceByFrame::<Test>::iter().count(), 0);
+		#[cfg(feature = "try-runtime")]
+		assert_ok!(TreasuryPositions::try_state(2));
+	});
+}
+
+#[test]
+fn unavailable_mining_valuation_preserves_rewards_and_does_not_use_a_later_spot_price() {
+	new_test_ext().execute_with(|| {
+		assert_ok!(TreasuryPositions::mint_mining_reward(&9, CollectSource::MiningArgonots, 10));
+		FrameArgonotPrices::set(BTreeMap::new());
+		CurrentFrame::set(2);
+		CurrentArgonotPrice::set(Some(99_000_000));
+		assert_eq!(TreasuryPositions::mining_micronot_value_in_microgons(&9), None);
+		assert_ok!(TreasuryPositions::collect(RuntimeOrigin::signed(9)));
+		assert_eq!(Ownership::balance(&9), 10);
+		assert_eq!(
+			PositionsByAccount::<Test>::get(9).unwrap().mining_micronot_value_in_microgons,
+			None
+		);
+		assert_ok!(TreasuryPositions::mint_mining_reward(&9, CollectSource::MiningArgonots, 10));
+		FrameArgonotPrices::mutate(|prices| {
+			prices.insert(2, 1_000_000);
+		});
+		CurrentFrame::set(3);
+		assert_ok!(TreasuryPositions::collect(RuntimeOrigin::signed(9)));
+		assert_eq!(Ownership::balance(&9), 20);
+		assert_eq!(TreasuryPositions::mining_micronot_value_in_microgons(&9), None);
+	});
+}
+
+#[test]
+fn mining_valuation_uses_checked_fixed_point_math_and_keeps_overflow_out_of_reward_payments() {
+	assert_eq!(TreasuryPositions::micronot_value(u128::MAX, 1_000_000), Some(u128::MAX));
+	assert_eq!(TreasuryPositions::micronot_value(1_500_000, 2_000_000), Some(3_000_000));
+	assert_eq!(TreasuryPositions::micronot_value(1_500_000, 1_234_567), Some(1_851_850));
+	assert_eq!(TreasuryPositions::micronot_value(u128::MAX, u128::MAX), None);
+	new_test_ext().execute_with(|| {
+		assert_ok!(TreasuryPositions::mint_mining_reward(&9, CollectSource::MiningArgonots, 10));
+		PositionsByAccount::<Test>::mutate(9, |position| {
+			position.as_mut().unwrap().mining_micronot_value_in_microgons = Some(u128::MAX);
+		});
+		CurrentFrame::set(2);
+		assert_ok!(TreasuryPositions::collect(RuntimeOrigin::signed(9)));
+		assert_eq!(Ownership::balance(&9), 10);
+		assert_eq!(TreasuryPositions::mining_micronot_value_in_microgons(&9), None);
+	});
+}
+
+#[test]
 fn manual_collect_preserves_failed_claims_and_never_auto_pays() {
 	new_test_ext().execute_with(|| {
 		System::set_block_number(1);
@@ -410,7 +606,7 @@ fn saturated_history_cannot_block_funded_earnings_or_wallet_collection() {
 fn linked_collection_pays_both_currencies_to_the_caller_and_rolls_back_on_failure() {
 	new_test_ext().execute_with(|| {
 		System::set_block_number(1);
-		assert_ok!(TreasuryPositions::mining_seats_changed(&9, 0, 2));
+		assert_ok!(TreasuryPositions::mining_seats_changed(&9, 0, 2, 0, 0));
 		assert_ok!(TreasuryPositions::allocate_mining_mint(1, 7, 2));
 		for (source, amount) in [
 			(CollectSource::MiningEarnings, 30),
@@ -420,6 +616,7 @@ fn linked_collection_pays_both_currencies_to_the_caller_and_rolls_back_on_failur
 			assert_ok!(TreasuryPositions::fund(source, amount));
 			assert_ok!(TreasuryPositions::accrue(&9, source, amount));
 		}
+		CurrentFrame::set(2);
 		assert_noop!(
 			TreasuryPositions::collect_for(RuntimeOrigin::signed(8), 10),
 			Error::<Test>::NotLinkedAccount
@@ -436,10 +633,17 @@ fn linked_collection_pays_both_currencies_to_the_caller_and_rolls_back_on_failur
 		assert_eq!(Ownership::balance(&8), 0);
 		assert_eq!(Balances::balance(&9), 0);
 		assert_eq!(PositionsByAccount::<Test>::get(9).unwrap().mining_mint_checkpoint, 0);
+		assert_eq!(
+			PositionsByAccount::<Test>::get(9).unwrap().mining_micronot_value_in_microgons,
+			Some(0)
+		);
 		assert_eq!(CollectTotals::<Test>::get().collected, CollectAmounts::default());
+		assert_eq!(MiningArgonotPriceByFrame::<Test>::get(1).unwrap().pending_accounts, 1);
 
 		assert_ok!(TreasuryPositions::fund(CollectSource::MiningArgonots, 5));
 		assert_ok!(TreasuryPositions::accrue(&9, CollectSource::MiningArgonots, 5));
+		assert!(!MiningArgonotPriceByFrame::<Test>::contains_key(1));
+		CurrentFrame::set(3);
 		assert_ok!(TreasuryPositions::collect_for(RuntimeOrigin::signed(8), 9));
 		assert_eq!(Balances::balance(&8), 54);
 		assert_eq!(Ownership::balance(&8), 10);
@@ -449,6 +653,7 @@ fn linked_collection_pays_both_currencies_to_the_caller_and_rolls_back_on_failur
 		assert_eq!(collected.mining_earnings, 30);
 		assert_eq!(collected.mining_mints, 14);
 		assert_eq!(collected.mining_micronots, 10);
+		assert_eq!(TreasuryPositions::mining_micronot_value_in_microgons(&9), Some(10));
 		assert_eq!(collected.stabilizer_buy_earnings, 10);
 		assert!(!PositionsByAccount::<Test>::contains_key(8));
 		System::assert_last_event(
@@ -465,19 +670,59 @@ fn linked_collection_pays_both_currencies_to_the_caller_and_rolls_back_on_failur
 }
 
 #[test]
+fn mining_rewards_preserve_closed_frames_when_new_rewards_arrive() {
+	new_test_ext().execute_with(|| {
+		assert_ok!(TreasuryPositions::mint_mining_reward(&9, CollectSource::MiningEarnings, 30));
+		assert_ok!(TreasuryPositions::mint_mining_reward(&9, CollectSource::MiningArgonots, 10));
+		assert_ok!(TreasuryPositions::fund(CollectSource::StabilizerBuys, 11));
+		assert_ok!(TreasuryPositions::accrue(&9, CollectSource::StabilizerBuys, 11));
+		assert_ok!(TreasuryPositions::collect(RuntimeOrigin::signed(9)));
+		assert_eq!(Balances::balance(&9), 11);
+		assert_eq!(Ownership::balance(&9), 0);
+
+		CurrentFrame::set(4);
+		assert_ok!(TreasuryPositions::mint_mining_reward(&9, CollectSource::MiningEarnings, 7));
+		assert_ok!(TreasuryPositions::mint_mining_reward(&9, CollectSource::MiningArgonots, 10));
+		let position = PositionsByAccount::<Test>::get(9).unwrap();
+		assert_eq!(position.collect_accrued.mining_earnings, 30);
+		assert_eq!(position.collect_accrued.mining_micronots, 10);
+		assert_eq!(
+			position.pending_mining_rewards,
+			Some(PendingMiningRewards { frame_id: 4, microgons: 7, micronots: 10 })
+		);
+		assert_ok!(TreasuryPositions::collect_for(RuntimeOrigin::signed(8), 9));
+		assert_eq!(Balances::balance(&8), 30);
+		assert_eq!(Ownership::balance(&8), 10);
+		assert_ok!(TreasuryPositions::collect_for(RuntimeOrigin::signed(8), 9));
+		assert_eq!(Balances::balance(&8), 30);
+
+		CurrentFrame::set(5);
+		assert_ok!(TreasuryPositions::collect_for(RuntimeOrigin::signed(8), 9));
+		assert_ok!(TreasuryPositions::collect_for(RuntimeOrigin::signed(8), 9));
+		assert_eq!(Balances::balance(&8), 37);
+		assert_eq!(Ownership::balance(&8), 20);
+		assert_eq!(PositionsByAccount::<Test>::get(9).unwrap().pending_mining_rewards, None);
+		let totals = CollectTotals::<Test>::get();
+		assert_eq!(totals.funded, totals.collected);
+		assert_eq!(Balances::balance(&TreasuryPositions::account_id()), 10);
+		assert_eq!(Ownership::balance(&TreasuryPositions::account_id()), 10);
+	});
+}
+
+#[test]
 fn mining_index_preserves_retiring_seats_and_excludes_new_seats_from_old_mints() {
 	new_test_ext().execute_with(|| {
-		assert_ok!(TreasuryPositions::mining_seats_changed(&9, 0, 2));
+		assert_ok!(TreasuryPositions::mining_seats_changed(&9, 0, 2, 0, 0));
 		assert_eq!(TreasuryPositions::allocate_mining_mint(1, 7, 2), Ok(true));
-		assert_ok!(TreasuryPositions::mining_seats_changed(&9, 1, 0));
-		assert_ok!(TreasuryPositions::mining_seats_changed(&8, 0, 2));
+		assert_ok!(TreasuryPositions::mining_seats_changed(&9, 1, 0, 0, 0));
+		assert_ok!(TreasuryPositions::mining_seats_changed(&8, 0, 2, 0, 0));
 		assert_eq!(PositionsByAccount::<Test>::get(9).unwrap().collect_accrued.mining_mints, 14);
 		assert_eq!(TreasuryPositions::allocate_mining_mint(2, 3, 3), Ok(true));
 		let issuance = Balances::total_issuance();
 		assert_eq!(TreasuryPositions::allocate_mining_mint(2, 3, 3), Ok(false));
 		assert_eq!(Balances::total_issuance(), issuance);
-		assert_ok!(TreasuryPositions::mining_seats_changed(&9, 1, 0));
-		assert_ok!(TreasuryPositions::mining_seats_changed(&8, 2, 0));
+		assert_ok!(TreasuryPositions::mining_seats_changed(&9, 1, 0, 0, 0));
+		assert_ok!(TreasuryPositions::mining_seats_changed(&8, 2, 0, 0, 0));
 		assert_eq!(TreasuryPositions::allocate_mining_mint(3, 0, 0), Ok(true));
 		assert_eq!(MiningMintIndex::<Test>::get().last_processed_frame, Some(3));
 		assert_eq!(MiningMintIndex::<Test>::get().microgons_per_seat, 10);
@@ -486,6 +731,36 @@ fn mining_index_preserves_retiring_seats_and_excludes_new_seats_from_old_mints()
 		assert_eq!(PositionsByAccount::<Test>::get(8).unwrap().collect_accrued.mining_mints, 6);
 		assert_eq!(PositionsByAccount::<Test>::get(9).unwrap().mining_seats, 0);
 		assert_eq!(CollectTotals::<Test>::get().funded.mining_mints, 23);
+	});
+}
+
+#[test]
+fn frame_settlement_rotates_bid_costs_once_even_when_minting_fails() {
+	new_test_ext().execute_with(|| {
+		assert_ok!(TreasuryPositions::mining_seats_changed(&9, 0, 1, 0, 100));
+		MiningSeatChanges::set((vec![(9, 100)], vec![(8, 200)]));
+		assert_eq!(TreasuryPositions::allocate_mining_mint(1, 7, 1), Ok(true));
+		let retired = PositionsByAccount::<Test>::get(9).unwrap();
+		assert_eq!(retired.collect_accrued.mining_mints, 7);
+		assert_eq!(retired.mining_seats, 0);
+		assert_eq!(retired.mining_cost_basis_microgons, 0);
+		let activated = PositionsByAccount::<Test>::get(8).unwrap();
+		assert_eq!(activated.collect_accrued.mining_mints, 0);
+		assert_eq!(activated.mining_seats, 1);
+		assert_eq!(activated.mining_cost_basis_microgons, 200);
+		assert_eq!(TreasuryPositions::allocate_mining_mint(1, 7, 1), Ok(false));
+		assert_eq!(PositionsByAccount::<Test>::get(8).unwrap(), activated);
+
+		MiningSeatChanges::set((vec![(8, 200)], vec![(9, 300)]));
+		assert_eq!(
+			TreasuryPositions::allocate_mining_mint(2, u128::MAX, 2),
+			Err(ArithmeticError::Overflow.into())
+		);
+		assert_eq!(MiningMintIndex::<Test>::get().microgons_per_seat, 7);
+		assert_eq!(TreasuryPositions::mining_cost_basis(&8), 0);
+		assert_eq!(TreasuryPositions::mining_cost_basis(&9), 300);
+		assert_eq!(TreasuryPositions::allocate_mining_mint(2, 1, 2), Ok(false));
+		assert_eq!(TreasuryPositions::mining_cost_basis(&9), 300);
 	});
 }
 
@@ -506,33 +781,5 @@ fn mining_index_overflow_skips_the_frame_before_funding() {
 		assert_eq!(MiningMintIndex::<Test>::get().microgons_per_seat, u128::MAX);
 		assert_eq!(MiningMintIndex::<Test>::get().last_processed_frame, Some(2));
 		assert_eq!(TreasuryPositions::allocate_mining_mint(2, 1, 1), Ok(false));
-	});
-}
-
-#[test]
-fn migrated_source_claims_are_backed_before_new_funding() {
-	new_test_ext().execute_with(|| {
-		TreasuryPositions::migrate_accrued(
-			&9,
-			CollectAmounts { stabilizer_pool_earnings: 20, ..Default::default() },
-		);
-		TreasuryPositions::migrate_accrued(
-			&11,
-			CollectAmounts { stabilizer_buy_earnings: 17, ..Default::default() },
-		);
-		assert_eq!(PendingCollectBacking::<Test>::get().unwrap().total_argons(), 37);
-		assert_eq!(Balances::total_issuance(), 0);
-
-		assert_ok!(TreasuryPositions::fund(CollectSource::StabilizerPools, 100));
-		assert_ok!(TreasuryPositions::accrue(&10, CollectSource::StabilizerPools, 100));
-		assert_ok!(TreasuryPositions::collect(RuntimeOrigin::signed(10)));
-		assert_ok!(TreasuryPositions::collect(RuntimeOrigin::signed(9)));
-		assert_ok!(TreasuryPositions::collect(RuntimeOrigin::signed(11)));
-		assert_eq!(Balances::balance(&10), 100);
-		assert_eq!(Balances::balance(&9), 20);
-		assert_eq!(Balances::balance(&11), 17);
-		assert_eq!(Balances::balance(&TreasuryPositions::account_id()), 10);
-		assert_eq!(Balances::total_issuance(), 147);
-		assert!(!PendingCollectBacking::<Test>::exists());
 	});
 }

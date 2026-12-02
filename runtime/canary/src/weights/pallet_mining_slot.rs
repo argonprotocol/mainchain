@@ -21,6 +21,15 @@ use core::marker::PhantomData;
 /// Weight functions for `pallet_mining_slot`.
 pub struct WeightInfo<T>(PhantomData<T>);
 impl<T: frame_system::Config> pallet_mining_slot::WeightInfo for WeightInfo<T> {
+	/// Storage: `MiningSlot::MinersByCohort` (r:11 w:0)
+	/// Proof: `MiningSlot::MinersByCohort` (`max_values`: None, `max_size`: Some(25514), added: 27989, mode: `MaxEncodedLen`)
+	fn provider_get_active_mining_bids() -> Weight {
+		// Maximum observed costs across the supported benchmark range.
+		// Proof bounds include simultaneous prefixes and distinct read/write keys.
+		Weight::from_parts(417_000_000, 308_869)
+			.saturating_add(T::DbWeight::get().reads(11))
+			.saturating_add(T::DbWeight::get().writes(0))
+		}
 	/// Storage: `MiningSlot::ReleasedMinersByAccountId` (r:1 w:0)
 	/// Proof: `MiningSlot::ReleasedMinersByAccountId` (`max_values`: Some(1), `max_size`: Some(30098), added: 30593, mode: `MaxEncodedLen`)
 	/// Storage: `MiningSlot::NewlyStartedFrameId` (r:1 w:0)
@@ -28,12 +37,11 @@ impl<T: frame_system::Config> pallet_mining_slot::WeightInfo for WeightInfo<T> {
 	/// Storage: `MiningSlot::MinersByCohort` (r:1 w:0)
 	/// Proof: `MiningSlot::MinersByCohort` (`max_values`: None, `max_size`: Some(25514), added: 27989, mode: `MaxEncodedLen`)
 	fn provider_get_mining_seat_changes() -> Weight {
-		// Proof Size summary in bytes:
-		//  Measured:  `34534`
-		//  Estimated: `31583`
-		// Minimum execution time: 91_000_000 picoseconds.
-		Weight::from_parts(111_000_000, 31583)
+		// Maximum observed costs across the supported benchmark range.
+		// Proof bounds include simultaneous prefixes and distinct read/write keys.
+		Weight::from_parts(107_000_000, 62_055)
 			.saturating_add(T::DbWeight::get().reads(3))
+			.saturating_add(T::DbWeight::get().writes(0))
 		}
 	/// Storage: `MiningSlot::NewlyStartedFrameId` (r:1 w:0)
 	/// Proof: `MiningSlot::NewlyStartedFrameId` (`max_values`: Some(1), `max_size`: Some(8), added: 503, mode: `MaxEncodedLen`)

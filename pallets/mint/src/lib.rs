@@ -319,18 +319,6 @@ pub mod pallet {
 				},
 			}
 
-			let (retired, activated) = T::BlockRewardAccountsProvider::get_mining_seat_changes();
-			for account in retired {
-				if let Err(error) = T::PositionProvider::mining_seats_changed(&account, 1, 0) {
-					log::error!("Failed to retire mining seat for {account:?}: {error:?}");
-				}
-			}
-			for account in activated {
-				if let Err(error) = T::PositionProvider::mining_seats_changed(&account, 0, 1) {
-					log::error!("Failed to activate mining seat for {account:?}: {error:?}");
-				}
-			}
-
 			let amount = per_seat * u128::from(seats).into();
 			if !amount.is_zero() {
 				MiningMintPerCohort::<T>::mutate(|history| {

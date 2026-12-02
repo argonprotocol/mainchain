@@ -9,9 +9,9 @@ use super::{
 	block_seal::{BlockPayout, FrameId, MiningAuthority},
 	inherents::BlockSealInherent,
 	tick::{Tick, Ticker},
-	BlockSealAuthorityId, ComputeDifficulty, Moment, NotaryId, NotebookHeader, NotebookNumber,
-	NotebookSecret, PriceIndex, RValueHighWaterMark, TransferToLocalchainId, VaultId, VoteMinimum,
-	VotingSchedule, MICROGONS_PER_ARGON,
+	Balance, BlockSealAuthorityId, ComputeDifficulty, Moment, NotaryId, NotebookHeader,
+	NotebookNumber, NotebookSecret, PriceIndex, RValueHighWaterMark, TransferToLocalchainId,
+	VaultId, VoteMinimum, VotingSchedule, MICROGONS_PER_ARGON,
 };
 use codec::{Codec, Decode, DecodeWithMemTracking, Encode, FullCodec, HasCompact, MaxEncodedLen};
 use polkadot_sdk::{frame_support::weights::Weight, sp_runtime::Permill};
@@ -1542,6 +1542,9 @@ pub trait BlockSealerProvider<AccountId: FullCodec, AuthorityId: FullCodec = Blo
 }
 
 pub trait BlockRewardAccountsProviderWeightInfo {
+	fn get_active_mining_bids() -> Weight {
+		Weight::zero()
+	}
 	fn get_mint_rewards_cohorts() -> Weight {
 		Weight::zero()
 	}
@@ -1576,19 +1579,20 @@ pub trait BlockRewardAccountsProvider<AccountId: FullCodec> {
 		}
 		cohorts.into_iter().collect()
 	}
-	/// Retired and activated rewards accounts, once per changed seat in this frame boundary.
-	fn get_mining_seat_changes() -> (Vec<AccountId>, Vec<AccountId>) {
+	/// Retired and activated rewards accounts with each seat's accepted ARGON bid, in microgons.
+	fn get_mining_seat_changes() -> (Vec<(AccountId, Balance)>, Vec<(AccountId, Balance)>) {
 		(Vec::new(), Vec::new())
 	}
 	/// Upper bound on incoming plus outgoing seats at one frame boundary.
 	fn max_mining_seat_changes() -> u32 {
 		0
 	}
-	/// Canonical active rewards accounts, once per seat, for upgrade initialization.
-	fn get_active_mining_rewards_accounts() -> Vec<AccountId> {
+	/// Canonical active rewards accounts and accepted bids, once per seat, for upgrade
+	/// initialization.
+	fn get_active_mining_bids() -> Vec<(AccountId, Balance)> {
 		Self::get_mint_rewards_accounts()
 			.into_iter()
-			.map(|(account, _)| account)
+			.map(|(account, _)| (account, 0))
 			.collect()
 	}
 	/// Is a compute block still eligible for rewards?

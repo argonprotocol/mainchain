@@ -116,6 +116,19 @@ mod benchmarks {
 	}
 
 	#[benchmark]
+	fn provider_get_active_mining_bids() {
+		seed_mining_reward_cohorts::<T>();
+		#[block]
+		{
+			assert_eq!(
+				<Pallet<T> as BlockRewardAccountsProvider<T::AccountId>>::get_active_mining_bids()
+					.len(),
+				T::FramesPerMiningTerm::get() as usize * T::MaxCohortSize::get() as usize,
+			);
+		}
+	}
+
+	#[benchmark]
 	fn provider_get_mining_seat_changes() {
 		seed_mining_reward_cohorts::<T>();
 		#[block]

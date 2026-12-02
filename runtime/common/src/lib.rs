@@ -127,7 +127,7 @@ macro_rules! inject_runtime_vars {
 			// `spec_name`,   `spec_version`, and `authoring_version` are the same between Wasm and
 			// native. This value is set to 100 to notify Polkadot-JS App (https://polkadot.js.org/apps) to use
 			//   the compatible custom types.
-			spec_version: 162,
+			spec_version: 163,
 			impl_version: 10,
 			apis: RUNTIME_API_VERSIONS,
 			transaction_version: 7,
@@ -167,15 +167,8 @@ macro_rules! inject_runtime_vars {
 		/// All migrations of the runtime.
 		///
 		/// This can be a tuple of types, each implementing `OnRuntimeUpgrade`.
-		type Migrations = (
-			pallet_treasury::migrations::CollectMigration<Runtime>,
-			// Source earnings migrations require the Positions account layout.
-			pallet_treasury_positions::migrations::BackCollectMigration<Runtime>,
-			pallet_vaults::migrations::CollectMigration<Runtime>,
-			pallet_bitcoin_locks::migrations::PendingCosignsMigration<Runtime>,
-			pallet_stabilizer_buys::migrations::CollectMigration<Runtime>,
-			pallet_stabilizer_pools::migrations::CollectMigration<Runtime>,
-		);
+		type Migrations =
+			pallet_treasury_positions::migrations::PendingMiningRewardsMigration<Runtime>;
 
 		/// Unchecked extrinsic type as expected by this runtime.
 		pub type UncheckedExtrinsic =

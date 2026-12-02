@@ -1696,16 +1696,16 @@ impl<T: Config> BlockRewardAccountsProvider<T::AccountId> for Pallet<T> {
 		cohorts
 	}
 
-	fn get_mining_seat_changes() -> (Vec<T::AccountId>, Vec<T::AccountId>) {
+	fn get_mining_seat_changes() -> (Vec<(T::AccountId, Balance)>, Vec<(T::AccountId, Balance)>) {
 		let retired = ReleasedMinersByAccountId::<T>::get()
 			.values()
-			.map(|registration| registration.rewards_account())
+			.map(|registration| (registration.rewards_account(), registration.bid.into()))
 			.collect();
 		let activated = Self::get_newly_started_frame()
 			.map(|frame| {
 				MinersByCohort::<T>::get(frame)
 					.iter()
-					.map(|registration| registration.rewards_account())
+					.map(|registration| (registration.rewards_account(), registration.bid.into()))
 					.collect()
 			})
 			.unwrap_or_default();
@@ -1716,10 +1716,10 @@ impl<T: Config> BlockRewardAccountsProvider<T::AccountId> for Pallet<T> {
 		T::MaxCohortSize::get().saturating_mul(2)
 	}
 
-	fn get_active_mining_rewards_accounts() -> Vec<T::AccountId> {
+	fn get_active_mining_bids() -> Vec<(T::AccountId, Balance)> {
 		MinersByCohort::<T>::iter_values()
 			.flatten()
-			.map(|registration| registration.rewards_account())
+			.map(|registration| (registration.rewards_account(), registration.bid.into()))
 			.collect()
 	}
 

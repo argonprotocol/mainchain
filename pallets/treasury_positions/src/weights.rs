@@ -5,13 +5,24 @@ use argon_primitives::{
 		EarningsSettlementProvider, EarningsSettlementProviderWeightInfo,
 		TreasuryPositionProviderWeightInfo, VaultEarningsProvider, VaultEarningsProviderWeightInfo,
 	},
-	OperationalAccountProvider, OperationalAccountProviderWeightInfo, TreasuryPoolProvider,
-	TreasuryPoolProviderWeightInfo,
+	BlockRewardAccountsProvider, BlockRewardAccountsProviderWeightInfo,
+	MiningFrameTransitionProvider, MiningFrameTransitionProviderWeightInfo,
+	OperationalAccountProvider, OperationalAccountProviderWeightInfo, PriceProviderWeightInfo,
+	TreasuryPoolProvider, TreasuryPoolProviderWeightInfo,
 };
 use core::marker::PhantomData;
 use pallet_prelude::*;
 
 pub trait WeightInfo {
+	fn on_initialize() -> Weight {
+		Weight::zero()
+	}
+	fn mining_cost_basis() -> Weight {
+		Weight::zero()
+	}
+	fn mining_micronot_value_in_microgons() -> Weight {
+		Weight::zero()
+	}
 	fn allocate_mining_mint() -> Weight {
 		Weight::zero()
 	}
@@ -28,6 +39,7 @@ pub trait WeightInfo {
 	fn collect() -> Weight;
 	fn fund() -> Weight;
 	fn accrue() -> Weight;
+	fn accrue_mining_rewards() -> Weight;
 	fn bond_principal() -> Weight;
 	fn account_quantities() -> Weight;
 	fn network_totals() -> Weight;
@@ -60,6 +72,9 @@ impl WeightInfo for () {
 		Weight::zero()
 	}
 	fn accrue() -> Weight {
+		Weight::zero()
+	}
+	fn accrue_mining_rewards() -> Weight {
 		Weight::zero()
 	}
 	fn ensure_account() -> Weight {
@@ -99,8 +114,22 @@ type VaultEarningsWeights<T> = <<T as Config>::VaultEarningsProvider as VaultEar
 	<T as Config>::Balance,
 >>::Weights;
 
+pub(crate) type MiningFrameWeights<T> =
+	<<T as Config>::MiningFrameTransitionProvider as MiningFrameTransitionProvider>::Weights;
+
+pub(crate) type MiningPriceWeights<T> = <<T as Config>::PriceProvider as argon_primitives::PriceProvider<
+	<T as Config>::Balance,
+>>::Weights;
+
+pub(crate) type MiningAccountsWeights<T> =
+	<<T as Config>::BlockRewardAccountsProvider as BlockRewardAccountsProvider<
+		<T as frame_system::Config>::AccountId,
+	>>::Weights;
+
 pub fn collect<T: Config>() -> Weight {
 	T::WeightInfo::collect()
+		.saturating_add(MiningFrameWeights::<T>::get_current_frame_id())
+		.saturating_add(MiningPriceWeights::<T>::get_average_microgons_per_argonot())
 		.saturating_add(VaultEarningsWeights::<T>::collect_earnings())
 		.saturating_add(T::WeightInfo::settle_earning_changes(T::MaxEarningChangesPerCall::get()))
 		.saturating_add(<T::EarningsSettlementProvider as EarningsSettlementProvider<
@@ -109,8 +138,20 @@ pub fn collect<T: Config>() -> Weight {
 }
 pub struct ProviderWeightAdapter<T>(PhantomData<T>);
 impl<T: Config> TreasuryPositionProviderWeightInfo for ProviderWeightAdapter<T> {
+	fn mining_cost_basis() -> Weight {
+		T::WeightInfo::mining_cost_basis()
+	}
+	fn mining_micronot_value_in_microgons() -> Weight {
+		T::WeightInfo::mining_micronot_value_in_microgons()
+			.saturating_add(MiningFrameWeights::<T>::get_current_frame_id())
+			.saturating_add(MiningPriceWeights::<T>::get_average_microgons_per_argonot())
+	}
 	fn allocate_mining_mint() -> Weight {
 		T::WeightInfo::allocate_mining_mint()
+			.saturating_add(MiningAccountsWeights::<T>::get_mining_seat_changes())
+			.saturating_add(Self::mining_seats_changed().saturating_mul(u64::from(
+				T::BlockRewardAccountsProvider::max_mining_seat_changes(),
+			)))
 	}
 	fn mining_seats_changed() -> Weight {
 		T::WeightInfo::mining_seats_changed().saturating_add(T::WeightInfo::ensure_account())
@@ -136,6 +177,9 @@ impl<T: Config> TreasuryPositionProviderWeightInfo for ProviderWeightAdapter<T> 
 	}
 	fn accrue() -> Weight {
 		T::WeightInfo::accrue()
+			.max(T::WeightInfo::accrue_mining_rewards())
+			.saturating_add(MiningFrameWeights::<T>::get_current_frame_id())
+			.saturating_add(MiningPriceWeights::<T>::get_average_microgons_per_argonot())
 	}
 	fn ensure_account() -> Weight {
 		T::WeightInfo::ensure_account()

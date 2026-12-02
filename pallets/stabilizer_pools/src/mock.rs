@@ -86,6 +86,7 @@ impl pallet_treasury_positions::Config for Test {
 	type EarningsSettlementProvider = StabilizerPools;
 	type VaultEarningsProvider = ();
 	type WeightInfo = ();
+	type PriceProvider = MockPriceProvider;
 }
 
 #[cfg(test)]
