@@ -1,8 +1,8 @@
 use crate as pallet_stabilizer_buys;
 use crate::*;
 use argon_primitives::{
-	tick::Ticker, CrosschainGatewayProvider, GatewayState, MiningFrameTransitionProvider,
-	RValueHighWaterMark, SourceChain, TickProvider, VotingSchedule,
+	tick::Ticker, ArgonCPI, CrosschainGatewayProvider, GatewayState, MiningFrameTransitionProvider,
+	PriceProvider, RValueHighWaterMark, SourceChain, TickProvider, VotingSchedule,
 };
 use frame_support::{derive_impl, storage::unhashed, traits::GetStorageVersion};
 use pallet_prelude::{new_test_with_genesis, TestState};
@@ -141,6 +141,36 @@ impl pallet_treasury_positions::Config for Test {
 	type MiningFrameTransitionProvider = Frame;
 	type MaxEarningChangesPerCall = ConstU32<16>;
 	type WeightInfo = ();
+	type PriceProvider = NoMiningPrices;
+}
+
+pub struct NoMiningPrices;
+impl PriceProvider<Balance> for NoMiningPrices {
+	type Weights = ();
+	fn get_latest_btc_price_in_usd() -> Option<FixedU128> {
+		None
+	}
+	fn get_latest_argon_price_in_usd() -> Option<FixedU128> {
+		None
+	}
+	fn get_argonot_price_in_usd() -> Option<FixedU128> {
+		None
+	}
+	fn get_target_argon_price_in_usd() -> Option<FixedU128> {
+		None
+	}
+	fn get_argon_cpi() -> Option<ArgonCPI> {
+		None
+	}
+	fn get_average_cpi_for_ticks(_: (Tick, Tick)) -> ArgonCPI {
+		Default::default()
+	}
+	fn get_circulation() -> Balance {
+		0
+	}
+	fn get_redemption_r_value() -> Option<FixedU128> {
+		None
+	}
 }
 
 parameter_types! {

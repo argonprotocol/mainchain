@@ -495,14 +495,14 @@ impl<AccountId: FullCodec> BlockRewardAccountsProvider<AccountId>
 			.map(|frame| (frame, benchmark_block_reward_accounts_count()))
 			.collect()
 	}
-	fn get_mining_seat_changes() -> (Vec<AccountId>, Vec<AccountId>) {
+	fn get_mining_seat_changes() -> (Vec<(AccountId, Balance)>, Vec<(AccountId, Balance)>) {
 		let accounts: Vec<_> = Self::get_mint_rewards_accounts()
 			.into_iter()
-			.map(|(account, _)| account)
+			.map(|(account, _)| (account, 0))
 			.collect();
 		let activated = Self::get_mint_rewards_accounts()
 			.into_iter()
-			.map(|(account, _)| account)
+			.map(|(account, _)| (account, 0))
 			.collect();
 		(accounts, activated)
 	}

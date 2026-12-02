@@ -21,6 +21,39 @@ use core::marker::PhantomData;
 /// Weight functions for `pallet_treasury_positions`.
 pub struct WeightInfo<T>(PhantomData<T>);
 impl<T: frame_system::Config> pallet_treasury_positions::WeightInfo for WeightInfo<T> {
+	/// Storage: `TreasuryPositions::MiningArgonotPriceByFrame` (r:1 w:1)
+	/// Proof: `TreasuryPositions::MiningArgonotPriceByFrame` (`max_values`: None, `max_size`: Some(37), added: 2512, mode: `MaxEncodedLen`)
+	fn on_initialize() -> Weight {
+		// Proof Size summary in bytes:
+		//  Measured:  `0`
+		//  Estimated: `3502`
+		// Minimum execution time: 2_000_000 picoseconds.
+		Weight::from_parts(2_000_000, 3502)
+			.saturating_add(T::DbWeight::get().reads(1))
+			.saturating_add(T::DbWeight::get().writes(1))
+		}
+	/// Storage: `TreasuryPositions::PositionsByAccount` (r:1 w:0)
+	/// Proof: `TreasuryPositions::PositionsByAccount` (`max_values`: None, `max_size`: Some(741), added: 3216, mode: `MaxEncodedLen`)
+	fn mining_cost_basis() -> Weight {
+		// Proof Size summary in bytes:
+		//  Measured:  `194`
+		//  Estimated: `4206`
+		// Minimum execution time: 3_000_000 picoseconds.
+		Weight::from_parts(3_000_000, 4206)
+			.saturating_add(T::DbWeight::get().reads(1))
+		}
+	/// Storage: `TreasuryPositions::PositionsByAccount` (r:1 w:0)
+	/// Proof: `TreasuryPositions::PositionsByAccount` (`max_values`: None, `max_size`: Some(741), added: 3216, mode: `MaxEncodedLen`)
+	/// Storage: `TreasuryPositions::MiningArgonotPriceByFrame` (r:1 w:0)
+	/// Proof: `TreasuryPositions::MiningArgonotPriceByFrame` (`max_values`: None, `max_size`: Some(37), added: 2512, mode: `MaxEncodedLen`)
+	fn mining_micronot_value_in_microgons() -> Weight {
+		// Proof Size summary in bytes:
+		//  Measured:  `234`
+		//  Estimated: `4206`
+		// Minimum execution time: 4_000_000 picoseconds.
+		Weight::from_parts(5_000_000, 4206)
+			.saturating_add(T::DbWeight::get().reads(2))
+		}
 	/// Storage: `TreasuryPositions::MiningMintIndex` (r:1 w:1)
 	/// Proof: `TreasuryPositions::MiningMintIndex` (`max_values`: Some(1), `max_size`: Some(25), added: 520, mode: `MaxEncodedLen`)
 	/// Storage: `System::Account` (r:1 w:1)
@@ -34,20 +67,20 @@ impl<T: frame_system::Config> pallet_treasury_positions::WeightInfo for WeightIn
 		//  Measured:  `0`
 		//  Estimated: `3593`
 		// Minimum execution time: 46_000_000 picoseconds.
-		Weight::from_parts(47_000_000, 3593)
+		Weight::from_parts(48_000_000, 3593)
 			.saturating_add(T::DbWeight::get().reads(4))
 			.saturating_add(T::DbWeight::get().writes(4))
 		}
 	/// Storage: `TreasuryPositions::PositionsByAccount` (r:1 w:1)
-	/// Proof: `TreasuryPositions::PositionsByAccount` (`max_values`: None, `max_size`: Some(708), added: 3183, mode: `MaxEncodedLen`)
+	/// Proof: `TreasuryPositions::PositionsByAccount` (`max_values`: None, `max_size`: Some(741), added: 3216, mode: `MaxEncodedLen`)
 	/// Storage: `TreasuryPositions::MiningMintIndex` (r:1 w:0)
 	/// Proof: `TreasuryPositions::MiningMintIndex` (`max_values`: Some(1), `max_size`: Some(25), added: 520, mode: `MaxEncodedLen`)
 	fn mining_seats_changed() -> Weight {
 		// Proof Size summary in bytes:
-		//  Measured:  `252`
-		//  Estimated: `4173`
+		//  Measured:  `274`
+		//  Estimated: `4206`
 		// Minimum execution time: 5_000_000 picoseconds.
-		Weight::from_parts(6_000_000, 4173)
+		Weight::from_parts(6_000_000, 4206)
 			.saturating_add(T::DbWeight::get().reads(2))
 			.saturating_add(T::DbWeight::get().writes(1))
 		}
@@ -84,13 +117,13 @@ impl<T: frame_system::Config> pallet_treasury_positions::WeightInfo for WeightIn
 		// Proof Size summary in bytes:
 		//  Measured:  `8`
 		//  Estimated: `3534`
-		// Minimum execution time: 8_000_000 picoseconds.
+		// Minimum execution time: 9_000_000 picoseconds.
 		Weight::from_parts(9_000_000, 3534)
 			.saturating_add(T::DbWeight::get().reads(3))
 			.saturating_add(T::DbWeight::get().writes(3))
 		}
 	/// Storage: `TreasuryPositions::PositionsByAccount` (r:1 w:1)
-	/// Proof: `TreasuryPositions::PositionsByAccount` (`max_values`: None, `max_size`: Some(708), added: 3183, mode: `MaxEncodedLen`)
+	/// Proof: `TreasuryPositions::PositionsByAccount` (`max_values`: None, `max_size`: Some(741), added: 3216, mode: `MaxEncodedLen`)
 	/// Storage: `TreasuryPositions::EarningsIndexes` (r:1 w:0)
 	/// Proof: `TreasuryPositions::EarningsIndexes` (`max_values`: Some(1), `max_size`: Some(65), added: 560, mode: `MaxEncodedLen`)
 	/// Storage: `TreasuryPositions::EarningsIndexesAtFrameStart` (r:32 w:32)
@@ -100,12 +133,12 @@ impl<T: frame_system::Config> pallet_treasury_positions::WeightInfo for WeightIn
 	/// The range of component `c` is `[0, 32]`.
 	fn settle_earning_changes(c: u32, ) -> Weight {
 		// Proof Size summary in bytes:
-		//  Measured:  `315 + c * (115 +/- 0)`
-		//  Estimated: `4173 + c * (2596 +/- 0)`
+		//  Measured:  `337 + c * (115 +/- 0)`
+		//  Estimated: `4206 + c * (2596 +/- 0)`
 		// Minimum execution time: 6_000_000 picoseconds.
-		Weight::from_parts(4_706_573, 4173)
-			// Standard Error: 15_063
-			.saturating_add(Weight::from_parts(7_760_272, 0).saturating_mul(c.into()))
+		Weight::from_parts(5_556_651, 4206)
+			// Standard Error: 14_173
+			.saturating_add(Weight::from_parts(7_845_189, 0).saturating_mul(c.into()))
 			.saturating_add(T::DbWeight::get().reads(2))
 			.saturating_add(T::DbWeight::get().reads((2_u64).saturating_mul(c.into())))
 			.saturating_add(T::DbWeight::get().writes(1))
@@ -113,7 +146,7 @@ impl<T: frame_system::Config> pallet_treasury_positions::WeightInfo for WeightIn
 				.saturating_add(Weight::from_parts(0, 2596).saturating_mul(c.into()))
 		}
 	/// Storage: `TreasuryPositions::PositionsByAccount` (r:1 w:1)
-	/// Proof: `TreasuryPositions::PositionsByAccount` (`max_values`: None, `max_size`: Some(708), added: 3183, mode: `MaxEncodedLen`)
+	/// Proof: `TreasuryPositions::PositionsByAccount` (`max_values`: None, `max_size`: Some(741), added: 3216, mode: `MaxEncodedLen`)
 	/// Storage: `System::Account` (r:1 w:1)
 	/// Proof: `System::Account` (`max_values`: None, `max_size`: Some(128), added: 2603, mode: `MaxEncodedLen`)
 	/// Storage: `TreasuryPositions::MiningMintIndex` (r:1 w:0)
@@ -123,16 +156,18 @@ impl<T: frame_system::Config> pallet_treasury_positions::WeightInfo for WeightIn
 	fn ensure_account() -> Weight {
 		// Proof Size summary in bytes:
 		//  Measured:  `0`
-		//  Estimated: `4173`
+		//  Estimated: `4206`
 		// Minimum execution time: 7_000_000 picoseconds.
-		Weight::from_parts(7_000_000, 4173)
+		Weight::from_parts(8_000_000, 4206)
 			.saturating_add(T::DbWeight::get().reads(4))
 			.saturating_add(T::DbWeight::get().writes(2))
 		}
 	/// Storage: `TreasuryPositions::PositionsByAccount` (r:1 w:1)
-	/// Proof: `TreasuryPositions::PositionsByAccount` (`max_values`: None, `max_size`: Some(708), added: 3183, mode: `MaxEncodedLen`)
+	/// Proof: `TreasuryPositions::PositionsByAccount` (`max_values`: None, `max_size`: Some(741), added: 3216, mode: `MaxEncodedLen`)
 	/// Storage: `TreasuryPositions::EarningsIndexes` (r:1 w:0)
 	/// Proof: `TreasuryPositions::EarningsIndexes` (`max_values`: Some(1), `max_size`: Some(65), added: 560, mode: `MaxEncodedLen`)
+	/// Storage: `TreasuryPositions::MiningArgonotPriceByFrame` (r:1 w:1)
+	/// Proof: `TreasuryPositions::MiningArgonotPriceByFrame` (`max_values`: None, `max_size`: Some(37), added: 2512, mode: `MaxEncodedLen`)
 	/// Storage: `TreasuryPositions::MiningMintIndex` (r:1 w:0)
 	/// Proof: `TreasuryPositions::MiningMintIndex` (`max_values`: Some(1), `max_size`: Some(25), added: 520, mode: `MaxEncodedLen`)
 	/// Storage: `System::Account` (r:2 w:2)
@@ -143,12 +178,12 @@ impl<T: frame_system::Config> pallet_treasury_positions::WeightInfo for WeightIn
 	/// Proof: `TreasuryPositions::CollectTotals` (`max_values`: Some(1), `max_size`: Some(336), added: 831, mode: `MaxEncodedLen`)
 	fn collect() -> Weight {
 		// Proof Size summary in bytes:
-		//  Measured:  `639`
+		//  Measured:  `703`
 		//  Estimated: `6196`
-		// Minimum execution time: 77_000_000 picoseconds.
-		Weight::from_parts(79_000_000, 6196)
-			.saturating_add(T::DbWeight::get().reads(8))
-			.saturating_add(T::DbWeight::get().writes(6))
+		// Minimum execution time: 86_000_000 picoseconds.
+		Weight::from_parts(88_000_000, 6196)
+			.saturating_add(T::DbWeight::get().reads(9))
+			.saturating_add(T::DbWeight::get().writes(7))
 		}
 	/// Storage: `TreasuryPositions::CollectTotals` (r:1 w:1)
 	/// Proof: `TreasuryPositions::CollectTotals` (`max_values`: Some(1), `max_size`: Some(336), added: 831, mode: `MaxEncodedLen`)
@@ -156,23 +191,23 @@ impl<T: frame_system::Config> pallet_treasury_positions::WeightInfo for WeightIn
 		// Proof Size summary in bytes:
 		//  Measured:  `0`
 		//  Estimated: `1821`
-		// Minimum execution time: 2_000_000 picoseconds.
+		// Minimum execution time: 3_000_000 picoseconds.
 		Weight::from_parts(3_000_000, 1821)
 			.saturating_add(T::DbWeight::get().reads(1))
 			.saturating_add(T::DbWeight::get().writes(1))
 		}
 	/// Storage: `TreasuryPositions::PositionsByAccount` (r:1 w:1)
-	/// Proof: `TreasuryPositions::PositionsByAccount` (`max_values`: None, `max_size`: Some(708), added: 3183, mode: `MaxEncodedLen`)
+	/// Proof: `TreasuryPositions::PositionsByAccount` (`max_values`: None, `max_size`: Some(741), added: 3216, mode: `MaxEncodedLen`)
 	/// Storage: `System::Account` (r:1 w:1)
 	/// Proof: `System::Account` (`max_values`: None, `max_size`: Some(128), added: 2603, mode: `MaxEncodedLen`)
 	/// Storage: `TreasuryPositions::CollectTotals` (r:1 w:1)
 	/// Proof: `TreasuryPositions::CollectTotals` (`max_values`: Some(1), `max_size`: Some(336), added: 831, mode: `MaxEncodedLen`)
 	fn expire_vault_earnings() -> Weight {
 		// Proof Size summary in bytes:
-		//  Measured:  `424`
-		//  Estimated: `4173`
-		// Minimum execution time: 25_000_000 picoseconds.
-		Weight::from_parts(26_000_000, 4173)
+		//  Measured:  `442`
+		//  Estimated: `4206`
+		// Minimum execution time: 26_000_000 picoseconds.
+		Weight::from_parts(26_000_000, 4206)
 			.saturating_add(T::DbWeight::get().reads(3))
 			.saturating_add(T::DbWeight::get().writes(3))
 		}
@@ -192,7 +227,7 @@ impl<T: frame_system::Config> pallet_treasury_positions::WeightInfo for WeightIn
 			.saturating_add(T::DbWeight::get().writes(3))
 		}
 	/// Storage: `TreasuryPositions::PositionsByAccount` (r:1 w:1)
-	/// Proof: `TreasuryPositions::PositionsByAccount` (`max_values`: None, `max_size`: Some(708), added: 3183, mode: `MaxEncodedLen`)
+	/// Proof: `TreasuryPositions::PositionsByAccount` (`max_values`: None, `max_size`: Some(741), added: 3216, mode: `MaxEncodedLen`)
 	/// Storage: `System::Account` (r:1 w:1)
 	/// Proof: `System::Account` (`max_values`: None, `max_size`: Some(128), added: 2603, mode: `MaxEncodedLen`)
 	/// Storage: `TreasuryPositions::MiningMintIndex` (r:1 w:0)
@@ -202,41 +237,43 @@ impl<T: frame_system::Config> pallet_treasury_positions::WeightInfo for WeightIn
 	fn accrue() -> Weight {
 		// Proof Size summary in bytes:
 		//  Measured:  `0`
-		//  Estimated: `4173`
-		// Minimum execution time: 9_000_000 picoseconds.
-		Weight::from_parts(9_000_000, 4173)
+		//  Estimated: `4206`
+		// Minimum execution time: 8_000_000 picoseconds.
+		Weight::from_parts(9_000_000, 4206)
 			.saturating_add(T::DbWeight::get().reads(4))
 			.saturating_add(T::DbWeight::get().writes(2))
 		}
 	/// Storage: `TreasuryPositions::PositionsByAccount` (r:1 w:1)
-	/// Proof: `TreasuryPositions::PositionsByAccount` (`max_values`: None, `max_size`: Some(708), added: 3183, mode: `MaxEncodedLen`)
+	/// Proof: `TreasuryPositions::PositionsByAccount` (`max_values`: None, `max_size`: Some(741), added: 3216, mode: `MaxEncodedLen`)
+	/// Storage: `TreasuryPositions::MiningArgonotPriceByFrame` (r:2 w:2)
+	/// Proof: `TreasuryPositions::MiningArgonotPriceByFrame` (`max_values`: None, `max_size`: Some(37), added: 2512, mode: `MaxEncodedLen`)
 	fn accrue_mining_rewards() -> Weight {
 		// Proof Size summary in bytes:
-		//  Measured:  `279`
-		//  Estimated: `4173`
-		// Minimum execution time: 6_000_000 picoseconds.
-		Weight::from_parts(6_000_000, 4173)
-			.saturating_add(T::DbWeight::get().reads(1))
-			.saturating_add(T::DbWeight::get().writes(1))
+		//  Measured:  `310`
+		//  Estimated: `6014`
+		// Minimum execution time: 11_000_000 picoseconds.
+		Weight::from_parts(12_000_000, 6014)
+			.saturating_add(T::DbWeight::get().reads(3))
+			.saturating_add(T::DbWeight::get().writes(3))
 		}
 	/// Storage: `TreasuryPositions::PositionsByAccount` (r:1 w:0)
-	/// Proof: `TreasuryPositions::PositionsByAccount` (`max_values`: None, `max_size`: Some(708), added: 3183, mode: `MaxEncodedLen`)
+	/// Proof: `TreasuryPositions::PositionsByAccount` (`max_values`: None, `max_size`: Some(741), added: 3216, mode: `MaxEncodedLen`)
 	fn bond_principal() -> Weight {
 		// Proof Size summary in bytes:
-		//  Measured:  `172`
-		//  Estimated: `4173`
+		//  Measured:  `194`
+		//  Estimated: `4206`
 		// Minimum execution time: 3_000_000 picoseconds.
-		Weight::from_parts(3_000_000, 4173)
+		Weight::from_parts(3_000_000, 4206)
 			.saturating_add(T::DbWeight::get().reads(1))
 		}
 	/// Storage: `TreasuryPositions::PositionsByAccount` (r:1 w:0)
-	/// Proof: `TreasuryPositions::PositionsByAccount` (`max_values`: None, `max_size`: Some(708), added: 3183, mode: `MaxEncodedLen`)
+	/// Proof: `TreasuryPositions::PositionsByAccount` (`max_values`: None, `max_size`: Some(741), added: 3216, mode: `MaxEncodedLen`)
 	fn account_quantities() -> Weight {
 		// Proof Size summary in bytes:
-		//  Measured:  `172`
-		//  Estimated: `4173`
+		//  Measured:  `194`
+		//  Estimated: `4206`
 		// Minimum execution time: 3_000_000 picoseconds.
-		Weight::from_parts(3_000_000, 4173)
+		Weight::from_parts(3_000_000, 4206)
 			.saturating_add(T::DbWeight::get().reads(1))
 		}
 	/// Storage: `TreasuryPositions::NetworkTotals` (r:1 w:0)
@@ -245,12 +282,12 @@ impl<T: frame_system::Config> pallet_treasury_positions::WeightInfo for WeightIn
 		// Proof Size summary in bytes:
 		//  Measured:  `0`
 		//  Estimated: `1549`
-		// Minimum execution time: 1_000_000 picoseconds.
+		// Minimum execution time: 0_000 picoseconds.
 		Weight::from_parts(1_000_000, 1549)
 			.saturating_add(T::DbWeight::get().reads(1))
 		}
 	/// Storage: `TreasuryPositions::PositionsByAccount` (r:1 w:1)
-	/// Proof: `TreasuryPositions::PositionsByAccount` (`max_values`: None, `max_size`: Some(708), added: 3183, mode: `MaxEncodedLen`)
+	/// Proof: `TreasuryPositions::PositionsByAccount` (`max_values`: None, `max_size`: Some(741), added: 3216, mode: `MaxEncodedLen`)
 	/// Storage: `TreasuryPositions::EarningsIndexes` (r:1 w:0)
 	/// Proof: `TreasuryPositions::EarningsIndexes` (`max_values`: Some(1), `max_size`: Some(65), added: 560, mode: `MaxEncodedLen`)
 	/// Storage: `TreasuryPositions::EarningsIndexesAtFrameStart` (r:1 w:1)
@@ -261,53 +298,53 @@ impl<T: frame_system::Config> pallet_treasury_positions::WeightInfo for WeightIn
 	/// Proof: `TreasuryPositions::EarningPositionChanges` (`max_values`: None, `max_size`: Some(121), added: 2596, mode: `MaxEncodedLen`)
 	fn account_quantity_updated() -> Weight {
 		// Proof Size summary in bytes:
-		//  Measured:  `239`
-		//  Estimated: `4173`
-		// Minimum execution time: 9_000_000 picoseconds.
-		Weight::from_parts(10_000_000, 4173)
+		//  Measured:  `261`
+		//  Estimated: `4206`
+		// Minimum execution time: 10_000_000 picoseconds.
+		Weight::from_parts(10_000_000, 4206)
 			.saturating_add(T::DbWeight::get().reads(4))
 			.saturating_add(T::DbWeight::get().writes(4))
 		}
 	/// Storage: `TreasuryPositions::PositionsByAccount` (r:1 w:0)
-	/// Proof: `TreasuryPositions::PositionsByAccount` (`max_values`: None, `max_size`: Some(708), added: 3183, mode: `MaxEncodedLen`)
+	/// Proof: `TreasuryPositions::PositionsByAccount` (`max_values`: None, `max_size`: Some(741), added: 3216, mode: `MaxEncodedLen`)
 	fn upstream_position() -> Weight {
 		// Proof Size summary in bytes:
-		//  Measured:  `172`
-		//  Estimated: `4173`
-		// Minimum execution time: 3_000_000 picoseconds.
-		Weight::from_parts(3_000_000, 4173)
+		//  Measured:  `194`
+		//  Estimated: `4206`
+		// Minimum execution time: 2_000_000 picoseconds.
+		Weight::from_parts(3_000_000, 4206)
 			.saturating_add(T::DbWeight::get().reads(1))
 		}
 	/// Storage: `TreasuryPositions::PositionsByAccount` (r:1 w:1)
-	/// Proof: `TreasuryPositions::PositionsByAccount` (`max_values`: None, `max_size`: Some(708), added: 3183, mode: `MaxEncodedLen`)
+	/// Proof: `TreasuryPositions::PositionsByAccount` (`max_values`: None, `max_size`: Some(741), added: 3216, mode: `MaxEncodedLen`)
 	fn set_upstream_position() -> Weight {
 		// Proof Size summary in bytes:
-		//  Measured:  `172`
-		//  Estimated: `4173`
+		//  Measured:  `194`
+		//  Estimated: `4206`
 		// Minimum execution time: 3_000_000 picoseconds.
-		Weight::from_parts(4_000_000, 4173)
+		Weight::from_parts(4_000_000, 4206)
 			.saturating_add(T::DbWeight::get().reads(1))
 			.saturating_add(T::DbWeight::get().writes(1))
 		}
 	/// Storage: `TreasuryPositions::PositionsByAccount` (r:1 w:1)
-	/// Proof: `TreasuryPositions::PositionsByAccount` (`max_values`: None, `max_size`: Some(708), added: 3183, mode: `MaxEncodedLen`)
+	/// Proof: `TreasuryPositions::PositionsByAccount` (`max_values`: None, `max_size`: Some(741), added: 3216, mode: `MaxEncodedLen`)
 	fn bitcoin_position_updated() -> Weight {
 		// Proof Size summary in bytes:
-		//  Measured:  `172`
-		//  Estimated: `4173`
+		//  Measured:  `194`
+		//  Estimated: `4206`
 		// Minimum execution time: 3_000_000 picoseconds.
-		Weight::from_parts(4_000_000, 4173)
+		Weight::from_parts(4_000_000, 4206)
 			.saturating_add(T::DbWeight::get().reads(1))
 			.saturating_add(T::DbWeight::get().writes(1))
 		}
 	/// Storage: `TreasuryPositions::PositionsByAccount` (r:1 w:1)
-	/// Proof: `TreasuryPositions::PositionsByAccount` (`max_values`: None, `max_size`: Some(708), added: 3183, mode: `MaxEncodedLen`)
+	/// Proof: `TreasuryPositions::PositionsByAccount` (`max_values`: None, `max_size`: Some(741), added: 3216, mode: `MaxEncodedLen`)
 	fn bond_position_updated() -> Weight {
 		// Proof Size summary in bytes:
-		//  Measured:  `172`
-		//  Estimated: `4173`
+		//  Measured:  `194`
+		//  Estimated: `4206`
 		// Minimum execution time: 3_000_000 picoseconds.
-		Weight::from_parts(4_000_000, 4173)
+		Weight::from_parts(4_000_000, 4206)
 			.saturating_add(T::DbWeight::get().reads(1))
 			.saturating_add(T::DbWeight::get().writes(1))
 		}

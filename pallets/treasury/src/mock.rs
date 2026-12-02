@@ -539,6 +539,7 @@ impl pallet_treasury_positions::Config for Test {
 	type OperationalAccountProvider = MockUpstreamAccounts;
 	type Balance = Balance;
 	type WeightInfo = ();
+	type PriceProvider = StaticPriceProvider;
 }
 
 parameter_types! {

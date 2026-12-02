@@ -36,16 +36,11 @@ pub fn mining_frame<T: Config>() -> Weight {
 		return frame_checks
 	}
 
-	let settlement =
-		T::WeightInfo::on_finalize()
-			.saturating_add(Positions::<T>::allocate_mining_mint())
-			.saturating_add(Positions::<T>::mining_seats_changed().saturating_mul(u64::from(
-				T::BlockRewardAccountsProvider::max_mining_seat_changes(),
-			)))
-			.saturating_add(Accounts::<T>::get_mint_rewards_cohorts())
-			.saturating_add(Accounts::<T>::get_mining_seat_changes())
-			.saturating_add(PriceWeights::<T>::get_average_cpi_for_ticks())
-			.saturating_add(PriceWeights::<T>::get_liquidity_change_needed());
+	let settlement = T::WeightInfo::on_finalize()
+		.saturating_add(Positions::<T>::allocate_mining_mint())
+		.saturating_add(Accounts::<T>::get_mint_rewards_cohorts())
+		.saturating_add(PriceWeights::<T>::get_average_cpi_for_ticks())
+		.saturating_add(PriceWeights::<T>::get_liquidity_change_needed());
 	frame_checks.saturating_add(settlement)
 }
 

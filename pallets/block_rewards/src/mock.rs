@@ -302,4 +302,5 @@ impl pallet_treasury_positions::Config for Test {
 	type VaultEarningsProvider = ();
 	type OperationalAccountProvider = ();
 	type WeightInfo = ();
+	type PriceProvider = StaticPriceProvider;
 }
