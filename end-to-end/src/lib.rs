@@ -229,27 +229,19 @@ pub(crate) mod utils {
 		let keys_1_2 = keys_1_2.context("failed to register miner_1 secondary session keys")?;
 		let keys2 = keys2.context("failed to register miner_2 session keys")?;
 
-		// The funding account must collect its mining ARGONOT before bidding for the miners.
+		let registrations = vec![
+			(miner_2.account_id.clone(), keys2),
+			(miner_1.account_id.clone(), keys1),
+			(miner_1_second_account, keys_1_2),
+		];
 		let funding = Sr25519Signer::new(Alice.pair());
-		let params = source.client.params_with_best_nonce(&funding.account_id()).await?.build();
-		source
-			.client
-			.submit_tx(&tx().treasury_positions().collect(), &funding, Some(params), true)
-			.await
-			.context("failed to collect mining rewards before miner bids")?;
+		// Bid collateral must be available while bootstrap mining rewards are still pending.
+		let funding_ownership = ownership_needed.saturating_mul(registrations.len() as u128);
+		force_set_ownership_balance(source, &funding.account_id(), funding_ownership).await?;
 
-		register_miners(
-			source,
-			funding,
-			vec![
-				(miner_2.account_id.clone(), keys2),
-				(miner_1.account_id.clone(), keys1),
-				(miner_1_second_account, keys_1_2),
-			],
-			None,
-		)
-		.await
-		.context("failed to register miner bids")?;
+		register_miners(source, funding, registrations, None)
+			.await
+			.context("failed to register miner bids")?;
 		Ok(())
 	}
 

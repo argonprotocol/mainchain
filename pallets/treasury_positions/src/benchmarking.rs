@@ -45,15 +45,18 @@ mod benchmarks {
 	#[benchmark]
 	fn prepare_collect() {
 		STORAGE_VERSION.put::<Pallet<T>>();
-		let amounts =
-			CollectAmounts { bond_earnings: T::Currency::minimum_balance(), ..Default::default() };
-		PendingCollectBacking::<T>::put(amounts);
-		T::Currency::mint_into(&Pallet::<T>::account_id(), T::Currency::minimum_balance()).unwrap();
 		#[block]
 		{
 			Pallet::<T>::prepare_collect().unwrap();
 		}
-		assert!(!PendingCollectBacking::<T>::exists());
+		assert_eq!(
+			T::Currency::balance(&Pallet::<T>::account_id()),
+			T::Currency::minimum_balance()
+		);
+		assert_eq!(
+			T::OwnershipCurrency::balance(&Pallet::<T>::account_id()),
+			T::OwnershipCurrency::minimum_balance()
+		);
 	}
 
 	#[benchmark]
@@ -179,10 +182,17 @@ mod benchmarks {
 			mining_mints: earnings,
 			mining_micronots: earnings,
 		};
-		let amounts = position.collect_accrued;
+		position.pending_mining_rewards =
+			Some(PendingMiningRewards { frame_id: 0, microgons: earnings, micronots: earnings });
+		let mut amounts = position.collect_accrued;
+		amounts.mining_earnings += earnings;
+		amounts.mining_micronots += earnings;
 		PositionsByAccount::<T>::insert(&caller, position);
-		T::Currency::mint_into(&Pallet::<T>::account_id(), T::Currency::minimum_balance()).unwrap();
-		PendingCollectBacking::<T>::put(amounts);
+		Pallet::<T>::prepare_collect().unwrap();
+		T::Currency::mint_into(&Pallet::<T>::account_id(), amounts.total_argons()).unwrap();
+		T::OwnershipCurrency::mint_into(&Pallet::<T>::account_id(), amounts.mining_micronots)
+			.unwrap();
+		Pallet::<T>::record_funding(amounts);
 		STORAGE_VERSION.put::<Pallet<T>>();
 
 		#[extrinsic_call]
@@ -191,6 +201,7 @@ mod benchmarks {
 		let position = PositionsByAccount::<T>::get(&caller).unwrap();
 		assert_eq!(position.collect_accrued, CollectAmounts::default());
 		assert_eq!(position.collected, amounts);
+		assert!(position.pending_mining_rewards.is_none());
 	}
 
 	#[benchmark]
@@ -210,10 +221,6 @@ mod benchmarks {
 		STORAGE_VERSION.put::<Pallet<T>>();
 		Pallet::<T>::fund(CollectSource::Vaults, amount).unwrap();
 		Pallet::<T>::accrue(&owner, CollectSource::Vaults, amount).unwrap();
-		PendingCollectBacking::<T>::put(CollectAmounts {
-			bond_earnings: amount,
-			..Default::default()
-		});
 		#[block]
 		{
 			Pallet::<T>::expire_vault_earnings(&owner, amount).unwrap();
@@ -230,16 +237,12 @@ mod benchmarks {
 		T::Currency::mint_into(&Pallet::<T>::account_id(), T::Currency::minimum_balance()).unwrap();
 		let amount = (FULL_EARNINGS_AMOUNT * MICROGONS_PER_ARGON).into();
 		STORAGE_VERSION.put::<Pallet<T>>();
-		PendingCollectBacking::<T>::put(CollectAmounts {
-			stabilizer_pool_earnings: amount,
-			..Default::default()
-		});
 		#[block]
 		{
 			Pallet::<T>::fund(argon_primitives::treasury::CollectSource::StabilizerPools, amount)
 				.unwrap();
 		}
-		assert_eq!(CollectTotals::<T>::get().funded.stabilizer_pool_earnings, amount + amount);
+		assert_eq!(CollectTotals::<T>::get().funded.stabilizer_pool_earnings, amount);
 	}
 
 	#[benchmark]
@@ -248,7 +251,6 @@ mod benchmarks {
 		let amount = (FULL_EARNINGS_AMOUNT * MICROGONS_PER_ARGON).into();
 		STORAGE_VERSION.put::<Pallet<T>>();
 		let amounts = CollectAmounts { stabilizer_pool_earnings: amount, ..Default::default() };
-		PendingCollectBacking::<T>::put(amounts);
 		CollectTotals::<T>::put(argon_primitives::treasury::CollectTotals {
 			expired_vault_earnings: 0u128.into(),
 			funded: amounts,
@@ -272,6 +274,27 @@ mod benchmarks {
 				.stabilizer_pool_earnings,
 			amount
 		);
+	}
+
+	#[benchmark]
+	fn accrue_mining_rewards() {
+		let owner: T::AccountId = account("mining-beneficiary", 0, 0);
+		let amount: T::Balance = (FULL_EARNINGS_AMOUNT * MICROGONS_PER_ARGON).into();
+		let mut position = certified_position::<T>();
+		position.pending_mining_rewards =
+			Some(PendingMiningRewards { frame_id: 0, microgons: amount, micronots: amount });
+		PositionsByAccount::<T>::insert(&owner, position);
+		STORAGE_VERSION.put::<Pallet<T>>();
+
+		#[block]
+		{
+			Pallet::<T>::accrue(&owner, CollectSource::MiningEarnings, amount).unwrap();
+		}
+
+		let position = PositionsByAccount::<T>::get(owner).unwrap();
+		assert_eq!(position.collect_accrued.mining_earnings, amount);
+		assert_eq!(position.collect_accrued.mining_micronots, amount);
+		assert_eq!(position.pending_mining_rewards.unwrap().microgons, amount);
 	}
 
 	#[benchmark]

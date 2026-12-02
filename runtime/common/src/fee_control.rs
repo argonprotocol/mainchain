@@ -91,7 +91,7 @@ mod tests {
 		RuntimeGenesisConfig, RuntimeOrigin, System, TreasuryPositions,
 	};
 	use codec::Encode;
-	use frame_support::traits::{Imbalance, OnUnbalanced, StorageVersion};
+	use frame_support::traits::{Imbalance, OnUnbalanced};
 	use pallet_block_rewards::{BlockFees, BlockRewardsPaused};
 	use pallet_block_seal::LastBlockSealerInfo;
 	use pallet_fee_control::{CheckFeeWrapper, WeightInfo};
@@ -199,7 +199,8 @@ mod tests {
 		TestExternalities::new(RuntimeGenesisConfig::default().build_storage().unwrap())
 			.execute_with(|| {
 				let payer = AccountId32::new([54; 32]);
-				Balances::mint_into(&payer, 10 * ARGON).unwrap();
+				let amount = u128::MAX - Balances::total_issuance();
+				Balances::mint_into(&payer, amount).unwrap();
 				let issuance = Balances::total_issuance();
 				let credit = <Balances as Balanced<_>>::withdraw(
 					&payer,
@@ -210,7 +211,6 @@ mod tests {
 				)
 				.unwrap();
 				assert_eq!(credit.peek(), ARGON);
-				StorageVersion::new(2).put::<TreasuryPositions>();
 				LastBlockSealerInfo::<Runtime>::put(BlockSealerInfo {
 					block_author_account_id: payer.clone(),
 					block_vote_rewards_account: None,
@@ -220,7 +220,7 @@ mod tests {
 				DealWithFees::<Runtime>::on_unbalanced(credit);
 
 				assert_eq!(Balances::total_issuance(), issuance - ARGON);
-				assert_eq!(Balances::balance(&payer), 9 * ARGON);
+				assert_eq!(Balances::balance(&payer), amount - ARGON);
 				assert_eq!(BlockFees::<Runtime>::get(), 0);
 				assert_eq!(CollectTotals::<Runtime>::get().funded.mining_earnings, 0);
 			});
@@ -271,7 +271,12 @@ mod tests {
 				assert_eq!(Balances::balance(&author), 0);
 				BlockRewards::on_finalize(1);
 				let position = PositionsByAccount::<Runtime>::get(&author).unwrap();
-				assert_eq!(position.collect_accrued.mining_earnings, received);
+				assert_eq!(position.collect_accrued.mining_earnings, 0);
+				assert_eq!(position.pending_mining_rewards.unwrap().microgons, received);
+				assert_ok!(TreasuryPositions::collect(RuntimeOrigin::signed(author.clone())));
+				assert_eq!(Balances::balance(&author), 0);
+
+				pallet_mining_slot::NextFrameId::<Runtime>::put(2);
 				assert_ok!(TreasuryPositions::collect(RuntimeOrigin::signed(author.clone())));
 				assert_eq!(Balances::balance(&author), received);
 				assert_eq!(Balances::total_issuance(), issuance);

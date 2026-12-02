@@ -637,6 +637,7 @@ pub trait TreasuryPositionProvider<AccountId, Balance: Codec + MaxEncodedLen> {
 		Err(DispatchError::Unavailable)
 	}
 	/// Mint a mining block reward into custody and credit its beneficiary after funding succeeds.
+	/// Mining block rewards and fees remain pending until their earning frame closes.
 	fn mint_mining_reward(
 		_account: &AccountId,
 		_source: CollectSource,
@@ -658,7 +659,7 @@ pub trait TreasuryPositionProvider<AccountId, Balance: Codec + MaxEncodedLen> {
 	fn collect_account() -> Option<AccountId> {
 		None
 	}
-	/// Finish cutover backing and seed the custody minimum before a funding transfer.
+	/// Seed the custody minimum before a funding transfer.
 	fn prepare_collect() -> DispatchResult {
 		Ok(())
 	}
@@ -666,13 +667,11 @@ pub trait TreasuryPositionProvider<AccountId, Balance: Codec + MaxEncodedLen> {
 	fn fund(_source: CollectSource, _amount: Balance) -> DispatchResult {
 		Err(DispatchError::Unavailable)
 	}
-	/// Assign already backed money to its beneficiary. Never mint or pay the wallet here.
+	/// Assign already backed money to its beneficiary. Mining block rewards and fees become
+	/// collectable after their earning frame closes. Never mint or pay the wallet here.
 	fn accrue(_account: &AccountId, _source: CollectSource, _amount: Balance) -> DispatchResult {
 		Err(DispatchError::Unavailable)
 	}
-	/// Accrue pre-upgrade unpaid IOUs and their aggregate cutover backing requirement.
-	/// The account storage layout must be initialized before this migration operation.
-	fn migrate_accrued(_account: &AccountId, _amounts: CollectAmounts<Balance>) {}
 	/// Commit one retained frame's funded allocations, indexes and requested account boundaries.
 	fn allocate_frame_earnings(
 		_frame: FrameId,

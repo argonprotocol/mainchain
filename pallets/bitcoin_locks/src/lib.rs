@@ -34,7 +34,6 @@ mod benchmarking;
 #[cfg(test)]
 mod mock;
 
-pub mod migrations;
 #[cfg(test)]
 mod tests;
 #[cfg(feature = "try-runtime")]

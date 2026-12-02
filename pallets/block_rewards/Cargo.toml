@@ -20,7 +20,7 @@ polkadot-sdk = { workspace = true, features = ["frame-support", "frame-system", 
 pallet-prelude = { workspace = true, default-features = false }
 
 [dev-dependencies]
-# mining_rewards_are_backed_and_collected_in_both_currencies verifies real issuance, custody and collection across pallets.
+# mining_rewards_are_backed_immediately_and_collectable_only_after_the_frame_closes verifies issuance, custody and frame-gated collection across pallets.
 pallet-treasury-positions = { workspace = true }
 polkadot-sdk = { workspace = true, features = ["pallet-balances"], default-features = true }
 pallet-prelude = { workspace = true, features = ["test"], default-features = true }

@@ -102,6 +102,7 @@ parameter_types! {
 	pub static IsBlockVoteSeal: bool = false;
 	pub static LastRewards: Vec<BlockPayout<TestAccountId, Balance>> = vec![];
 	pub static AccountCohorts: Vec<(TestAccountId, FrameId)> = vec![];
+	pub static CurrentFrame: FrameId = 1;
 }
 
 pub struct StaticBlockSealerProvider;
@@ -280,7 +281,7 @@ parameter_types! { pub const CollectPalletId: PalletId = PalletId(*b"arg/colt");
 impl MiningFrameTransitionProvider for TestProvider {
 	type Weights = ();
 	fn get_current_frame_id() -> FrameId {
-		1
+		CurrentFrame::get()
 	}
 	fn is_new_frame_started() -> Option<FrameId> {
 		None

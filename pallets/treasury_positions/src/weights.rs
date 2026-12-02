@@ -5,6 +5,7 @@ use argon_primitives::{
 		EarningsSettlementProvider, EarningsSettlementProviderWeightInfo,
 		TreasuryPositionProviderWeightInfo, VaultEarningsProvider, VaultEarningsProviderWeightInfo,
 	},
+	MiningFrameTransitionProvider, MiningFrameTransitionProviderWeightInfo,
 	OperationalAccountProvider, OperationalAccountProviderWeightInfo, TreasuryPoolProvider,
 	TreasuryPoolProviderWeightInfo,
 };
@@ -28,6 +29,7 @@ pub trait WeightInfo {
 	fn collect() -> Weight;
 	fn fund() -> Weight;
 	fn accrue() -> Weight;
+	fn accrue_mining_rewards() -> Weight;
 	fn bond_principal() -> Weight;
 	fn account_quantities() -> Weight;
 	fn network_totals() -> Weight;
@@ -60,6 +62,9 @@ impl WeightInfo for () {
 		Weight::zero()
 	}
 	fn accrue() -> Weight {
+		Weight::zero()
+	}
+	fn accrue_mining_rewards() -> Weight {
 		Weight::zero()
 	}
 	fn ensure_account() -> Weight {
@@ -99,8 +104,12 @@ type VaultEarningsWeights<T> = <<T as Config>::VaultEarningsProvider as VaultEar
 	<T as Config>::Balance,
 >>::Weights;
 
+type MiningFrameWeights<T> =
+	<<T as Config>::MiningFrameTransitionProvider as MiningFrameTransitionProvider>::Weights;
+
 pub fn collect<T: Config>() -> Weight {
 	T::WeightInfo::collect()
+		.saturating_add(MiningFrameWeights::<T>::get_current_frame_id())
 		.saturating_add(VaultEarningsWeights::<T>::collect_earnings())
 		.saturating_add(T::WeightInfo::settle_earning_changes(T::MaxEarningChangesPerCall::get()))
 		.saturating_add(<T::EarningsSettlementProvider as EarningsSettlementProvider<
@@ -136,6 +145,8 @@ impl<T: Config> TreasuryPositionProviderWeightInfo for ProviderWeightAdapter<T> 
 	}
 	fn accrue() -> Weight {
 		T::WeightInfo::accrue()
+			.max(T::WeightInfo::accrue_mining_rewards())
+			.saturating_add(MiningFrameWeights::<T>::get_current_frame_id())
 	}
 	fn ensure_account() -> Weight {
 		T::WeightInfo::ensure_account()

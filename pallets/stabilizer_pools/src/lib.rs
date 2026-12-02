@@ -30,7 +30,6 @@ pub use weights::WeightInfo;
 #[cfg(feature = "runtime-benchmarks")]
 pub mod benchmarking;
 pub mod evm;
-pub mod migrations;
 #[cfg(any(test, feature = "runtime-benchmarks"))]
 mod mock;
 mod price_history;
