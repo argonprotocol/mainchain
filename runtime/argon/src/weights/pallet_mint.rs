@@ -46,22 +46,22 @@ impl<T: frame_system::Config> pallet_mint::WeightInfo for WeightInfo<T> {
 	/// Proof: `Mint::PendingBitcoinMintsByIndex` (`max_values`: None, `max_size`: Some(104), added: 2579, mode: `MaxEncodedLen`)
 	/// Storage: `System::Account` (r:1000 w:1000)
 	/// Proof: `System::Account` (`max_values`: None, `max_size`: Some(128), added: 2603, mode: `MaxEncodedLen`)
-	/// Storage: `Mint::PendingMintIndicesByLockId` (r:20 w:20)
+	/// Storage: `Mint::PendingMintIndicesByLockId` (r:1000 w:1000)
 	/// Proof: `Mint::PendingMintIndicesByLockId` (`max_values`: None, `max_size`: Some(425), added: 2900, mode: `MaxEncodedLen`)
 	/// The range of component `u` is `[0, 1000]`.
 	fn on_initialize(u: u32, ) -> Weight {
 		// Proof Size summary in bytes:
-		//  Measured:  `0 + u * (211 +/- 0)`
-		//  Estimated: `2586 + u * (2603 +/- 0)`
-		// Minimum execution time: 3_000_000 picoseconds.
-		Weight::from_parts(4_000_000, 2586)
-			// Standard Error: 176_783
-			.saturating_add(Weight::from_parts(26_273_693, 0).saturating_mul(u.into()))
+		//  Measured:  `5044 + u * (993 +/- 0)`
+		//  Estimated: `1537 + u * (2900 +/- 0)`
+		// Minimum execution time: 8_000_000 picoseconds.
+		Weight::from_parts(8_000_000, 1537)
+			// Standard Error: 73_492
+			.saturating_add(Weight::from_parts(34_071_428, 0).saturating_mul(u.into()))
 			.saturating_add(T::DbWeight::get().reads(4))
-			.saturating_add(T::DbWeight::get().reads((2_u64).saturating_mul(u.into())))
+			.saturating_add(T::DbWeight::get().reads((3_u64).saturating_mul(u.into())))
 			.saturating_add(T::DbWeight::get().writes(3))
-			.saturating_add(T::DbWeight::get().writes((2_u64).saturating_mul(u.into())))
-				.saturating_add(Weight::from_parts(0, 2603).saturating_mul(u.into()))
+			.saturating_add(T::DbWeight::get().writes((3_u64).saturating_mul(u.into())))
+				.saturating_add(Weight::from_parts(0, 2900).saturating_mul(u.into()))
 		}
 	/// Storage: `Mint::NextPendingBitcoinMintIndex` (r:1 w:1)
 	/// Proof: `Mint::NextPendingBitcoinMintIndex` (`max_values`: Some(1), `max_size`: Some(8), added: 503, mode: `MaxEncodedLen`)

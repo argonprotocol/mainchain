@@ -528,6 +528,49 @@ mod benchmarks {
 	}
 
 	#[benchmark]
+	fn provider_commit_securitization_for_bonds() -> Result<(), BenchmarkError> {
+		let operator: T::AccountId = account("bond-commitment", 0, 0);
+		// Exercise wide compact balances as well as the maximum schedule length.
+		let entry_amount =
+			u128::MAX / (8 * u128::from(MAX_SECURITIZATION_RELEASE_SCHEDULE_ENTRIES));
+		let withdrawals = entry_amount * u128::from(MAX_SECURITIZATION_RELEASE_SCHEDULE_ENTRIES);
+		let securitization = withdrawals * 4;
+		let vault_id = create_vault::<T>(&operator, 15, securitization)?;
+		VaultsById::<T>::try_mutate(vault_id, |vault| {
+			let vault = vault.as_mut().ok_or(BenchmarkError::Stop("commitment vault missing"))?;
+			vault.securitization_locked = (withdrawals * 2).into();
+			for day in 1..=MAX_SECURITIZATION_RELEASE_SCHEDULE_ENTRIES {
+				let entry = vault
+					.scheduled_release(u64::from(day) * 144)
+					.map_err(|_| BenchmarkError::Stop("withdrawal schedule overflow"))?;
+				entry.locked_commitments = entry_amount.into();
+				entry.relockable_commitments = entry_amount.into();
+				entry.argon_withdrawals = entry_amount.into();
+				entry.argonot_withdrawals = entry_amount.into();
+			}
+			Ok::<_, BenchmarkError>(())
+		})?;
+		let commitment = BalanceOf::<T>::from(securitization - withdrawals);
+
+		#[block]
+		{
+			<Pallet<T> as TreasuryVaultProvider>::commit_securitization_for_bonds(
+				vault_id, commitment,
+			)
+			.map_err(|_| BenchmarkError::Stop("bond commitment failed"))?;
+		}
+
+		let vault = VaultsById::<T>::get(vault_id).expect("commitment vault exists");
+		assert_eq!(vault.committed_microgons, commitment);
+		assert_eq!(
+			vault.securitization_release_schedule.len(),
+			MAX_SECURITIZATION_RELEASE_SCHEDULE_ENTRIES as usize
+		);
+		assert_eq!(vault.exit_notice_amount(), BalanceOf::<T>::from(withdrawals));
+		Ok(())
+	}
+
+	#[benchmark]
 	fn provider_get_registration_vault_data() -> Result<(), BenchmarkError> {
 		let caller: T::AccountId = account("provider_vault_caller", 0, 0);
 		let vault_id = create_vault::<T>(&caller, 8, 100_000)?;

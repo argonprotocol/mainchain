@@ -520,7 +520,11 @@ fn delayed_purchase_window_excludes_earlier_spikes_and_maturity_frame_through_re
 				..Default::default()
 			}));
 			FailRepayment::set(true);
+			RepaymentAttempts::set(0);
+			RepaymentPriceScans::set(vec![]);
 			StabilizerBuys::on_initialize(3);
+			assert_eq!(RepaymentAttempts::get(), 0);
+			assert_eq!(RepaymentPriceScans::get(), vec![2]);
 			let partial =
 				LiquidRepaysByAccountAndGatewayNonce::<Test>::get(1, 1u64.to_ordered()).unwrap();
 			assert!(partial.price_window.next_frame.is_some());
@@ -559,7 +563,11 @@ fn delayed_purchase_window_excludes_earlier_spikes_and_maturity_frame_through_re
 					},
 				);
 			});
+			RepaymentAttempts::set(0);
+			RepaymentPriceScans::set(vec![]);
 			StabilizerBuys::on_initialize(8);
+			assert_eq!(RepaymentAttempts::get(), 1);
+			assert!(RepaymentPriceScans::get().is_empty());
 			assert_eq!(
 				LiquidRepaysByAccountAndGatewayNonce::<Test>::get(1, 1u64.to_ordered()).unwrap(),
 				fixed
@@ -569,6 +577,8 @@ fn delayed_purchase_window_excludes_earlier_spikes_and_maturity_frame_through_re
 			FailRepayment::set(false);
 			CurrentFrame::set(46);
 			StabilizerBuys::on_initialize(9);
+			assert_eq!(RepaymentAttempts::get(), 2);
+			assert!(RepaymentPriceScans::get().is_empty());
 			assert!(!LiquidRepaysByAccountAndGatewayNonce::<Test>::contains_key(
 				1,
 				1u64.to_ordered()

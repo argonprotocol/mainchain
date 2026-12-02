@@ -625,6 +625,7 @@ fn it_keeps_later_pending_mints_behind_the_frame_payout_window() {
 		CurrentFrameId::set(1);
 		set_cpi(-0.1);
 		Mint::on_initialize(1);
+		assert_eq!(VisitedMints::get(), 2);
 
 		assert_eq!(Balances::free_balance(1), 10);
 		assert_eq!(Balances::free_balance(2), 10);
@@ -633,9 +634,17 @@ fn it_keeps_later_pending_mints_behind_the_frame_payout_window() {
 		assert_eq!(queue_cursor.payout_start_index, 0);
 		assert_eq!(queue_cursor.payout_cursor_index, 2);
 
+		Mint::on_initialize(2);
+		assert_eq!(VisitedMints::get(), 0);
+		assert_eq!(PendingMintQueueState::<Test>::get(), queue_cursor);
+		assert_eq!(MintedBitcoinMicrogons::<Test>::get(), 20);
+		assert_eq!(Balances::free_balance(1), 10);
+		assert_eq!(Balances::free_balance(2), 10);
+
 		CurrentFrameId::set(2);
 		set_issuance_sources(60, MintedBitcoinMicrogons::<Test>::get());
-		Mint::on_initialize(2);
+		Mint::on_initialize(3);
+		assert_eq!(VisitedMints::get(), 2);
 
 		assert_eq!(Balances::free_balance(1), 20);
 		assert_eq!(Balances::free_balance(2), 20);
@@ -657,6 +666,7 @@ fn it_does_not_partially_pay_or_advance_when_block_cannot_cover_frame_chunk() {
 		CurrentFrameId::set(1);
 		set_cpi(-0.1);
 		Mint::on_initialize(1);
+		assert_eq!(VisitedMints::get(), 1);
 
 		assert_eq!(Balances::free_balance(1), 0);
 		assert_eq!(Balances::free_balance(2), 0);
@@ -692,6 +702,7 @@ fn it_does_not_partially_pay_or_advance_when_block_cannot_cover_frame_chunk() {
 
 		set_issuance_sources(10, MintedBitcoinMicrogons::<Test>::get());
 		Mint::on_initialize(2);
+		assert_eq!(VisitedMints::get(), 1);
 
 		assert_eq!(Balances::free_balance(1), 10);
 		assert_eq!(Balances::free_balance(2), 0);

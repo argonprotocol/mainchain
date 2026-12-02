@@ -443,7 +443,8 @@ pub mod pallet {
 			// Snapshot due accounts so payments and retries cannot change this block's selected
 			// work.
 			let due = Self::next_payout_accounts(now, T::MaxPayoutsPerBlock::get());
-			let mut repayments = 0u32;
+			let mut repayment_visits = 0u32;
+			let mut repayment_weight = Weight::zero();
 			for rank in due {
 				let account = rank.holder_id();
 				let mut liquid_repay = None;
@@ -452,18 +453,22 @@ pub mod pallet {
 					repay.admission_frame.saturating_add(T::PurchaseHoldFrames::get()) <= now
 				{
 					// A due repayment keeps this account's entire payout together.
-					if repayments >= T::MaxLiquidRepaysPerBlock::get() {
+					if repayment_visits >= T::MaxLiquidRepaysPerBlock::get() {
 						continue;
 					}
-					repayments += 1;
+					repayment_visits += 1;
 
 					if repay.price_window.next_frame.is_some() {
+						repayment_weight.saturating_accrue(
+							T::WeightInfo::process_repayment_prices(T::MaxPriceWindowSteps::get()),
+						);
 						Self::advance_price_window(&mut repay, T::MaxPriceWindowSteps::get());
 						LiquidRepaysByAccountAndGatewayNonce::<T>::insert(&account, nonce, &repay);
 					}
 					if repay.price_window.next_frame.is_some() {
 						continue;
 					}
+					repayment_weight.saturating_accrue(T::WeightInfo::process_liquid_repayment());
 					liquid_repay = Some((u64::from_ordered(&nonce), repay));
 				}
 
@@ -482,13 +487,7 @@ pub mod pallet {
 			let frame_weight = <T::MiningFrameTransitionProvider as MiningFrameTransitionProvider>::Weights::get_current_frame_id();
 			T::WeightInfo::prune_prices(T::MaxPriceHistoryPrunesPerBlock::get())
 				.saturating_add(frame_weight)
-				.saturating_add(
-					T::WeightInfo::process_liquid_repayment().saturating_mul(repayments.into()),
-				)
-				.saturating_add(
-					T::WeightInfo::process_repayment_prices(T::MaxPriceWindowSteps::get())
-						.saturating_mul(repayments.into()),
-				)
+				.saturating_add(repayment_weight)
 				.saturating_add(T::WeightInfo::process_auctions(T::MaxPayoutsPerBlock::get()))
 				.saturating_add(T::WeightInfo::process_payouts(T::MaxPayoutsPerBlock::get()))
 		}
