@@ -88,7 +88,7 @@ parameter_types! {
 	pub static SecuritizationHoldBlocks: BitcoinHeight = 144;
 	pub static BitcoinBlockHeightChange: (BitcoinHeight, BitcoinHeight) = (0, 0);
 	pub static MinimumLockSatoshis: Satoshis = 10_000_000;
-	pub static DefaultVault: Vault<u64, Balance> = Vault {
+	pub storage DefaultVault: Vault<u64, Balance> = Vault {
 		operator_account_id: 1,
 		delegate_account_id: None,
 		securitization:  200_000_000_000,
@@ -132,6 +132,7 @@ parameter_types! {
 	pub static CurrentTick: Tick = 1;
 	pub static DidStartNewFrame: bool = true;
 	pub static UseRealBitcoinVerifier: bool = false;
+	pub static UseRealBitcoinUtxoTracker: bool = false;
 	pub static MinimumRatchetPercent: Percent = Percent::from_percent(10);
 	pub static MaxPendingMintsPerUtxo: u32 = 50;
 	pub static MaxPendingMintPayoutWindowSize: u32 = 1_000;
@@ -220,6 +221,16 @@ impl PriceProvider<Balance> for StaticPriceProvider {
 	}
 	fn get_average_cpi_for_ticks(_tick_range: (Tick, Tick)) -> ArgonCPI {
 		Self::get_argon_cpi().unwrap_or_default()
+	}
+}
+
+// Keep mock Vault accounting inside FRAME's storage rollback boundary.
+impl DefaultVault {
+	pub fn mutate<R>(change: impl FnOnce(&mut Vault<u64, Balance>) -> R) -> R {
+		let mut vault = Self::get();
+		let result = change(&mut vault);
+		Self::set(&vault);
+		result
 	}
 }
 
@@ -423,8 +434,19 @@ impl BitcoinVaultProvider for StaticVaultProvider {
 			)
 			.map_err(|_| VaultError::InsufficientFunds)?;
 		}
-		DefaultVault::set(vault);
+		DefaultVault::set(&vault);
 		Ok((total_fee, fee_discount))
+	}
+
+	fn extend_securitization_hold(
+		_vault_id: VaultId,
+		guarantees: &[CosignerGuarantee<Balance>],
+		previous_expiration: BitcoinHeight,
+		expiration: BitcoinHeight,
+	) -> Result<(), VaultError> {
+		DefaultVault::mutate(|vault| {
+			vault.extend_securitization_hold(guarantees, previous_expiration, expiration)
+		})
 	}
 
 	fn shrink_securitization(
@@ -633,14 +655,33 @@ impl BitcoinUtxoTracker for StaticBitcoinUtxoTracker {
 			.unwrap_or_else(|| BitcoinBlockHeightChange::get().1)
 	}
 
-	fn unwatch_utxo(_lock_id: BitcoinLockId, utxo_ref: &UtxoRef) {
-		let _ = utxo_ref;
+	fn set_funding_utxos(lock_id: BitcoinLockId, utxo_refs: Vec<UtxoRef>) -> DispatchResult {
+		if UseRealBitcoinUtxoTracker::get() {
+			<BitcoinUtxos as BitcoinUtxoTracker>::set_funding_utxos(lock_id, utxo_refs)?;
+		}
+		Ok(())
+	}
+
+	fn ignore_orphaned_utxo(utxo_ref: UtxoRef) -> DispatchResult {
+		if UseRealBitcoinUtxoTracker::get() {
+			<BitcoinUtxos as BitcoinUtxoTracker>::ignore_orphaned_utxo(utxo_ref)?;
+		}
+		Ok(())
+	}
+
+	fn unwatch_utxo(lock_id: BitcoinLockId, utxo_ref: &UtxoRef) {
+		if UseRealBitcoinUtxoTracker::get() {
+			<BitcoinUtxos as BitcoinUtxoTracker>::unwatch_utxo(lock_id, utxo_ref);
+		}
 	}
 
 	fn watch_for_utxo(
 		lock_id: BitcoinLockId,
 		script_pubkey: BitcoinCosignScriptPubkey,
 	) -> Result<(), DispatchError> {
+		if UseRealBitcoinUtxoTracker::get() {
+			<BitcoinUtxos as BitcoinUtxoTracker>::watch_for_utxo(lock_id, script_pubkey)?;
+		}
 		WatchedUtxosById::mutate(|watched_utxos| {
 			watched_utxos.insert(lock_id, script_pubkey);
 		});
@@ -648,6 +689,9 @@ impl BitcoinUtxoTracker for StaticBitcoinUtxoTracker {
 	}
 
 	fn unwatch(lock_id: BitcoinLockId) {
+		if UseRealBitcoinUtxoTracker::get() {
+			<BitcoinUtxos as BitcoinUtxoTracker>::unwatch(lock_id);
+		}
 		WatchedUtxosById::mutate(|watched_utxos| {
 			watched_utxos.remove(&lock_id);
 		});
@@ -657,6 +701,7 @@ impl BitcoinUtxoTracker for StaticBitcoinUtxoTracker {
 impl pallet_bitcoin_utxos::Config for Test {
 	type WeightInfo = ();
 	type MaxUtxosPerLock = ConstU32<10>;
+	type MaxIgnoredUtxos = ConstU32<10>;
 	type EventHandler = BitcoinLocks;
 	type MinimumSatoshisPerUtxo = MinimumLockSatoshis;
 }
@@ -682,6 +727,8 @@ impl pallet_bitcoin_locks::Config for Test {
 	type ArgonTicksPerDay = ArgonTicksPerDay;
 	type MaxConcurrentlyReleasingLocks = MaxConcurrentlyReleasingLocks;
 	type LockDurationBlocks = LockDurationBlocks;
+	type RolloverHeightToleranceBlocks = ConstU64<6>;
+	type RolloverRequestLifetimeBlocks = ConstU64<144>;
 	type SecuritizationHoldBlocks = SecuritizationHoldBlocks;
 	type MaxUtxosPerLock = ConstU32<10>;
 	type LockReclamationBlocks = LockReclamationBlocks;
@@ -735,28 +782,9 @@ impl pallet_mint::Config for Test {
 // Build genesis storage according to the mock runtime.
 pub fn new_test_ext() -> TestState {
 	FailReturnSecuritization::set(false);
+	UseRealBitcoinVerifier::set(false);
+	UseRealBitcoinUtxoTracker::set(false);
 	AccountBitcoinChanges::set(Vec::new());
-	DefaultVault::set(Vault {
-		operator_account_id: 1,
-		delegate_account_id: None,
-		securitization: 200_000_000_000,
-		securitization_target: 200_000_000_000,
-		securitization_locked: 0,
-		flexible_securitization_locked: 0,
-		reserved_securitization_space: 0,
-		total_satoshis: 0,
-		securitized_satoshis: 0,
-		terms: VaultTerms {
-			bitcoin_annual_percent_rate: FixedU128::from_float(0.1),
-			bitcoin_base_fee: 0,
-		},
-		opened_tick: 1,
-		securitization_release_schedule: BoundedBTreeMap::new(),
-		committed_microgons: 0,
-		is_closed: false,
-		pending_terms: None,
-		securitization_pending_activation: 0,
-	});
 	new_test_with_genesis::<Test>(|t: &mut Storage| {
 		pallet_bitcoin_locks::GenesisConfig::<Test> {
 			minimum_bitcoin_lock_satoshis: MinimumLockSatoshis::get(),
@@ -780,6 +808,70 @@ pub(crate) fn funding_received(lock_id: BitcoinLockId, satoshis: Satoshis) -> Di
 		satoshis,
 		bitcoin_height,
 	)
+	.map(|_| ())
+}
+
+/// Establish a funded Lock with real owner keys for rollover lifecycle tests.
+pub(crate) fn rollover_lock() -> bitcoin::PrivateKey {
+	System::set_block_number(1);
+	set_bitcoin_height(12);
+	UseRealBitcoinVerifier::set(true);
+	let private_key = bitcoin::PrivateKey::generate(bitcoin::Network::Regtest);
+	let secp = bitcoin::secp256k1::Secp256k1::new();
+	set_argons(2, 2_000_000);
+	assert_ok!(BitcoinLocks::create_receive_address(
+		RuntimeOrigin::signed(2),
+		1,
+		argon_primitives::bitcoin::SATOSHIS_PER_BITCOIN,
+		private_key.public_key(&secp).into(),
+		None,
+	));
+	assert_ok!(funding_received(1, argon_primitives::bitcoin::SATOSHIS_PER_BITCOIN));
+	BitcoinLocks::on_finalize(1);
+	set_bitcoin_height(24);
+	private_key
+}
+
+/// Sign the actual all-input rollover using the same Bitcoin builder as ordinary releases.
+pub(crate) fn rollover_signatures(
+	lock_id: BitcoinLockId,
+	vault_claim_height: BitcoinHeight,
+	bitcoin_network_fee: Satoshis,
+	private_key: bitcoin::PrivateKey,
+) -> (H256Le, BoundedVec<BitcoinSignature, ConstU32<10>>) {
+	let lock = LocksById::<Test>::get(lock_id).unwrap();
+	let created_at_height = crate::LockRolloverAcceptancesById::<Test>::get(lock_id)
+		.and_then(|entry| LocksById::<Test>::get(entry.request.successor_lock_id))
+		.map(|successor| successor.created_at_height)
+		.unwrap_or(BitcoinBlockHeightChange::get().1);
+	let script = argon_bitcoin::CosignScript::new(
+		argon_bitcoin::CosignScriptArgs {
+			vault_pubkey: lock.vault_pubkey,
+			vault_claim_pubkey: lock.vault_claim_pubkey,
+			owner_pubkey: lock.owner_pubkey,
+			vault_claim_height,
+			open_claim_height: vault_claim_height + LockReclamationBlocks::get(),
+			created_at_height,
+		},
+		GetBitcoinNetwork::get().into(),
+	)
+	.unwrap();
+	let mut releaser = BitcoinLocks::create_rollover_releaser(
+		&lock,
+		script.get_script_pubkey(),
+		bitcoin_network_fee,
+	)
+	.unwrap();
+	let transaction_id = releaser.psbt.unsigned_tx.compute_txid().into();
+	let signatures = releaser
+		.sign(private_key)
+		.unwrap()
+		.into_iter()
+		.map(|(signature, _)| signature.try_into().unwrap())
+		.collect::<Vec<_>>()
+		.try_into()
+		.unwrap();
+	(transaction_id, signatures)
 }
 
 parameter_types! { pub static LastGatewayState: Option<GatewayState<u128>> = None;

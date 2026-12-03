@@ -157,6 +157,8 @@ parameter_types! {
 
 	const BitcoinBlocksPerDay: BitcoinHeight = 6 * 24;
 	pub const BitcoinLockDurationBlocks: BitcoinHeight = BitcoinBlocksPerDay::get() * 365; // 1 year
+	pub const BitcoinLockRolloverHeightToleranceBlocks: BitcoinHeight = 6;
+	pub const BitcoinLockRolloverRequestLifetimeBlocks: BitcoinHeight = BitcoinBlocksPerDay::get();
 	pub const BitcoinLockReclamationBlocks: BitcoinHeight = BitcoinBlocksPerDay::get() * 30; // 30 days
 	pub const LockReleaseCosignDeadlineFrames: FrameId = 10;
 	pub const OrphanedUtxoReleaseExpiryFrames: FrameId = 10;

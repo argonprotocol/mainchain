@@ -246,6 +246,14 @@ impl BitcoinUtxoTracker for StaticBitcoinUtxoTracker {
 		SynchedBitcoinHeight::get()
 	}
 
+	fn set_funding_utxos(_lock_id: BitcoinLockId, _utxo_refs: Vec<UtxoRef>) -> DispatchResult {
+		Ok(())
+	}
+
+	fn ignore_orphaned_utxo(_utxo_ref: UtxoRef) -> DispatchResult {
+		Ok(())
+	}
+
 	fn unwatch_utxo(_lock_id: BitcoinLockId, utxo_ref: &UtxoRef) {
 		let _ = utxo_ref;
 	}
@@ -352,6 +360,8 @@ impl pallet_bitcoin_locks::Config for Test {
 	type ArgonTicksPerDay = ArgonTicksPerDay;
 	type MaxConcurrentlyReleasingLocks = MaxConcurrentlyReleasingLocks;
 	type LockDurationBlocks = LockDurationBlocks;
+	type RolloverHeightToleranceBlocks = ConstU64<6>;
+	type RolloverRequestLifetimeBlocks = ConstU64<144>;
 	type SecuritizationHoldBlocks = SecuritizationHoldBlocks;
 	type LockReclamationBlocks = LockReclamationBlocks;
 	type LockReleaseCosignDeadlineFrames = LockReleaseCosignDeadlineFrames;

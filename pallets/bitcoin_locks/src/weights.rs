@@ -30,6 +30,20 @@ use pallet_prelude::*;
 
 /// Weight functions needed for pallet_bitcoin_locks.
 pub trait WeightInfo {
+	fn provider_utxo_detected() -> Weight;
+	fn request_rollover(input_count: u32) -> Weight;
+	fn cosign_rollover() -> Weight;
+	fn cancel_rollover() -> Weight;
+	fn rollover_settlement() -> Weight;
+	/// A surviving successor skips terminal providers. Keep the full bound by default.
+	fn rollover_settlement_without_burn() -> Weight {
+		Self::rollover_settlement()
+	}
+	fn on_initialize_rollover_expirations(n: u32) -> Weight;
+	fn provider_duplicate_utxo() -> Weight;
+	fn provider_receive_utxo() -> Weight;
+	fn provider_rollover_funding() -> Weight;
+
 	fn provider_has_repayment_window() -> Weight;
 	fn provider_get_lock_expiration() -> Weight;
 	fn provider_calculate_fission_redemption() -> Weight;
@@ -41,7 +55,6 @@ pub trait WeightInfo {
 	fn create_receive_address() -> Weight;
 	fn request_release() -> Weight;
 	fn cosign_release(input_count: u32) -> Weight;
-
 	// Hooks with variance
 	fn on_initialize_with_expirations_and_overdue(
 		expiring_count: u32,
@@ -86,8 +99,7 @@ pub trait WeightInfo {
 	fn provider_update_fission_guarantee() -> Weight;
 	fn provider_calculate_liquidity_promised() -> Weight;
 	fn provider_fuse_satoshis() -> Weight;
-	// Bitcoin UTXO event handler provider weights
-	fn provider_utxo_detected() -> Weight;
+	// Bitcoin UTXO event handler provider weights.
 	fn provider_spent() -> Weight;
 }
 
@@ -122,6 +134,28 @@ where
 	VaultProviderWeight: BitcoinVaultProviderWeightInfo,
 	FissionsProviderWeight: BitcoinFissionsProviderWeightInfo,
 {
+	fn request_rollover(input_count: u32) -> Weight {
+		Base::request_rollover(input_count)
+			.saturating_add(UtxoTrackerWeights::<T>::watch_for_utxo())
+			.saturating_add(UtxoTrackerWeights::<T>::get_block_height_change())
+	}
+	fn cancel_rollover() -> Weight {
+		Base::cancel_rollover()
+	}
+	fn cosign_rollover() -> Weight {
+		let guarantees = T::FissionsProvider::max_fissions_per_lock().saturating_add(1);
+		Base::cosign_rollover()
+			.saturating_add(VaultProviderWeight::is_owner())
+			.saturating_add(FissionsProviderWeight::redeem_lock_satoshis())
+			.saturating_add(FissionsProviderWeight::get_lock_fission_guarantees())
+			.saturating_add(FissionsProviderWeight::extend_lock_guarantees())
+			.saturating_add(VaultProviderWeight::extend_securitization_hold(guarantees))
+			.saturating_add(UtxoTrackerWeights::<T>::get_block_height_change())
+	}
+	fn on_initialize_rollover_expirations(n: u32) -> Weight {
+		Base::on_initialize_rollover_expirations(n)
+	}
+
 	fn provider_is_feeless() -> Weight {
 		Base::provider_is_feeless().saturating_add(VaultProviderWeight::is_owner())
 	}
@@ -160,14 +194,10 @@ where
 	}
 
 	fn on_initialize_expiring_locks(n: u32) -> Weight {
-		let max_guarantees =
-			u64::from(T::FissionsProvider::max_fissions_per_lock()).saturating_add(1);
+		let max_guarantees = T::FissionsProvider::max_fissions_per_lock().saturating_add(1);
 		Base::on_initialize_expiring_locks(n)
 			.saturating_add(VaultProviderWeight::update_pending_cosign().saturating_mul(n.into()))
-			.saturating_add(
-				VaultProviderWeight::burn()
-					.saturating_mul(u64::from(n).saturating_mul(max_guarantees)),
-			)
+			.saturating_add(VaultProviderWeight::burn(max_guarantees).saturating_mul(n.into()))
 			.saturating_add(UtxoTrackerWeights::<T>::unwatch().saturating_mul(n.into()))
 			.saturating_add(PositionWeights::<T>::position_updated().saturating_mul(n.into()))
 			.saturating_add(
@@ -215,6 +245,7 @@ where
 
 	fn cosign_orphaned_utxo_release() -> Weight {
 		Base::cosign_orphaned_utxo_release()
+			.saturating_add(UtxoTrackerWeights::<T>::ignore_orphaned_utxo())
 			.saturating_add(VaultProviderWeight::update_pending_cosign())
 			.saturating_add(UtxoTrackerWeights::<T>::unwatch_utxo())
 	}
@@ -233,10 +264,15 @@ where
 
 	fn provider_fission_satoshis() -> Weight {
 		Base::provider_fission_satoshis()
+			.saturating_add(PriceWeights::<T>::get_redemption_prices())
+			.saturating_add(VaultProviderWeight::record_bitcoin_lock_funding())
+			// A fee coupon reads the current frame and the Vault delegate. The ownership
+			// profile covers the same bounded Vault read as the delegate lookup.
+			.saturating_add(T::DbWeight::get().reads(1))
+			.saturating_add(VaultProviderWeight::is_owner())
+			.saturating_add(UtxoTrackerWeights::<T>::get_block_height_change())
+			.saturating_add(VaultProviderWeight::resecuritize())
 			.saturating_add(PositionWeights::<T>::position_updated())
-			// Conservatively cover the optional guarantee purchase and funding update
-			// with the existing replacement weights.
-			.saturating_add(VaultProviderWeight::resecuritize().saturating_mul(3))
 	}
 
 	fn provider_update_fission_guarantee() -> Weight {
@@ -269,24 +305,69 @@ where
 			.saturating_add(VaultProviderWeight::record_bitcoin_lock_funding())
 	}
 
+	fn provider_duplicate_utxo() -> Weight {
+		Base::provider_duplicate_utxo()
+	}
+
+	fn provider_receive_utxo() -> Weight {
+		Base::provider_receive_utxo()
+			.saturating_add(VaultProviderWeight::record_bitcoin_lock_funding())
+			.saturating_add(PositionWeights::<T>::position_updated())
+			.saturating_add(UtxoTrackerWeights::<T>::set_funding_utxos())
+	}
+
 	fn provider_utxo_detected() -> Weight {
-		let max_utxos = T::MaxUtxosPerLock::get().into();
-		let max_guarantees =
-			u64::from(T::FissionsProvider::max_fissions_per_lock()).saturating_add(1);
+		let max_guarantees = T::FissionsProvider::max_fissions_per_lock().saturating_add(1);
 		Base::provider_utxo_detected()
+			.saturating_add(UtxoTrackerWeights::<T>::set_funding_utxos())
+			.saturating_add(VaultProviderWeight::record_bitcoin_lock_funding())
+			.saturating_add(PositionWeights::<T>::position_updated())
 			.saturating_add(VaultProviderWeight::update_pending_cosign())
 			.saturating_add(PositionWeights::<T>::account_quantity_updated())
-			.saturating_add(UtxoTrackerWeights::<T>::unwatch_utxo().saturating_mul(max_utxos))
 			.saturating_add(UtxoTrackerWeights::<T>::unwatch())
 			.saturating_add(PositionWeights::<T>::position_updated().saturating_mul(2))
-			.saturating_add(VaultProviderWeight::burn().saturating_mul(max_guarantees))
+			.saturating_add(VaultProviderWeight::burn(max_guarantees))
 			.saturating_add(FissionsProviderWeight::get_lock_fission_guarantees())
 			.saturating_add(FissionsProviderWeight::close_for_lock())
+			.max(Self::provider_duplicate_utxo())
+			.max(Self::provider_receive_utxo())
+			.max(Self::provider_rollover_funding())
+	}
+
+	fn provider_rollover_funding() -> Weight {
+		Base::provider_rollover_funding()
+			.saturating_add(UtxoTrackerWeights::<T>::set_funding_utxos())
+	}
+	fn rollover_settlement() -> Weight {
+		let fissions = T::FissionsProvider::max_fissions_per_lock();
+		let guarantees = fissions.saturating_add(1);
+		Self::rollover_settlement_without_burn()
+			.saturating_add(
+				PriceWeights::<T>::get_redemption_prices().saturating_mul(fissions.into()),
+			)
+			.saturating_add(FissionsProviderWeight::get_lock_fission_guarantees().saturating_mul(2))
+			.saturating_add(FissionsProviderWeight::close_for_lock())
+			.saturating_add(VaultProviderWeight::burn(guarantees))
+			.saturating_add(PositionWeights::<T>::position_updated().saturating_mul(2))
+			.saturating_add(UtxoTrackerWeights::<T>::unwatch())
+	}
+	fn rollover_settlement_without_burn() -> Weight {
+		Base::rollover_settlement()
+			.saturating_add(FissionsProviderWeight::move_to_lock())
+			.saturating_add(VaultProviderWeight::record_bitcoin_lock_funding())
+			.saturating_add(VaultProviderWeight::shrink_securitization())
+			.saturating_add(PositionWeights::<T>::position_updated())
+			.saturating_add(
+				UtxoTrackerWeights::<T>::unwatch_utxo()
+					.saturating_mul(T::MaxUtxosPerLock::get().into()),
+			)
+			.saturating_add(UtxoTrackerWeights::<T>::get_block_height_change())
+			// Retiring an unused funding reservation reads the tracker's synched height.
+			.saturating_add(T::DbWeight::get().reads(1))
 	}
 
 	fn provider_spent() -> Weight {
-		let max_guarantees =
-			u64::from(T::FissionsProvider::max_fissions_per_lock()).saturating_add(1);
+		let max_guarantees = T::FissionsProvider::max_fissions_per_lock().saturating_add(1);
 		Base::provider_spent()
 			// The measured case clears one normal release and one orphan request.
 			.saturating_add(VaultProviderWeight::update_pending_cosign().saturating_mul(2))
@@ -295,7 +376,7 @@ where
 				UtxoTrackerWeights::<T>::unwatch().max(UtxoTrackerWeights::<T>::unwatch_utxo()),
 			)
 			.saturating_add(PositionWeights::<T>::position_updated().saturating_mul(2))
-			.saturating_add(VaultProviderWeight::burn().saturating_mul(max_guarantees))
+			.saturating_add(VaultProviderWeight::burn(max_guarantees))
 			.saturating_add(FissionsProviderWeight::get_lock_fission_guarantees())
 			.saturating_add(FissionsProviderWeight::close_for_lock())
 	}
@@ -356,6 +437,31 @@ impl<T: Config> BitcoinUtxoEventsWeightInfo for ProviderWeightAdapter<T> {
 
 // For backwards compatibility and tests.
 impl WeightInfo for () {
+	fn request_rollover(_input_count: u32) -> Weight {
+		Weight::zero()
+	}
+	fn cosign_rollover() -> Weight {
+		Weight::zero()
+	}
+	fn cancel_rollover() -> Weight {
+		Weight::zero()
+	}
+	fn rollover_settlement() -> Weight {
+		Weight::zero()
+	}
+	fn on_initialize_rollover_expirations(_n: u32) -> Weight {
+		Weight::zero()
+	}
+	fn provider_duplicate_utxo() -> Weight {
+		Weight::zero()
+	}
+	fn provider_receive_utxo() -> Weight {
+		Weight::zero()
+	}
+	fn provider_rollover_funding() -> Weight {
+		Weight::zero()
+	}
+
 	fn provider_has_repayment_window() -> Weight {
 		Weight::zero()
 	}

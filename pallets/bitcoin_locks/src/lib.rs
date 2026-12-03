@@ -6,6 +6,7 @@ extern crate core;
 
 use alloc::{collections::BTreeSet, vec::Vec};
 use codec::Encode;
+use frame_support::require_transactional;
 use pallet_prelude::*;
 use polkadot_sdk::{
 	sp_arithmetic::{helpers_128bit::multiply_by_rational_with_rounding, Rational128, Rounding},
@@ -81,7 +82,7 @@ pub mod weights;
 pub mod pallet {
 	use super::*;
 	use argon_bitcoin::{
-		primitives::{ScriptBuf, TxOut},
+		primitives::{ScriptBuf, Sequence, TxOut},
 		Amount, CosignReleaser, CosignScript, CosignScriptArgs, ReleaseStep,
 	};
 	use argon_primitives::{
@@ -94,7 +95,8 @@ pub mod pallet {
 			BitcoinSecuritizationBasis, BitcoinVaultProvider, CosignerGuarantee,
 			ReserveSecuritizationRequest,
 		},
-		BitcoinFissionsProvider, BitcoinUtxoEvents, BitcoinUtxoTracker, PriceProvider, VaultId,
+		BitcoinFissionsProvider, BitcoinUtxoEvents, BitcoinUtxoTracker, PriceProvider,
+		UtxoDetection, VaultId,
 	};
 	use codec::HasCompact;
 	use core::iter::Sum;
@@ -170,6 +172,14 @@ pub mod pallet {
 		/// The number of bitcoin blocks a bitcoin is locked for
 		#[pallet::constant]
 		type LockDurationBlocks: Get<BitcoinHeight>;
+
+		/// Allowed difference from the current Bitcoin height plus the normal Lock duration.
+		#[pallet::constant]
+		type RolloverHeightToleranceBlocks: Get<BitcoinHeight>;
+
+		/// Bitcoin blocks an owner proposal may await Vault acceptance before cleanup.
+		#[pallet::constant]
+		type RolloverRequestLifetimeBlocks: Get<BitcoinHeight>;
 
 		/// Initial Bitcoin deposit window, measured in Bitcoin blocks.
 		#[pallet::constant]
@@ -269,6 +279,36 @@ pub mod pallet {
 	pub type PendingPartialReleaseByLockId<T: Config> =
 		StorageMap<_, Twox64Concat, BitcoinLockId, PendingPartialRelease, OptionQuery>;
 
+	/// Owner-signed rollover proposals, keyed by the predecessor Lock ID.
+	#[pallet::storage]
+	pub type LockRolloverRequestsById<T: Config> =
+		StorageMap<_, Twox64Concat, BitcoinLockId, LockRolloverRequest<T>, OptionQuery>;
+
+	/// Fee repayments committed for exact rollovers. Bitcoin signers must read finalized state.
+	#[pallet::storage]
+	pub type LockRolloverAcceptancesById<T: Config> =
+		StorageMap<_, Twox64Concat, BitcoinLockId, LockRolloverAcceptance<T>, OptionQuery>;
+
+	/// Predecessor lookup for successor Locks awaiting rollover settlement.
+	#[pallet::storage]
+	pub type LockRolloverPredecessorBySuccessorId<T: Config> =
+		StorageMap<_, Twox64Concat, BitcoinLockId, BitcoinLockId, OptionQuery>;
+
+	/// Confirmed rollover outputs awaiting their accounting transition.
+	#[pallet::storage]
+	pub type PendingLockRolloverSettlements<T: Config> =
+		StorageMap<_, Twox64Concat, BitcoinLockId, LockRolloverSettlement, OptionQuery>;
+
+	/// Unaccepted rollover proposals due for cleanup, indexed by confirmed Bitcoin height.
+	#[pallet::storage]
+	pub type LockRolloverExpirationsByBitcoinHeight<T: Config> = StorageMap<
+		_,
+		Twox64Concat,
+		BitcoinHeight,
+		BoundedBTreeSet<BitcoinLockId, T::MaxConcurrentlyExpiringLocks>,
+		ValueQuery,
+	>;
+
 	/// Mismatched utxos that were sent with invalid amounts to a locked bitcoin
 	#[pallet::storage]
 	pub type OrphanedUtxosByAccount<T: Config> = StorageDoubleMap<
@@ -326,7 +366,7 @@ pub mod pallet {
 		ValueQuery,
 	>;
 
-	/// Highest Bitcoin UTXO sync height checked for funding expirations; failures remain pending.
+	/// Highest Bitcoin UTXO sync height checked for funding and unaccepted rollover expirations.
 	#[pallet::storage]
 	pub type LastProcessedSecuritizationHoldBitcoinHeight<T: Config> =
 		StorageValue<_, BitcoinHeight, OptionQuery>;
@@ -361,7 +401,7 @@ pub mod pallet {
 		OptionQuery,
 	>;
 
-	#[derive(Decode, Encode, Clone, PartialEq, Eq, Debug, TypeInfo, MaxEncodedLen)]
+	#[derive(Decode, Encode, CloneNoBound, PartialEq, Eq, Debug, TypeInfo, MaxEncodedLen)]
 	#[scale_info(skip_type_params(T))]
 	pub struct LockedBitcoin<T: Config> {
 		#[codec(compact)]
@@ -485,6 +525,69 @@ pub mod pallet {
 		/// Exact number of satoshis required in the replacement Lock UTXO.
 		#[codec(compact)]
 		pub change_satoshis: Satoshis,
+	}
+
+	#[derive(
+		Decode,
+		Encode,
+		CloneNoBound,
+		PartialEqNoBound,
+		EqNoBound,
+		DebugNoBound,
+		TypeInfo,
+		MaxEncodedLen,
+	)]
+	#[scale_info(skip_type_params(T))]
+	pub struct LockRolloverRequest<T: Config> {
+		/// Existing Lock holding the successor script, keys and proposed claim heights.
+		#[codec(compact)]
+		pub successor_lock_id: BitcoinLockId,
+		/// Exact satoshis paid to Bitcoin miners by the owner-signed transaction.
+		#[codec(compact)]
+		pub bitcoin_network_fee: Satoshis,
+		/// Maximum ARGON microgons the Vault may burn for fee redemption at acceptance.
+		pub max_redemption_amount: T::Balance,
+		/// Transaction spending all frozen predecessor inputs into successor output zero.
+		pub expected_transaction_id: H256Le,
+		/// Owner Bitcoin signatures in ascending predecessor `UtxoRef` order.
+		pub owner_signatures: BoundedVec<BitcoinSignature, T::MaxUtxosPerLock>,
+		/// Processed confirmed Bitcoin height at which the unaccepted proposal expires.
+		#[codec(compact)]
+		pub expires_at_bitcoin_height: BitcoinHeight,
+	}
+
+	/// Latest accepted fee and its owner-authorized transaction. A canonical transaction with
+	/// the same inputs and successor output may confirm with any lower fee.
+	#[derive(
+		Decode,
+		Encode,
+		CloneNoBound,
+		PartialEqNoBound,
+		EqNoBound,
+		DebugNoBound,
+		TypeInfo,
+		MaxEncodedLen,
+	)]
+	#[scale_info(skip_type_params(T))]
+	pub struct LockRolloverAcceptance<T: Config> {
+		/// Owner-authorized transaction and spending limit captured at acceptance.
+		pub request: LockRolloverRequest<T>,
+		/// ARGON microgons burned for this version's increase above the last accepted fee.
+		pub redemption_amount: T::Balance,
+		/// Mainchain block containing repayment; the Vault must wait for finality before signing.
+		pub accepted_at_block_number: BlockNumberFor<T>,
+	}
+
+	#[derive(Decode, Encode, Clone, PartialEq, Eq, Debug, TypeInfo, MaxEncodedLen)]
+	pub struct LockRolloverSettlement {
+		/// Confirmed single-output rollover committing the predecessor's frozen input set.
+		pub utxo_ref: UtxoRef,
+		/// Satoshis received after the miner fee.
+		pub satoshis: Satoshis,
+		/// Bitcoin confirmation height, independent of when Mainchain observes it.
+		pub bitcoin_height: BitcoinHeight,
+		/// The backing output was spent before its financial transfer could complete.
+		pub was_spent: bool,
 	}
 
 	#[derive(
@@ -652,6 +755,43 @@ pub mod pallet {
 			vault_id: VaultId,
 			is_flexible: bool,
 		},
+		/// An owner proposed an exact Bitcoin rollover; no backing has moved.
+		BitcoinLockRolloverRequested {
+			lock_id: BitcoinLockId,
+			successor_lock_id: BitcoinLockId,
+			expected_transaction_id: H256Le,
+			expires_at_bitcoin_height: BitcoinHeight,
+		},
+		/// The Vault committed the exact-fee repayment; Bitcoin signing must wait for finality.
+		BitcoinLockRolloverAccepted {
+			lock_id: BitcoinLockId,
+			successor_lock_id: BitcoinLockId,
+			redemption_amount: T::Balance,
+			expected_transaction_id: H256Le,
+		},
+		/// Bitcoin confirmation moved the existing debt and guarantee to the successor.
+		BitcoinLockRolledOver {
+			lock_id: BitcoinLockId,
+			successor_lock_id: BitcoinLockId,
+			utxo_ref: UtxoRef,
+			bitcoin_height: BitcoinHeight,
+		},
+		/// The observation is retained and accounting will retry without treating it as theft.
+		BitcoinLockRolloverSettlementError {
+			lock_id: BitcoinLockId,
+			error: DispatchError,
+		},
+
+		/// An unaccepted proposal was cancelled; cancellation alone preserves earlier acceptance.
+		BitcoinLockRolloverCancelled {
+			lock_id: BitcoinLockId,
+			successor_lock_id: BitcoinLockId,
+		},
+		/// An unaccepted proposal expired; expiry alone preserves earlier acceptance.
+		BitcoinLockRolloverExpired {
+			lock_id: BitcoinLockId,
+			successor_lock_id: BitcoinLockId,
+		},
 	}
 
 	#[pallet::error]
@@ -746,6 +886,29 @@ pub mod pallet {
 		MaxOrphanedUtxoReleaseRequestsExceeded,
 		/// Too many confirmed Bitcoin outputs were assigned to one Lock.
 		MaxUtxosPerLockExceeded,
+		/// The Lock is a predecessor or successor awaiting rollover settlement.
+		LockRolloverPending,
+		/// No pending rollover request exists for the supplied predecessor Lock ID.
+		LockRolloverNotFound,
+		/// The proposed claim height is outside the tolerance or does not extend the Lock.
+		InvalidRolloverHeight,
+		/// One owner Bitcoin signature is required per frozen input, and each must verify.
+		InvalidRolloverSignature,
+		/// Increasing the minimum could make a signed rollover output unobservable.
+		MinimumSatoshisIncreaseBlockedByPendingRollover,
+		/// The accepted rollover cannot be cancelled; repeated approval of its transaction is a
+		/// no-op.
+		LockRolloverAlreadyAccepted,
+		/// The proposal reached its Bitcoin-height deadline before Vault acceptance.
+		LockRolloverExpired,
+		/// An accepted fee version must increase the previous fee for this exact input set.
+		InvalidRolloverFeeUpdate,
+		/// The Vault submitted a transaction ID different from the current owner proposal.
+		RolloverTransactionMismatch,
+		/// Confirmed spending is already being reconciled; a new proposal cannot replace it.
+		LockRolloverSettlementPending,
+		/// A pending successor unexpectedly owns funding or collateral before its transfer.
+		InvalidRolloverSuccessor,
 	}
 
 	impl<T> From<VaultError> for Error<T> {
@@ -800,6 +963,13 @@ pub mod pallet {
 			let expiration_start = LastProcessedSecuritizationHoldBitcoinHeight::<T>::get()
 				.map(|height| height.saturating_add(1))
 				.unwrap_or(start_bitcoin_height);
+
+			let rollover_expirations = (expiration_start..=synched_bitcoin_height)
+				.flat_map(LockRolloverExpirationsByBitcoinHeight::<T>::take)
+				.collect::<Vec<_>>();
+			let rollover_expiring_count =
+				Self::process_expiring_rollover_requests(rollover_expirations);
+
 			let mut expirations = (expiration_start..=synched_bitcoin_height)
 				.flat_map(SecuritizationHoldExpirationsByBitcoinHeight::<T>::take)
 				.collect::<BTreeSet<_>>();
@@ -825,7 +995,7 @@ pub mod pallet {
 				(start_bitcoin_height..=bitcoin_block_height)
 					.flat_map(LockExpirationsByBitcoinHeight::<T>::take),
 			);
-			let (expiring_count, securitization_hold_expiration_count) =
+			let (expiring_count, securitization_hold_expiration_count, rollover_weight) =
 				Self::process_expiring_locks(
 					expirations,
 					bitcoin_block_height,
@@ -844,7 +1014,16 @@ pub mod pallet {
 				orphan_expiring_count.saturated_into(),
 				securitization_hold_expiration_count.saturated_into(),
 			)
+			.saturating_add(rollover_weight)
 			.saturating_add(T::DbWeight::get().reads(1))
+			.saturating_add(T::WeightInfo::on_initialize_rollover_expirations(
+				rollover_expiring_count.saturated_into(),
+			))
+			.saturating_add(
+				T::DbWeight::get().reads(
+					synched_bitcoin_height.saturating_sub(expiration_start).saturating_add(1),
+				),
+			)
 		}
 
 		fn on_finalize(_n: BlockNumberFor<T>) {
@@ -1024,8 +1203,9 @@ pub mod pallet {
 		/// 10 days to publish one signature per frozen input in a BitcoinUtxoCosigned event.
 		///
 		/// Owner must submit a script pubkey and also a fee to pay to the bitcoin network.
+		/// A successful request also cancels any unaccepted rollover involving this Lock.
 		#[pallet::call_index(1)]
-		#[pallet::weight(T::WeightInfo::request_release())]
+		#[pallet::weight(T::WeightInfo::request_release().saturating_add(T::WeightInfo::cancel_rollover()))]
 		pub fn request_release(
 			origin: OriginFor<T>,
 			lock_id: BitcoinLockId,
@@ -1037,6 +1217,14 @@ pub mod pallet {
 			let lock = LocksById::<T>::get(lock_id).ok_or(Error::<T>::LockNotFound)?;
 			let vault_id = lock.vault_id;
 			ensure!(lock.owner_account == who, Error::<T>::NoPermissions);
+
+			let predecessor_lock_id =
+				LockRolloverPredecessorBySuccessorId::<T>::get(lock_id).unwrap_or(lock_id);
+			ensure!(
+				!LockRolloverAcceptancesById::<T>::contains_key(predecessor_lock_id),
+				Error::<T>::LockRolloverAlreadyAccepted
+			);
+			Self::cancel_rollover_request(predecessor_lock_id);
 
 			// if no refund is needed, we can just cancel the lock
 			if !lock.is_funded() {
@@ -1108,7 +1296,7 @@ pub mod pallet {
 				destination_satoshis,
 				change_satoshis,
 			)?;
-			let expected_transaction_id = releaser.psbt.unsigned_tx.compute_txid().into();
+			let expected_transaction_id: H256Le = releaser.psbt.unsigned_tx.compute_txid().into();
 			let release_number = LockReleaseCosignHeightById::<T>::get(lock_id)
 				.map(|cosign| cosign.release_number.checked_add(1).ok_or(Error::<T>::OverflowError))
 				.transpose()?
@@ -1258,6 +1446,14 @@ pub mod pallet {
 						.any(|release| release.change_satoshis < satoshis),
 					Error::<T>::MinimumSatoshisIncreaseBlockedByPendingRelease
 				);
+				ensure!(
+					LockRolloverRequestsById::<T>::iter_keys().next().is_none(),
+					Error::<T>::MinimumSatoshisIncreaseBlockedByPendingRollover
+				);
+				ensure!(
+					LockRolloverAcceptancesById::<T>::iter_keys().next().is_none(),
+					Error::<T>::MinimumSatoshisIncreaseBlockedByPendingRollover
+				);
 			}
 			MinimumSatoshis::<T>::put(satoshis);
 			Ok(())
@@ -1335,6 +1531,13 @@ pub mod pallet {
 			let lock_id = orphan.lock_id;
 			// if not owner, "take" of ref will rollback
 			ensure!(T::VaultProvider::is_owner(vault_id, &who), Error::<T>::NoPermissions);
+			ensure!(
+				!LocksById::<T>::get(lock_id)
+					.is_some_and(|lock| lock.funding_utxos.contains_key(&utxo_ref)),
+				Error::<T>::FundingUtxoCannotBeReleased
+			);
+			T::BitcoinUtxoTracker::ignore_orphaned_utxo(utxo_ref.clone())?;
+
 			if let Some(request) = orphan.cosign_request {
 				T::VaultProvider::update_pending_cosign(
 					vault_id,
@@ -1370,6 +1573,7 @@ pub mod pallet {
 			let who = ensure_signed(origin)?;
 			let mut lock = LocksById::<T>::get(lock_id).ok_or(Error::<T>::LockNotFound)?;
 			ensure!(lock.owner_account == who, Error::<T>::NoPermissions);
+			ensure!(!Self::is_rollover_pending(lock_id), Error::<T>::LockRolloverPending);
 			ensure!(!Self::is_release_pending(lock_id), Error::<T>::LockInProcessOfRelease);
 
 			let (microgons_at_target_per_btc, tick) = Self::resolve_microgons_at_target_per_btc(
@@ -1449,6 +1653,7 @@ pub mod pallet {
 			let who = ensure_signed(origin)?;
 			let mut lock = LocksById::<T>::get(lock_id).ok_or(Error::<T>::LockNotFound)?;
 			ensure!(lock.owner_account == who, Error::<T>::NoPermissions);
+			ensure!(!Self::is_rollover_pending(lock_id), Error::<T>::LockRolloverPending);
 
 			let operator = T::VaultProvider::get_vault_operator(lock.vault_id)
 				.ok_or(Error::<T>::VaultNotFound)?;
@@ -1476,6 +1681,309 @@ pub mod pallet {
 
 			Ok(())
 		}
+
+		/// Propose a successor with the same keys and later claim heights. Owner signatures
+		/// authorize spending every current funding input into one successor output. Acceptance
+		/// redeems the miner fee; remaining backing stays on the predecessor until settlement.
+		#[pallet::call_index(11)]
+		#[pallet::weight(T::WeightInfo::request_rollover(owner_signatures.len() as u32))]
+		pub fn request_rollover(
+			origin: OriginFor<T>,
+			lock_id: BitcoinLockId,
+			vault_claim_height: BitcoinHeight,
+			bitcoin_network_fee: Satoshis,
+			max_redemption_amount: T::Balance,
+			owner_signatures: BoundedVec<BitcoinSignature, T::MaxUtxosPerLock>,
+		) -> DispatchResult {
+			let who = ensure_signed(origin)?;
+			let lock = LocksById::<T>::get(lock_id).ok_or(Error::<T>::LockNotFound)?;
+			ensure!(lock.owner_account == who, Error::<T>::NoPermissions);
+			ensure!(
+				!PendingLockRolloverSettlements::<T>::contains_key(lock_id),
+				Error::<T>::LockRolloverSettlementPending
+			);
+			ensure!(!Self::is_release_pending(lock_id), Error::<T>::LockInProcessOfRelease);
+			ensure!(lock.is_funded(), Error::<T>::LockNotFunded);
+
+			let accepted = LockRolloverAcceptancesById::<T>::get(lock_id);
+			let previous = accepted.as_ref();
+			let bitcoin_height = T::BitcoinBlockHeightChange::get().1;
+			let open_claim_height = vault_claim_height
+				.checked_add(T::LockReclamationBlocks::get())
+				.ok_or(Error::<T>::OverflowError)?;
+
+			let successor_script = if let Some(previous) = previous {
+				ensure!(
+					bitcoin_network_fee > previous.request.bitcoin_network_fee,
+					Error::<T>::InvalidRolloverFeeUpdate
+				);
+				let successor = LocksById::<T>::get(previous.request.successor_lock_id)
+					.ok_or(Error::<T>::LockNotFound)?;
+				ensure!(
+					vault_claim_height == successor.vault_claim_height,
+					Error::<T>::InvalidRolloverHeight
+				);
+				ScriptBuf::from(successor.utxo_script_pubkey)
+			} else {
+				ensure!(!Self::is_rollover_pending(lock_id), Error::<T>::LockRolloverPending);
+				let expected_claim_height = bitcoin_height
+					.checked_add(T::LockDurationBlocks::get())
+					.ok_or(Error::<T>::OverflowError)?;
+				ensure!(
+					vault_claim_height > lock.vault_claim_height,
+					Error::<T>::InvalidRolloverHeight
+				);
+				ensure!(
+					vault_claim_height.abs_diff(expected_claim_height) <=
+						T::RolloverHeightToleranceBlocks::get(),
+					Error::<T>::InvalidRolloverHeight
+				);
+
+				let ticks_until_cosign_overdue = T::LockReleaseCosignDeadlineFrames::get()
+					.saturating_mul(T::ArgonTicksPerDay::get());
+				let ticks_until_vault_claim = lock
+					.vault_claim_height
+					.saturating_sub(bitcoin_height)
+					.saturating_mul(T::TicksPerBitcoinBlock::get());
+				ensure!(
+					ticks_until_cosign_overdue < ticks_until_vault_claim,
+					Error::<T>::BitcoinReleaseInitiationDeadlinePassed
+				);
+
+				CosignScript::new(
+					CosignScriptArgs {
+						vault_pubkey: lock.vault_pubkey,
+						vault_claim_pubkey: lock.vault_claim_pubkey,
+						owner_pubkey: lock.owner_pubkey,
+						vault_claim_height,
+						open_claim_height,
+						created_at_height: bitcoin_height,
+					},
+					T::GetBitcoinNetwork::get().into(),
+				)
+				.map_err(|_| Error::<T>::InvalidBitcoinScript)?
+				.get_script_pubkey()
+			};
+
+			let releaser = Self::create_rollover_releaser(
+				&lock,
+				successor_script.clone(),
+				bitcoin_network_fee,
+			)?;
+			ensure!(
+				owner_signatures.len() == lock.funding_utxos.len(),
+				Error::<T>::InvalidRolloverSignature
+			);
+			let expected_transaction_id: H256Le = releaser.psbt.unsigned_tx.compute_txid().into();
+			ensure!(
+				T::BitcoinSignatureVerifier::verify_signatures(
+					releaser,
+					lock.owner_pubkey,
+					&owner_signatures
+				)?,
+				Error::<T>::InvalidRolloverSignature
+			);
+
+			let expires_at_bitcoin_height = bitcoin_height
+				.checked_add(T::RolloverRequestLifetimeBlocks::get())
+				.ok_or(Error::<T>::OverflowError)?
+				.min(lock.vault_claim_height);
+			ensure!(expires_at_bitcoin_height > bitcoin_height, Error::<T>::LockRolloverExpired);
+			let successor_lock_id = if let Some(previous) = previous {
+				previous.request.successor_lock_id
+			} else {
+				NextBitcoinLockId::<T>::get()
+					.unwrap_or_default()
+					.checked_add(1)
+					.ok_or(Error::<T>::OverflowError)?
+			};
+
+			if previous.is_none() {
+				let successor = LockedBitcoin {
+					cosigner_guarantee: Default::default(),
+					securitization_hold_expiration_bitcoin_height: None,
+					funded_satoshis: 0,
+					funding_utxos: Default::default(),
+					fissioned_satoshis: 0,
+					security_fees: T::Balance::zero(),
+					coupon_paid_fees: T::Balance::zero(),
+
+					vault_claim_height,
+					open_claim_height,
+					created_at_height: bitcoin_height,
+					created_at_argon_block: frame_system::Pallet::<T>::block_number(),
+					utxo_script_pubkey: successor_script
+						.try_into()
+						.map_err(|_| Error::<T>::InvalidBitcoinScript)?,
+					..lock
+				};
+				LockExpirationsByBitcoinHeight::<T>::try_mutate(vault_claim_height, |ids| {
+					ids.try_insert(successor_lock_id)
+				})
+				.map_err(|_| Error::<T>::ExpirationAtBlockOverflow)?;
+				T::BitcoinUtxoTracker::watch_for_utxo(
+					successor_lock_id,
+					successor.utxo_script_pubkey,
+				)?;
+				LockIdsByVaultId::<T>::insert(successor.vault_id, successor_lock_id, ());
+				LockIdsByOwnerAccount::<T>::insert(&who, successor_lock_id, ());
+				LocksById::<T>::insert(successor_lock_id, successor);
+				NextBitcoinLockId::<T>::put(successor_lock_id);
+				LockRolloverPredecessorBySuccessorId::<T>::insert(successor_lock_id, lock_id);
+			}
+
+			if let Some(pending) = LockRolloverRequestsById::<T>::get(lock_id) {
+				Self::remove_rollover_expiration(lock_id, pending.expires_at_bitcoin_height);
+			}
+			LockRolloverExpirationsByBitcoinHeight::<T>::try_mutate(
+				expires_at_bitcoin_height,
+				|ids| ids.try_insert(lock_id),
+			)
+			.map_err(|_| Error::<T>::ExpirationAtBlockOverflow)?;
+			LockRolloverRequestsById::<T>::insert(
+				lock_id,
+				LockRolloverRequest::<T> {
+					successor_lock_id,
+					bitcoin_network_fee,
+					max_redemption_amount,
+					expected_transaction_id: expected_transaction_id.clone(),
+					owner_signatures,
+					expires_at_bitcoin_height,
+				},
+			);
+			Self::deposit_event(Event::BitcoinLockRolloverRequested {
+				lock_id,
+				successor_lock_id,
+				expected_transaction_id,
+				expires_at_bitcoin_height,
+			});
+			Ok(())
+		}
+
+		/// Cancel an unaccepted proposal. The successor remains a normal receive Lock so deposits
+		/// awaiting Bitcoin confirmation remain recoverable after cancellation.
+		#[pallet::call_index(12)]
+		#[pallet::weight(T::WeightInfo::cancel_rollover())]
+		pub fn cancel_rollover(origin: OriginFor<T>, lock_id: BitcoinLockId) -> DispatchResult {
+			let who = ensure_signed(origin)?;
+			let lock = LocksById::<T>::get(lock_id).ok_or(Error::<T>::LockNotFound)?;
+			ensure!(lock.owner_account == who, Error::<T>::NoPermissions);
+
+			if !LockRolloverRequestsById::<T>::contains_key(lock_id) {
+				ensure!(
+					!LockRolloverAcceptancesById::<T>::contains_key(lock_id),
+					Error::<T>::LockRolloverAlreadyAccepted
+				);
+			}
+			Self::cancel_rollover_request(lock_id).ok_or(Error::<T>::LockRolloverNotFound)?;
+			Ok(())
+		}
+
+		/// Commit the exact fee increase before any Bitcoin signature is produced. The Vault must
+		/// wait for finalized acceptance before signing, including before submitting signatures.
+		#[pallet::call_index(13)]
+		#[pallet::weight(T::WeightInfo::cosign_rollover())]
+		pub fn cosign_rollover(
+			origin: OriginFor<T>,
+			lock_id: BitcoinLockId,
+			expected_transaction_id: H256Le,
+		) -> DispatchResult {
+			let who = ensure_signed(origin)?;
+			let lock = LocksById::<T>::get(lock_id).ok_or(Error::<T>::LockNotFound)?;
+			ensure!(T::VaultProvider::is_owner(lock.vault_id, &who), Error::<T>::NoPermissions);
+
+			let accepted = LockRolloverAcceptancesById::<T>::get(lock_id);
+			if accepted.as_ref().is_some_and(|entry| {
+				entry.request.expected_transaction_id == expected_transaction_id
+			}) {
+				return Ok(());
+			}
+			ensure!(
+				!PendingLockRolloverSettlements::<T>::contains_key(lock_id),
+				Error::<T>::LockRolloverSettlementPending
+			);
+			let request = LockRolloverRequestsById::<T>::get(lock_id)
+				.ok_or(Error::<T>::LockRolloverNotFound)?;
+			ensure!(
+				request.expected_transaction_id == expected_transaction_id,
+				Error::<T>::RolloverTransactionMismatch
+			);
+			ensure!(
+				T::BitcoinBlockHeightChange::get().1 < request.expires_at_bitcoin_height,
+				Error::<T>::LockRolloverExpired
+			);
+
+			let previous_fee = accepted
+				.as_ref()
+				.map(|entry| entry.request.bitcoin_network_fee)
+				.unwrap_or_default();
+			let fee_increase = request
+				.bitcoin_network_fee
+				.checked_sub(previous_fee)
+				.ok_or(Error::<T>::InvalidRolloverFeeUpdate)?;
+			if accepted.is_some() {
+				ensure!(fee_increase > 0, Error::<T>::InvalidRolloverFeeUpdate);
+			}
+			let redemption_satoshis = fee_increase.min(lock.fissioned_satoshis);
+			let redemption_amount = if redemption_satoshis > 0 {
+				T::FissionsProvider::redeem_lock_satoshis(
+					&lock.owner_account,
+					lock_id,
+					redemption_satoshis,
+					request.max_redemption_amount,
+				)?
+			} else {
+				T::Balance::zero()
+			};
+
+			let successor_lock_id = request.successor_lock_id;
+			if accepted.is_none() {
+				// Commit the later collateral maturity before the Vault is allowed to sign Bitcoin.
+				let successor =
+					LocksById::<T>::get(successor_lock_id).ok_or(Error::<T>::LockNotFound)?;
+				let mut lock = LocksById::<T>::get(lock_id).ok_or(Error::<T>::LockNotFound)?;
+				let mut guarantees =
+					T::FissionsProvider::get_lock_fission_guarantees(&lock.owner_account, lock_id)
+						.into_iter()
+						.map(|(_, guarantee)| guarantee)
+						.collect::<Vec<_>>();
+				guarantees.push(lock.cosigner_guarantee.clone());
+				T::VaultProvider::extend_securitization_hold(
+					lock.vault_id,
+					&guarantees,
+					lock.vault_claim_height,
+					successor.vault_claim_height,
+				)
+				.map_err(Error::<T>::from)?;
+				lock.cosigner_guarantee
+					.extend_hold_until(successor.vault_claim_height)
+					.map_err(Error::<T>::from)?;
+				if lock.fissioned_satoshis > 0 {
+					T::FissionsProvider::extend_lock_guarantees(
+						&lock.owner_account,
+						lock_id,
+						successor.vault_claim_height,
+					)?;
+				}
+				LocksById::<T>::insert(lock_id, lock);
+			}
+			LockRolloverAcceptancesById::<T>::insert(
+				lock_id,
+				LockRolloverAcceptance {
+					request,
+					redemption_amount,
+					accepted_at_block_number: frame_system::Pallet::<T>::block_number(),
+				},
+			);
+			Self::remove_rollover_request(lock_id);
+			Self::deposit_event(Event::BitcoinLockRolloverAccepted {
+				lock_id,
+				successor_lock_id,
+				redemption_amount,
+				expected_transaction_id,
+			});
+			Ok(())
+		}
 	}
 
 	impl<T: Config> BitcoinUtxoEvents<T::AccountId> for Pallet<T> {
@@ -1486,10 +1994,62 @@ pub mod pallet {
 			utxo_ref: UtxoRef,
 			utxo_satoshis: Satoshis,
 			bitcoin_height: BitcoinHeight,
-		) -> DispatchResult {
+		) -> Result<UtxoDetection, DispatchError> {
 			let mut lock = LocksById::<T>::get(lock_id).ok_or(Error::<T>::LockNotFound)?;
 			if lock.funding_utxos.contains_key(&utxo_ref) {
-				return Ok(());
+				return Ok(UtxoDetection::Duplicate(T::WeightInfo::provider_duplicate_utxo()));
+			}
+			// Replaying an orphan must preserve its pending release and never create backing.
+			if OrphanedUtxosByAccount::<T>::contains_key(&lock.owner_account, &utxo_ref) {
+				return Ok(UtxoDetection::Duplicate(T::WeightInfo::provider_duplicate_utxo()));
+			}
+
+			// The owner's signatures commit this exact input set. Later deposits remain
+			// recoverable.
+			if LockRolloverRequestsById::<T>::contains_key(lock_id) {
+				return Self::orphaned_utxo_detected(lock_id, utxo_satoshis, utxo_ref)
+					.map(|_| UtxoDetection::New(T::WeightInfo::provider_receive_utxo()));
+			}
+			if LockRolloverAcceptancesById::<T>::contains_key(lock_id) {
+				return Self::orphaned_utxo_detected(lock_id, utxo_satoshis, utxo_ref)
+					.map(|_| UtxoDetection::New(T::WeightInfo::provider_receive_utxo()));
+			}
+
+			if let Some(predecessor_lock_id) =
+				LockRolloverPredecessorBySuccessorId::<T>::get(lock_id)
+			{
+				let duplicate = PendingLockRolloverSettlements::<T>::get(predecessor_lock_id)
+					.is_some_and(|pending| pending.utxo_ref == utxo_ref);
+				if duplicate ||
+					Self::is_rollover_funding(
+						predecessor_lock_id,
+						&utxo_ref,
+						utxo_satoshis,
+						bitcoin_height,
+					)? {
+					// The confirmed rollover output is the successor's only backing input.
+					T::BitcoinUtxoTracker::set_funding_utxos(lock_id, vec![utxo_ref.clone()])?;
+					if !duplicate {
+						PendingLockRolloverSettlements::<T>::insert(
+							predecessor_lock_id,
+							LockRolloverSettlement {
+								utxo_ref,
+								satoshis: utxo_satoshis,
+								bitcoin_height,
+								was_spent: false,
+							},
+						);
+					}
+					PendingLockExpirations::<T>::insert(predecessor_lock_id, ());
+					let weight = T::WeightInfo::provider_rollover_funding();
+					return Ok(if duplicate {
+						UtxoDetection::Duplicate(weight)
+					} else {
+						UtxoDetection::New(weight)
+					});
+				}
+				return Self::orphaned_utxo_detected(lock_id, utxo_satoshis, utxo_ref)
+					.map(|_| UtxoDetection::New(T::WeightInfo::provider_rollover_funding()));
 			}
 
 			if let Some(expected_change) = PendingPartialReleaseByLockId::<T>::get(lock_id) {
@@ -1503,8 +2063,10 @@ pub mod pallet {
 						utxo_satoshis,
 						bitcoin_height,
 					)
+					.map(|_| UtxoDetection::New(T::WeightInfo::provider_utxo_detected()))
 				}
 				return Self::orphaned_utxo_detected(lock_id, utxo_satoshis, utxo_ref)
+					.map(|_| UtxoDetection::New(T::WeightInfo::provider_receive_utxo()))
 			}
 
 			if let Some(request) = LockReleaseRequestsById::<T>::get(lock_id) {
@@ -1520,8 +2082,10 @@ pub mod pallet {
 						utxo_satoshis,
 						bitcoin_height,
 					)
+					.map(|_| UtxoDetection::New(T::WeightInfo::provider_utxo_detected()))
 				}
 				return Self::orphaned_utxo_detected(lock_id, utxo_satoshis, utxo_ref)
+					.map(|_| UtxoDetection::New(T::WeightInfo::provider_receive_utxo()))
 			}
 
 			let previous_position = lock.lock_held_securitization();
@@ -1530,7 +2094,8 @@ pub mod pallet {
 				.checked_add(utxo_satoshis)
 				.ok_or(Error::<T>::OverflowError)?;
 			if lock.funding_utxos.try_insert(utxo_ref.clone(), utxo_satoshis).is_err() {
-				return Self::orphaned_utxo_detected(lock_id, utxo_satoshis, utxo_ref);
+				return Self::orphaned_utxo_detected(lock_id, utxo_satoshis, utxo_ref)
+					.map(|_| UtxoDetection::New(T::WeightInfo::provider_receive_utxo()));
 			}
 
 			let previous_funding = lock.funding_and_securitization();
@@ -1556,20 +2121,53 @@ pub mod pallet {
 				lock.lock_held_securitization(),
 			)?;
 
+			T::BitcoinUtxoTracker::set_funding_utxos(
+				lock_id,
+				lock.funding_utxos.keys().cloned().collect(),
+			)?;
 			LocksById::<T>::insert(lock_id, lock);
 
-			Ok(())
+			Ok(UtxoDetection::New(T::WeightInfo::provider_receive_utxo()))
 		}
 
 		fn spent(
 			lock_id: BitcoinLockId,
 			utxo_ref: UtxoRef,
 			bitcoin_height: BitcoinHeight,
-		) -> DispatchResult {
+		) -> Result<Weight, DispatchError> {
 			let Some(lock) = LocksById::<T>::get(lock_id) else {
 				T::BitcoinUtxoTracker::unwatch(lock_id);
-				return Ok(());
+				return Ok(T::WeightInfo::provider_spent());
 			};
+			if let Some(predecessor_lock_id) =
+				LockRolloverPredecessorBySuccessorId::<T>::get(lock_id)
+			{
+				let pending_spend = PendingLockRolloverSettlements::<T>::mutate_exists(
+					predecessor_lock_id,
+					|pending| {
+						let Some(pending) = pending else { return false };
+						if pending.utxo_ref != utxo_ref {
+							return false;
+						}
+						pending.was_spent = true;
+						true
+					},
+				);
+				if pending_spend {
+					T::BitcoinUtxoTracker::unwatch_utxo(lock_id, &utxo_ref);
+					return Ok(T::WeightInfo::provider_rollover_funding());
+				}
+			}
+
+			// The tracker has already delivered every funding output in this scan. A retained
+			// rollover proof distinguishes a failed financial transfer from an outside spend.
+			if lock.funding_utxos.contains_key(&utxo_ref) &&
+				PendingLockRolloverSettlements::<T>::contains_key(lock_id)
+			{
+				// The funding-proof benchmark covers these reads and a bounded tracker update.
+				return Ok(T::WeightInfo::provider_rollover_funding());
+			}
+
 			if !lock.funding_utxos.contains_key(&utxo_ref) {
 				if let Some(orphan) =
 					OrphanedUtxosByAccount::<T>::take(&lock.owner_account, &utxo_ref) &&
@@ -1586,7 +2184,7 @@ pub mod pallet {
 					);
 				}
 				T::BitcoinUtxoTracker::unwatch_utxo(lock_id, &utxo_ref);
-				return Ok(());
+				return Ok(T::WeightInfo::provider_spent());
 			}
 			if let Some(request) = LockReleaseRequestsById::<T>::get(lock_id) &&
 				request.change_satoshis == 0
@@ -1599,9 +2197,9 @@ pub mod pallet {
 					release_number,
 					bitcoin_height,
 				});
-				return Ok(())
+				return Ok(T::WeightInfo::provider_spent())
 			}
-			Self::burn_bitcoin_lock(lock_id, true)
+			Self::burn_bitcoin_lock(lock_id, true).map(|_| T::WeightInfo::provider_spent())
 		}
 	}
 
@@ -1886,12 +2484,198 @@ pub mod pallet {
 			.map_err(|_| Error::<T>::BitcoinUnableToBeDecodedForRelease)
 		}
 
+		pub(crate) fn create_rollover_releaser(
+			lock: &LockedBitcoin<T>,
+			successor_script: ScriptBuf,
+			bitcoin_network_fee: Satoshis,
+		) -> Result<CosignReleaser, Error<T>> {
+			let satoshis = lock
+				.funded_satoshis
+				.checked_sub(bitcoin_network_fee)
+				.ok_or(Error::<T>::BitcoinFeeTooHigh)?;
+			ensure!(
+				satoshis >= MinimumSatoshis::<T>::get(),
+				Error::<T>::BitcoinReleaseChangeBelowMinimum
+			);
+			let mut releaser =
+				Self::create_release_releaser(lock, successor_script.into(), satoshis, 0)?;
+			for input in &mut releaser.psbt.unsigned_tx.input {
+				input.sequence = Sequence::ENABLE_RBF_NO_LOCKTIME;
+			}
+			Ok(releaser)
+		}
+
+		/// Verify a single-output rollover, including an earlier lower-fee version, against all
+		/// frozen inputs. Bitcoin confirmation must precede the original claim deadline.
+		pub(crate) fn is_rollover_funding(
+			lock_id: BitcoinLockId,
+			utxo_ref: &UtxoRef,
+			satoshis: Satoshis,
+			bitcoin_height: BitcoinHeight,
+		) -> Result<bool, DispatchError> {
+			let Some(accepted) = LockRolloverAcceptancesById::<T>::get(lock_id) else {
+				return Ok(false)
+			};
+			let predecessor = LocksById::<T>::get(lock_id).ok_or(Error::<T>::LockNotFound)?;
+			if bitcoin_height >= predecessor.vault_claim_height {
+				return Ok(false)
+			}
+			if utxo_ref.output_index != 0 {
+				return Ok(false)
+			}
+			let Some(fee) = predecessor.funded_satoshis.checked_sub(satoshis) else {
+				return Ok(false)
+			};
+			if fee > accepted.request.bitcoin_network_fee {
+				return Ok(false)
+			}
+			let successor = LocksById::<T>::get(accepted.request.successor_lock_id)
+				.ok_or(Error::<T>::LockNotFound)?;
+			let releaser = Self::create_rollover_releaser(
+				&predecessor,
+				successor.utxo_script_pubkey.into(),
+				fee,
+			)?;
+			Ok(releaser.psbt.unsigned_tx.compute_txid() == utxo_ref.txid.clone().into())
+		}
+
+		#[require_transactional]
+		fn settle_rollover(lock_id: BitcoinLockId) -> Result<Weight, DispatchError> {
+			let Some(pending) = PendingLockRolloverSettlements::<T>::get(lock_id) else {
+				return Ok(T::WeightInfo::rollover_settlement_without_burn())
+			};
+			let Some(mut predecessor) = LocksById::<T>::get(lock_id) else {
+				PendingLockRolloverSettlements::<T>::remove(lock_id);
+				return Ok(T::WeightInfo::rollover_settlement_without_burn());
+			};
+			let LockRolloverSettlement { utxo_ref, satoshis, bitcoin_height, was_spent } = pending;
+			let accepted = LockRolloverAcceptancesById::<T>::get(lock_id)
+				.ok_or(Error::<T>::LockRolloverNotFound)?;
+			let successor_lock_id = accepted.request.successor_lock_id;
+			let receive = LocksById::<T>::get(successor_lock_id).ok_or(Error::<T>::LockNotFound)?;
+			ensure!(receive.funded_satoshis == 0, Error::<T>::InvalidRolloverSuccessor);
+			ensure!(receive.fissioned_satoshis == 0, Error::<T>::InvalidRolloverSuccessor);
+			ensure!(
+				receive.cosigner_guarantee.guaranteed_microgons.is_zero(),
+				Error::<T>::InvalidRolloverSuccessor
+			);
+			ensure!(
+				satoshis >= predecessor.fissioned_satoshis,
+				Error::<T>::InsufficientSatoshisForFissions
+			);
+
+			let previous_position = predecessor.lock_held_securitization();
+			let previous_funding = predecessor.funding_and_securitization();
+			let previous_hold = predecessor.securitization_hold_expiration_bitcoin_height;
+			predecessor.funded_satoshis = satoshis;
+			T::VaultProvider::record_bitcoin_lock_funding(
+				predecessor.vault_id,
+				previous_funding,
+				predecessor.funding_and_securitization(),
+			)
+			.map_err(Error::<T>::from)?;
+			let release_unused = previous_hold
+				.is_some_and(|height| height <= T::BitcoinUtxoTracker::get_synched_height());
+			Self::shrink_lock_securitization(&mut predecessor, release_unused)?;
+
+			let mut successor = LockedBitcoin {
+				vault_claim_height: receive.vault_claim_height,
+				open_claim_height: receive.open_claim_height,
+				created_at_height: receive.created_at_height,
+				created_at_argon_block: receive.created_at_argon_block,
+				utxo_script_pubkey: receive.utxo_script_pubkey,
+				funding_utxos: Default::default(),
+				..predecessor.clone()
+			};
+			successor
+				.funding_utxos
+				.try_insert(utxo_ref.clone(), satoshis)
+				.map_err(|_| Error::<T>::MaxUtxosPerLockExceeded)?;
+			if predecessor.fissioned_satoshis > 0 {
+				T::FissionsProvider::move_to_lock(
+					&predecessor.owner_account,
+					lock_id,
+					successor_lock_id,
+				)?;
+			}
+			T::PositionProvider::bitcoin_position_updated(
+				&predecessor.owner_account,
+				predecessor.vault_id,
+				previous_position,
+				successor.lock_held_securitization(),
+			)?;
+
+			if let Some(height) = previous_hold {
+				Self::unschedule_securitization_hold_expiration(lock_id, height);
+			}
+			if let Some(height) = successor.securitization_hold_expiration_bitcoin_height {
+				SecuritizationHoldExpirationsByBitcoinHeight::<T>::try_mutate(height, |ids| {
+					ids.try_insert(successor_lock_id)
+				})
+				.map_err(|_| Error::<T>::ExpirationAtBlockOverflow)?;
+			}
+			for original in predecessor.funding_utxos.keys() {
+				T::BitcoinUtxoTracker::unwatch_utxo(lock_id, original);
+			}
+
+			// Preserve the previous receive script and its orphans, with all backing moved out.
+			let empty_predecessor = LockedBitcoin {
+				cosigner_guarantee: Default::default(),
+				securitization_hold_expiration_bitcoin_height: None,
+				funded_satoshis: 0,
+				funding_utxos: Default::default(),
+				fissioned_satoshis: 0,
+				security_fees: T::Balance::zero(),
+				coupon_paid_fees: T::Balance::zero(),
+				..predecessor
+			};
+			LocksById::<T>::insert(lock_id, empty_predecessor);
+			LocksById::<T>::insert(successor_lock_id, successor);
+			Self::remove_rollover_request(lock_id);
+			LockRolloverAcceptancesById::<T>::remove(lock_id);
+			LockRolloverPredecessorBySuccessorId::<T>::remove(successor_lock_id);
+			PendingLockRolloverSettlements::<T>::remove(lock_id);
+			PendingLockExpirations::<T>::remove(lock_id);
+			Self::deposit_event(Event::BitcoinLockRolledOver {
+				lock_id,
+				successor_lock_id,
+				utxo_ref,
+				bitcoin_height,
+			});
+			if was_spent {
+				Self::burn_bitcoin_lock(successor_lock_id, true)?;
+				return Ok(T::WeightInfo::rollover_settlement());
+			}
+			if T::BitcoinBlockHeightChange::get().1 >= receive.vault_claim_height {
+				Self::burn_bitcoin_lock(successor_lock_id, false)?;
+				return Ok(T::WeightInfo::rollover_settlement());
+			}
+			Ok(T::WeightInfo::rollover_settlement_without_burn())
+		}
+
+		pub(crate) fn process_expiring_rollover_requests(
+			lock_ids: impl IntoIterator<Item = BitcoinLockId>,
+		) -> u64 {
+			let mut count = 0u64;
+			for lock_id in lock_ids {
+				count = count.saturating_add(1);
+				if let Some(request) = Self::remove_rollover_request(lock_id) {
+					Self::deposit_event(Event::BitcoinLockRolloverExpired {
+						lock_id,
+						successor_lock_id: request.successor_lock_id,
+					});
+				}
+			}
+			count
+		}
+
 		pub(crate) fn process_expiring_locks(
 			expirations: impl IntoIterator<Item = BitcoinLockId>,
 			bitcoin_height: BitcoinHeight,
 			synched_height: BitcoinHeight,
-		) -> (u64, u64) {
+		) -> (u64, u64, Weight) {
 			let mut terminal_expirations = Vec::new();
+			let mut rollovers = BTreeSet::new();
 			let mut funding_expiration_count = 0u64;
 
 			// Retire all due reservations before any settlement draws unused Vault capital.
@@ -1901,6 +2685,21 @@ pub mod pallet {
 					funding_expiration_count.saturating_accrue(1);
 					continue;
 				};
+				let predecessor_lock_id =
+					LockRolloverPredecessorBySuccessorId::<T>::get(lock_id).unwrap_or(lock_id);
+				let awaiting_observation = lock.vault_claim_height <= bitcoin_height &&
+					LockRolloverAcceptancesById::<T>::contains_key(predecessor_lock_id) &&
+					synched_height < lock.vault_claim_height;
+				if PendingLockRolloverSettlements::<T>::contains_key(predecessor_lock_id) {
+					rollovers.insert(predecessor_lock_id);
+					continue;
+				}
+				if awaiting_observation {
+					PendingLockExpirations::<T>::insert(lock_id, ());
+					funding_expiration_count.saturating_accrue(1);
+					continue;
+				}
+
 				let funding_expired = lock
 					.securitization_hold_expiration_bitcoin_height
 					.is_some_and(|height| height <= synched_height);
@@ -1938,6 +2737,28 @@ pub mod pallet {
 				}
 			}
 
+			// Reconcile confirmed rollovers after due reservations have released their capital.
+			let mut rollover_weight = Weight::zero();
+			for lock_id in rollovers {
+				match with_storage_layer(|| Self::settle_rollover(lock_id)) {
+					Ok(weight) => rollover_weight.saturating_accrue(weight),
+					Err(error) => {
+						rollover_weight.saturating_accrue(T::WeightInfo::rollover_settlement());
+						PendingLockExpirations::<T>::insert(lock_id, ());
+						Self::deposit_event(Event::BitcoinLockRolloverSettlementError {
+							lock_id,
+							error,
+						});
+						continue;
+					},
+				}
+				if LocksById::<T>::get(lock_id)
+					.is_some_and(|lock| lock.vault_claim_height <= bitcoin_height)
+				{
+					terminal_expirations.push(lock_id);
+				}
+			}
+
 			let expiring_count = terminal_expirations.len() as u64;
 			for lock_id in terminal_expirations {
 				if let Err(error) = with_storage_layer(|| Self::burn_bitcoin_lock(lock_id, false)) {
@@ -1947,7 +2768,7 @@ pub mod pallet {
 				}
 			}
 
-			(expiring_count, funding_expiration_count)
+			(expiring_count, funding_expiration_count, rollover_weight)
 		}
 
 		pub(crate) fn process_overdue_releases(
@@ -2087,13 +2908,14 @@ pub mod pallet {
 
 			Self::shrink_lock_securitization(&mut lock, false)?;
 
-			for utxo_ref in lock.funding_utxos.keys() {
-				T::BitcoinUtxoTracker::unwatch_utxo(lock_id, utxo_ref);
-			}
 			lock.funding_utxos.clear();
 			lock.funding_utxos
 				.try_insert(change_ref, change_satoshis)
 				.map_err(|_| Error::<T>::MaxUtxosPerLockExceeded)?;
+			T::BitcoinUtxoTracker::set_funding_utxos(
+				lock_id,
+				lock.funding_utxos.keys().cloned().collect(),
+			)?;
 
 			let is_expired = T::BitcoinBlockHeightChange::get().1 >= lock.vault_claim_height;
 			if LockReleaseRequestsById::<T>::contains_key(lock_id) {
@@ -2160,8 +2982,56 @@ pub mod pallet {
 				PendingPartialReleaseByLockId::<T>::contains_key(lock_id)
 		}
 
+		pub(crate) fn is_rollover_pending(lock_id: BitcoinLockId) -> bool {
+			if LockRolloverRequestsById::<T>::contains_key(lock_id) {
+				return true;
+			}
+			if LockRolloverAcceptancesById::<T>::contains_key(lock_id) {
+				return true;
+			}
+			LockRolloverPredecessorBySuccessorId::<T>::contains_key(lock_id)
+		}
+
+		fn remove_rollover_request(lock_id: BitcoinLockId) -> Option<LockRolloverRequest<T>> {
+			let request = LockRolloverRequestsById::<T>::take(lock_id)?;
+			if !LockRolloverAcceptancesById::<T>::contains_key(lock_id) {
+				LockRolloverPredecessorBySuccessorId::<T>::remove(request.successor_lock_id);
+			}
+			Self::remove_rollover_expiration(lock_id, request.expires_at_bitcoin_height);
+			Some(request)
+		}
+
+		fn remove_rollover_expiration(lock_id: BitcoinLockId, height: BitcoinHeight) {
+			LockRolloverExpirationsByBitcoinHeight::<T>::mutate_exists(height, |entry| {
+				if let Some(ids) = entry {
+					ids.remove(&lock_id);
+					if ids.is_empty() {
+						*entry = None;
+					}
+				}
+			});
+		}
+
+		fn cancel_rollover_request(lock_id: BitcoinLockId) -> Option<LockRolloverRequest<T>> {
+			let request = Self::remove_rollover_request(lock_id)?;
+			Self::deposit_event(Event::BitcoinLockRolloverCancelled {
+				lock_id,
+				successor_lock_id: request.successor_lock_id,
+			});
+			Some(request)
+		}
+
 		fn take_lock(lock_id: BitcoinLockId) -> Result<LockedBitcoin<T>, DispatchError> {
 			let lock = LocksById::<T>::get(lock_id).ok_or(Error::<T>::LockNotFound)?;
+			let predecessor_lock_id =
+				LockRolloverPredecessorBySuccessorId::<T>::get(lock_id).unwrap_or(lock_id);
+			PendingLockRolloverSettlements::<T>::remove(predecessor_lock_id);
+			Self::cancel_rollover_request(predecessor_lock_id);
+			if let Some(accepted) = LockRolloverAcceptancesById::<T>::take(predecessor_lock_id) {
+				LockRolloverPredecessorBySuccessorId::<T>::remove(
+					accepted.request.successor_lock_id,
+				);
+			}
 			if LockReleaseRequestsById::<T>::contains_key(lock_id) {
 				Self::take_release_request(lock_id)?;
 			}
@@ -2400,6 +3270,7 @@ impl<T: Config> BitcoinFissionLockProvider<T::AccountId, T::Balance> for Pallet<
 		ensure!(lock.owner_account == *account_id, BitcoinFissionLockError::NoPermissions);
 		ensure!(lock.is_funded(), BitcoinFissionLockError::LockNotFunded);
 		ensure!(!Self::is_release_pending(lock_id), BitcoinFissionLockError::LockReleasePending);
+		ensure!(!Self::is_rollover_pending(lock_id), BitcoinFissionLockError::LockRolloverPending);
 
 		let tick = Self::latest_microgons_at_target_per_btc_tick(microgons_at_target_per_btc)
 			.ok_or(BitcoinFissionLockError::IneligibleMicrogonsAtTargetPerBtc)?;
@@ -2529,6 +3400,7 @@ impl<T: Config> BitcoinFissionLockProvider<T::AccountId, T::Balance> for Pallet<
 		let mut lock = LocksById::<T>::get(lock_id).ok_or(BitcoinFissionLockError::LockNotFound)?;
 		ensure!(lock.owner_account == *account_id, BitcoinFissionLockError::NoPermissions);
 		ensure!(!Self::is_release_pending(lock_id), BitcoinFissionLockError::LockReleasePending);
+		ensure!(!Self::is_rollover_pending(lock_id), BitcoinFissionLockError::LockRolloverPending);
 
 		let tick = Self::latest_microgons_at_target_per_btc_tick(microgons_at_target_per_btc)
 			.ok_or(BitcoinFissionLockError::IneligibleMicrogonsAtTargetPerBtc)?;

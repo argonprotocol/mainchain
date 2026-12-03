@@ -493,6 +493,49 @@ impl<T: frame_system::Config> pallet_vaults::WeightInfo for WeightInfo<T> {
 		}
 	/// Storage: `Vaults::VaultsById` (r:1 w:1)
 	/// Proof: `Vaults::VaultsById` (`max_values`: None, `max_size`: Some(26641), added: 29116, mode: `MaxEncodedLen`)
+	/// The range of component `g` is `[1, 51]`.
+	fn provider_extend_securitization_hold(g: u32, ) -> Weight {
+		// Proof Size summary in bytes:
+		//  Measured:  `5768`
+		//  Estimated: `30106`
+		// Minimum execution time: 192_000_000 picoseconds.
+		Weight::from_parts(119_276_898, 30106)
+			// Standard Error: 145_769
+			.saturating_add(Weight::from_parts(41_306_383, 0).saturating_mul(g.into()))
+			.saturating_add(T::DbWeight::get().reads(1))
+			.saturating_add(T::DbWeight::get().writes(1))
+		}
+	/// Storage: `Vaults::VaultsById` (r:1 w:1)
+	/// Proof: `Vaults::VaultsById` (`max_values`: None, `max_size`: Some(26641), added: 29116, mode: `MaxEncodedLen`)
+	/// Storage: `BitcoinUtxos::ConfirmedBitcoinBlockTip` (r:1 w:0)
+	/// Proof: `BitcoinUtxos::ConfirmedBitcoinBlockTip` (`max_values`: Some(1), `max_size`: Some(40), added: 535, mode: `MaxEncodedLen`)
+	/// Storage: `BitcoinUtxos::PreviousBitcoinBlockTip` (r:1 w:0)
+	/// Proof: `BitcoinUtxos::PreviousBitcoinBlockTip` (`max_values`: Some(1), `max_size`: Some(40), added: 535, mode: `MaxEncodedLen`)
+	/// Storage: `Vaults::VaultFundsReleasingByHeight` (r:366 w:366)
+	/// Proof: `Vaults::VaultFundsReleasingByHeight` (`max_values`: None, `max_size`: Some(40018), added: 42493, mode: `MaxEncodedLen`)
+	/// Storage: `MiningSlot::NextFrameId` (r:1 w:0)
+	/// Proof: `MiningSlot::NextFrameId` (`max_values`: Some(1), `max_size`: Some(8), added: 503, mode: `MaxEncodedLen`)
+	/// Storage: `Vaults::RevenuePerFrameByVault` (r:1 w:1)
+	/// Proof: `Vaults::RevenuePerFrameByVault` (`max_values`: None, `max_size`: Some(2653), added: 5128, mode: `MaxEncodedLen`)
+	/// Storage: `Vaults::RevenuePerFrameByVaultCount` (r:1 w:1)
+	/// Proof: `Vaults::RevenuePerFrameByVaultCount` (`max_values`: Some(1), `max_size`: Some(4), added: 499, mode: `MaxEncodedLen`)
+	/// The range of component `e` is `[1, 366]`.
+	fn provider_shrink_securitization(e: u32, ) -> Weight {
+		// Proof Size summary in bytes:
+		//  Measured:  `307 + e * (15 +/- 0)`
+		//  Estimated: `30106 + e * (42493 +/- 0)`
+		// Minimum execution time: 19_000_000 picoseconds.
+		Weight::from_parts(9_894_310, 30106)
+			// Standard Error: 9_267
+			.saturating_add(Weight::from_parts(2_589_924, 0).saturating_mul(e.into()))
+			.saturating_add(T::DbWeight::get().reads(6))
+			.saturating_add(T::DbWeight::get().reads((1_u64).saturating_mul(e.into())))
+			.saturating_add(T::DbWeight::get().writes(3))
+			.saturating_add(T::DbWeight::get().writes((1_u64).saturating_mul(e.into())))
+				.saturating_add(Weight::from_parts(0, 42493).saturating_mul(e.into()))
+		}
+	/// Storage: `Vaults::VaultsById` (r:1 w:1)
+	/// Proof: `Vaults::VaultsById` (`max_values`: None, `max_size`: Some(26641), added: 29116, mode: `MaxEncodedLen`)
 	/// Storage: `MiningSlot::NextFrameId` (r:1 w:0)
 	/// Proof: `MiningSlot::NextFrameId` (`max_values`: Some(1), `max_size`: Some(8), added: 503, mode: `MaxEncodedLen`)
 	/// Storage: `Vaults::RevenuePerFrameByVault` (r:1 w:1)
@@ -513,20 +556,17 @@ impl<T: frame_system::Config> pallet_vaults::WeightInfo for WeightInfo<T> {
 	/// Proof: `Vaults::TotalVaultSecuritization` (`max_values`: Some(1), `max_size`: Some(16), added: 511, mode: `MaxEncodedLen`)
 	/// Storage: `Vaults::VaultSecuritizationRanks` (r:0 w:2)
 	/// Proof: `Vaults::VaultSecuritizationRanks` (`max_values`: None, `max_size`: Some(20), added: 2495, mode: `MaxEncodedLen`)
-	/// The range of component `e` is `[1, 366]`.
-	fn provider_burn(e: u32, ) -> Weight {
+	/// The range of component `g` is `[1, 51]`.
+	fn provider_burn(g: u32, ) -> Weight {
 		// Proof Size summary in bytes:
-		//  Measured:  `474 + e * (15 +/- 0)`
-		//  Estimated: `30106 + e * (42493 +/- 0)`
-		// Minimum execution time: 42_000_000 picoseconds.
-		Weight::from_parts(28_856_111, 30106)
-			// Standard Error: 19_445
-			.saturating_add(Weight::from_parts(2_827_799, 0).saturating_mul(e.into()))
-			.saturating_add(T::DbWeight::get().reads(9))
-			.saturating_add(T::DbWeight::get().reads((1_u64).saturating_mul(e.into())))
-			.saturating_add(T::DbWeight::get().writes(8))
-			.saturating_add(T::DbWeight::get().writes((1_u64).saturating_mul(e.into())))
-				.saturating_add(Weight::from_parts(0, 42493).saturating_mul(e.into()))
+		//  Measured:  `14656142`
+		//  Estimated: `15553428`
+		// Minimum execution time: 91_966_000_000 picoseconds.
+		Weight::from_parts(93_774_429_820, 15553428)
+			// Standard Error: 5_254_648
+			.saturating_add(Weight::from_parts(11_496_093, 0).saturating_mul(g.into()))
+			.saturating_add(T::DbWeight::get().reads(375))
+			.saturating_add(T::DbWeight::get().writes(374))
 		}
 	/// Storage: `Vaults::VaultIdByOperator` (r:1 w:0)
 	/// Proof: `Vaults::VaultIdByOperator` (`max_values`: None, `max_size`: Some(44), added: 2519, mode: `MaxEncodedLen`)

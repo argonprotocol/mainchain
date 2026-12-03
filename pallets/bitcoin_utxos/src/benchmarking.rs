@@ -70,6 +70,43 @@ mod benchmarks {
 	}
 
 	#[benchmark]
+	fn provider_set_funding_utxos() -> Result<(), BenchmarkError> {
+		let lock_id = 1;
+		let address = benchmark_utxo_value(lock_id, benchmark_satoshis::<T>());
+		UtxoAddressByLockId::<T>::insert(lock_id, &address);
+		LockIdByScriptPubkey::<T>::insert(address.script_pubkey, lock_id);
+		let count = T::MaxUtxosPerLock::get();
+		let mut existing = BoundedBTreeSet::new();
+		for index in 0..count {
+			existing.try_insert(benchmark_utxo_ref(index)).unwrap();
+		}
+		UtxoRefsByLockId::<T>::insert(lock_id, existing);
+		let funding = (count..count * 2).map(benchmark_utxo_ref).collect::<Vec<_>>();
+		#[block]
+		{
+			<Pallet<T> as BitcoinUtxoTracker>::set_funding_utxos(lock_id, funding.clone())?;
+		}
+		let tracked = UtxoRefsByLockId::<T>::get(lock_id);
+		assert!(funding.iter().all(|utxo| tracked.contains(utxo)));
+		assert_eq!(tracked.len(), funding.len());
+		Ok(())
+	}
+
+	#[benchmark]
+	fn provider_ignore_orphaned_utxo() -> Result<(), BenchmarkError> {
+		IgnoredOrphanedUtxos::<T>::put(benchmark_ignored_utxos::<T>(
+			T::MaxIgnoredUtxos::get().saturating_sub(1),
+		));
+		let utxo_ref = benchmark_utxo_ref(1);
+		#[block]
+		{
+			<Pallet<T> as BitcoinUtxoTracker>::ignore_orphaned_utxo(utxo_ref.clone())?;
+		}
+		assert!(IgnoredOrphanedUtxos::<T>::get().contains(&utxo_ref));
+		Ok(())
+	}
+
+	#[benchmark]
 	fn provider_unwatch_utxo() -> Result<(), BenchmarkError> {
 		let lock_id = 1;
 		for index in 0..T::MaxUtxosPerLock::get() {
@@ -142,6 +179,7 @@ mod benchmarks {
 			block_hash: benchmark_block_hash(199),
 		});
 		InherentIncluded::<T>::put(false);
+		IgnoredOrphanedUtxos::<T>::put(benchmark_ignored_utxos::<T>(T::MaxIgnoredUtxos::get()));
 		let utxo_sync = BitcoinUtxoSyncV2 {
 			spent: vec![],
 			funded: vec![],
@@ -246,6 +284,7 @@ mod benchmarks {
 	fn lock_verified(n: Linear<1, MAX_SYNC_ITEMS>) -> Result<(), BenchmarkError> {
 		let satoshis = benchmark_satoshis::<T>();
 		let bitcoin_height: BitcoinHeight = 10;
+		let ignored = benchmark_ignored_utxos::<T>(T::MaxIgnoredUtxos::get());
 		for i in 0..n {
 			let lock_id = i.saturating_add(1) as BitcoinLockId;
 			let address = benchmark_utxo_value(lock_id, satoshis);
@@ -258,6 +297,9 @@ mod benchmarks {
 			for i in 0..n {
 				let lock_id = i.saturating_add(1) as BitcoinLockId;
 				let verified_ref = benchmark_utxo_ref(20_000 + i);
+				if ignored.contains(&verified_ref) {
+					continue;
+				}
 				Pallet::<T>::utxo_detected(lock_id, verified_ref, satoshis, bitcoin_height)
 					.map_err(|_| BenchmarkError::Stop("lock verification failed"))?;
 			}
@@ -265,10 +307,26 @@ mod benchmarks {
 
 		for i in 0..n {
 			let lock_id = i.saturating_add(1) as BitcoinLockId;
-			assert_eq!(UtxoRefsByLockId::<T>::get(lock_id).len(), 1);
+			frame_system::Pallet::<T>::assert_has_event(
+				Event::<T>::UtxoDetected {
+					lock_id,
+					utxo_ref: benchmark_utxo_ref(20_000 + i),
+					satoshis_received: satoshis,
+					bitcoin_height,
+				}
+				.into(),
+			);
 		}
 		Ok(())
 	}
+}
+
+fn benchmark_ignored_utxos<T: Config>(count: u32) -> BoundedBTreeSet<UtxoRef, T::MaxIgnoredUtxos> {
+	let mut refs = BoundedBTreeSet::new();
+	for index in 0..count {
+		refs.try_insert(benchmark_utxo_ref(100_000 + index)).unwrap();
+	}
+	refs
 }
 
 fn benchmark_satoshis<T: Config>() -> Satoshis {

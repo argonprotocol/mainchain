@@ -354,7 +354,7 @@ impl pallet_bitcoin_locks::Config for Runtime {
 	>;
 	type Balance = Balance;
 	type PositionProvider = use_unless_benchmark!(TreasuryPositions, ());
-	type FissionsProvider = BitcoinFissions;
+	type FissionsProvider = use_unless_benchmark!(BitcoinFissions, benchmarking::BenchmarkBitcoinFissionsProvider<Balance, MaxFissionsPerLock>);
 	type Currency = Balances;
 	type RuntimeHoldReason = RuntimeHoldReason;
 	type BitcoinUtxoTracker =
@@ -378,6 +378,8 @@ impl pallet_bitcoin_locks::Config for Runtime {
 	type ArgonTicksPerDay = TicksPerDay;
 	type MaxConcurrentlyReleasingLocks = MaxConcurrentlyReleasingLocks;
 	type LockDurationBlocks = BitcoinLockDurationBlocks;
+	type RolloverHeightToleranceBlocks = BitcoinLockRolloverHeightToleranceBlocks;
+	type RolloverRequestLifetimeBlocks = BitcoinLockRolloverRequestLifetimeBlocks;
 	type SecuritizationHoldBlocks = SecuritizationHoldBlocks;
 	type MaxUtxosPerLock = MaxUtxosPerLock;
 	type LockReclamationBlocks = BitcoinLockReclamationBlocks;
@@ -729,6 +731,7 @@ impl pallet_bitcoin_utxos::Config for Runtime {
 	>;
 	type EventHandler = use_unless_benchmark!(BitcoinLocks, ());
 	type MaxUtxosPerLock = MaxUtxosPerLock;
+	type MaxIgnoredUtxos = MaxConcurrentlyExpiringLocks;
 	type MinimumSatoshisPerUtxo = GetMinimumSatoshisPerLock;
 }
 

@@ -351,11 +351,11 @@ pub mod pallet {
 			let completed_frame = frame.saturating_sub(1);
 			// Price Index runs before Treasury Positions and finalizes the completed frame first.
 			MiningArgonotPriceByFrame::<T>::mutate_exists(completed_frame, |record| {
-				if let Some(record) = record {
-					if record.microgons_per_argonot.is_none() {
-						record.microgons_per_argonot =
-							T::PriceProvider::get_average_microgons_per_argonot(completed_frame);
-					}
+				if let Some(record) = record &&
+					record.microgons_per_argonot.is_none()
+				{
+					record.microgons_per_argonot =
+						T::PriceProvider::get_average_microgons_per_argonot(completed_frame);
 				}
 			});
 			transition_weight.saturating_add(T::WeightInfo::on_initialize()).saturating_add(

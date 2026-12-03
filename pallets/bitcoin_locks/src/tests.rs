@@ -46,6 +46,7 @@ fn spent(lock_id: BitcoinLockId) -> DispatchResult {
 		utxo_ref,
 		BitcoinBlockHeightChange::get().1,
 	)
+	.map(|_| ())
 }
 
 #[test]
@@ -3231,9 +3232,18 @@ fn rejects_release_for_funding_utxo_ref() {
 		assert_noop!(
 			BitcoinLocks::request_orphaned_utxo_release(
 				RuntimeOrigin::signed(who),
-				utxo_ref,
+				utxo_ref.clone(),
 				release_script_pubkey,
 				1000
+			),
+			Error::<Test>::FundingUtxoCannotBeReleased
+		);
+		assert_noop!(
+			BitcoinLocks::cosign_orphaned_utxo_release(
+				RuntimeOrigin::signed(1),
+				who,
+				utxo_ref,
+				BitcoinSignature(BoundedVec::truncate_from(vec![0; 73])),
 			),
 			Error::<Test>::FundingUtxoCannotBeReleased
 		);
@@ -5868,4 +5878,1162 @@ fn repayment_window_requires_the_hold_and_release_notice_before_bitcoin_claim() 
 		assert!(!BitcoinLocks::can_repay_before_expiry(1, 30));
 		assert!(!BitcoinLocks::can_repay_before_expiry(2, 30));
 	});
+}
+
+#[test]
+fn rollover_request_preserves_liquid_and_cancel_or_expiry_releases_only_the_proposal() {
+	new_test_ext().execute_with(|| {
+		#[cfg(feature = "try-runtime")]
+		<BitcoinLocks as frame_support::traits::OnGenesis>::on_genesis();
+		let private_key = rollover_lock();
+		let predecessor = LocksById::<Test>::get(1).unwrap();
+		assert_ok!(BitcoinFissions::create(
+			RuntimeOrigin::signed(2),
+			1,
+			1,
+			1,
+			SATOSHIS_PER_BITCOIN / 2,
+			predecessor.cosigner_guarantee.basis.microgons_at_target_per_btc,
+			None
+		));
+		let predecessor = LocksById::<Test>::get(1).unwrap();
+		let fission = FissionByOwnerAndId::<Test>::get(2, 1).unwrap();
+		let mints: Vec<_> = pallet_mint::PendingBitcoinMintsByIndex::<Test>::iter().collect();
+		let vault = DefaultVault::get();
+		let height = 24 + LockDurationBlocks::get();
+		let (expected_transaction_id, signatures) =
+			rollover_signatures(1, height, 1000, private_key);
+
+		assert_ok!(BitcoinLocks::request_rollover(
+			RuntimeOrigin::signed(2),
+			1,
+			height,
+			1000,
+			1_000_000,
+			signatures
+		));
+		let request = crate::LockRolloverRequestsById::<Test>::get(1).unwrap();
+		let successor = LocksById::<Test>::get(request.successor_lock_id).unwrap();
+		assert_eq!(successor.vault_claim_height, height);
+		assert_ne!(successor.utxo_script_pubkey, predecessor.utxo_script_pubkey);
+		assert_eq!(successor.funded_satoshis, 0);
+		assert_eq!(
+			successor
+				.total_securitization(request.successor_lock_id)
+				.allocated_securitization,
+			0
+		);
+		assert_eq!(LocksById::<Test>::get(1).unwrap().encode(), predecessor.encode());
+		assert_eq!(DefaultVault::get(), vault);
+		#[cfg(feature = "try-runtime")]
+		assert_ok!(BitcoinLocks::try_state(1));
+
+		assert_noop!(
+			BitcoinLocks::cancel_rollover(RuntimeOrigin::signed(3), 1),
+			Error::<Test>::NoPermissions
+		);
+		assert_ok!(BitcoinLocks::cancel_rollover(RuntimeOrigin::signed(2), 1));
+		assert!(!crate::LockRolloverRequestsById::<Test>::contains_key(1));
+		assert_noop!(
+			BitcoinLocks::cosign_rollover(
+				RuntimeOrigin::signed(1),
+				1,
+				expected_transaction_id.clone()
+			),
+			Error::<Test>::LockRolloverNotFound
+		);
+		assert!(WatchedUtxosById::get().contains_key(&request.successor_lock_id));
+		assert_noop!(
+			BitcoinLocks::cancel_rollover(RuntimeOrigin::signed(2), 1),
+			Error::<Test>::LockRolloverNotFound
+		);
+
+		let (_, signatures) = rollover_signatures(1, height + 1, 1000, private_key);
+		assert_ok!(BitcoinLocks::request_rollover(
+			RuntimeOrigin::signed(2),
+			1,
+			height + 1,
+			1000,
+			1_000_000,
+			signatures
+		));
+		assert_eq!(crate::LockRolloverRequestsById::<Test>::get(1).unwrap().successor_lock_id, 3);
+		BitcoinBlockHeightChange::set((24, request.expires_at_bitcoin_height));
+		BitcoinLocks::on_initialize(2);
+		assert!(!crate::LockRolloverRequestsById::<Test>::contains_key(1));
+		assert!(WatchedUtxosById::get().contains_key(&3));
+		assert_eq!(LocksById::<Test>::get(1).unwrap().encode(), predecessor.encode());
+		assert_eq!(DefaultVault::get(), vault);
+		assert_eq!(FissionByOwnerAndId::<Test>::get(2, 1), Some(fission));
+		assert_eq!(
+			pallet_mint::PendingBitcoinMintsByIndex::<Test>::iter().collect::<Vec<_>>(),
+			mints
+		);
+		#[cfg(feature = "try-runtime")]
+		assert_ok!(BitcoinLocks::try_state(2));
+	});
+}
+
+#[test]
+fn rollover_request_binds_owner_signatures_to_every_input_and_exact_output() {
+	new_test_ext().execute_with(|| {
+		let private_key = rollover_lock();
+		assert_ok!(<BitcoinLocks as BitcoinUtxoEvents<u64>>::utxo_detected(
+			1,
+			UtxoRef { txid: H256Le([4; 32]), output_index: 1 },
+			20_000_000,
+			12
+		));
+		let height = 24 + LockDurationBlocks::get();
+		let (_, signatures) = rollover_signatures(1, height, 1000, private_key);
+		assert_noop!(
+			BitcoinLocks::request_rollover(
+				RuntimeOrigin::signed(3),
+				1,
+				height,
+				1000,
+				1_000_000,
+				signatures.clone()
+			),
+			Error::<Test>::NoPermissions
+		);
+		assert_noop!(
+			BitcoinLocks::request_rollover(
+				RuntimeOrigin::signed(2),
+				1,
+				height,
+				1001,
+				1_000_000,
+				signatures.clone()
+			),
+			Error::<Test>::InvalidRolloverSignature
+		);
+		assert_noop!(
+			BitcoinLocks::request_rollover(
+				RuntimeOrigin::signed(2),
+				1,
+				height + 1,
+				1000,
+				1_000_000,
+				signatures.clone()
+			),
+			Error::<Test>::InvalidRolloverSignature
+		);
+		assert_noop!(
+			BitcoinLocks::request_rollover(
+				RuntimeOrigin::signed(2),
+				1,
+				height,
+				1000,
+				1_000_000,
+				vec![signatures[0].clone()].try_into().unwrap()
+			),
+			Error::<Test>::InvalidRolloverSignature
+		);
+		let reversed = signatures.clone().into_iter().rev().collect::<Vec<_>>().try_into().unwrap();
+		assert_noop!(
+			BitcoinLocks::request_rollover(
+				RuntimeOrigin::signed(2),
+				1,
+				height,
+				1000,
+				1_000_000,
+				reversed
+			),
+			Error::<Test>::InvalidRolloverSignature
+		);
+		let (_, wrong_owner) = rollover_signatures(
+			1,
+			height,
+			1000,
+			bitcoin::PrivateKey::generate(bitcoin::Network::Regtest),
+		);
+		assert_noop!(
+			BitcoinLocks::request_rollover(
+				RuntimeOrigin::signed(2),
+				1,
+				height,
+				1000,
+				1_000_000,
+				wrong_owner
+			),
+			Error::<Test>::InvalidRolloverSignature
+		);
+		assert_eq!(crate::NextBitcoinLockId::<Test>::get(), Some(1));
+		assert_ok!(BitcoinLocks::request_rollover(
+			RuntimeOrigin::signed(2),
+			1,
+			height,
+			1000,
+			1_000_000,
+			signatures
+		));
+	});
+}
+
+#[test]
+fn rollover_request_height_window_and_old_claim_deadline_are_enforced() {
+	new_test_ext().execute_with(|| {
+		let private_key = rollover_lock();
+		let height = 24 + LockDurationBlocks::get();
+		let (_, signatures) = rollover_signatures(1, height, 1000, private_key);
+		for rejected in [height - 7, height + 7, 12 + LockDurationBlocks::get()] {
+			assert_noop!(
+				BitcoinLocks::request_rollover(
+					RuntimeOrigin::signed(2),
+					1,
+					rejected,
+					1000,
+					1_000_000,
+					signatures.clone()
+				),
+				Error::<Test>::InvalidRolloverHeight
+			);
+		}
+		for accepted in [height - 6, height + 6] {
+			let (_, signatures) = rollover_signatures(1, accepted, 1000, private_key);
+			assert_ok!(BitcoinLocks::request_rollover(
+				RuntimeOrigin::signed(2),
+				1,
+				accepted,
+				1000,
+				1_000_000,
+				signatures
+			));
+			assert_ok!(BitcoinLocks::cancel_rollover(RuntimeOrigin::signed(2), 1));
+		}
+		set_bitcoin_height(12 + LockDurationBlocks::get() - 1);
+		let height = BitcoinBlockHeightChange::get().1 + LockDurationBlocks::get();
+		assert_noop!(
+			BitcoinLocks::request_rollover(
+				RuntimeOrigin::signed(2),
+				1,
+				height,
+				1000,
+				1_000_000,
+				signatures
+			),
+			Error::<Test>::BitcoinReleaseInitiationDeadlinePassed
+		);
+	});
+}
+
+#[test]
+fn rollover_request_freezes_inputs_and_blocks_conflicting_lock_actions() {
+	new_test_ext().execute_with(|| {
+		let private_key = rollover_lock();
+		let height = 24 + LockDurationBlocks::get();
+		let (_, signatures) = rollover_signatures(1, height, 1000, private_key);
+		assert_ok!(BitcoinLocks::request_rollover(
+			RuntimeOrigin::signed(2),
+			1,
+			height,
+			1000,
+			1_000_000,
+			signatures.clone()
+		));
+		assert_noop!(
+			BitcoinLocks::request_rollover(
+				RuntimeOrigin::signed(2),
+				1,
+				height,
+				1000,
+				1_000_000,
+				signatures
+			),
+			Error::<Test>::LockRolloverPending
+		);
+		for lock_id in [1, 2] {
+			assert_noop!(
+				BitcoinLocks::set_guarantee(
+					RuntimeOrigin::signed(2),
+					lock_id,
+					SATOSHIS_PER_BITCOIN,
+					None
+				),
+				Error::<Test>::LockRolloverPending
+			);
+		}
+		let rate = LocksById::<Test>::get(1)
+			.unwrap()
+			.cosigner_guarantee
+			.basis
+			.microgons_at_target_per_btc;
+		assert_noop!(
+			BitcoinFissions::create(RuntimeOrigin::signed(2), 1, 1, 1, 10_000_000, rate, None),
+			FissionError::<Test>::LockRolloverPending
+		);
+		assert_noop!(
+			BitcoinLocks::admin_modify_minimum_locked_sats(
+				RuntimeOrigin::root(),
+				MinimumLockSatoshis::get() + 1
+			),
+			Error::<Test>::MinimumSatoshisIncreaseBlockedByPendingRollover
+		);
+		let predecessor = LocksById::<Test>::get(1).unwrap();
+		let deposit = UtxoRef { txid: H256Le([8; 32]), output_index: 0 };
+		assert_ok!(<BitcoinLocks as BitcoinUtxoEvents<u64>>::utxo_detected(
+			1,
+			deposit.clone(),
+			10_000_000,
+			24
+		));
+		assert_eq!(LocksById::<Test>::get(1).unwrap().encode(), predecessor.encode());
+		assert_eq!(OrphanedUtxosByAccount::<Test>::get(2, &deposit).unwrap().satoshis, 10_000_000);
+		assert_ok!(BitcoinLocks::cancel_rollover(RuntimeOrigin::signed(2), 1));
+		assert_ok!(BitcoinFissions::create(
+			RuntimeOrigin::signed(2),
+			1,
+			1,
+			1,
+			10_000_000,
+			rate,
+			None
+		));
+	});
+}
+
+#[test]
+fn rollover_acceptance_redeems_the_exact_fee_and_cannot_charge_twice() {
+	new_test_ext().execute_with(|| {
+		#[cfg(feature = "try-runtime")]
+		<BitcoinLocks as frame_support::traits::OnGenesis>::on_genesis();
+		let private_key = rollover_lock();
+		let rate = LocksById::<Test>::get(1)
+			.unwrap()
+			.cosigner_guarantee
+			.basis
+			.microgons_at_target_per_btc;
+		assert_ok!(BitcoinFissions::create(
+			RuntimeOrigin::signed(2),
+			1,
+			1,
+			1,
+			SATOSHIS_PER_BITCOIN,
+			rate,
+			None
+		));
+		set_bitcoin_height(200);
+		let height = 200 + LockDurationBlocks::get();
+		let (expected_transaction_id, signatures) =
+			rollover_signatures(1, height, 1000, private_key);
+		assert_ok!(BitcoinLocks::request_rollover(
+			RuntimeOrigin::signed(2),
+			1,
+			height,
+			1000,
+			620_000,
+			signatures
+		));
+		let initial_fission = FissionByOwnerAndId::<Test>::get(2, 1).unwrap();
+		let initial_position = MockTreasuryPositionProvider::bitcoin_position(2, 1);
+		pallet_mint::MintedBitcoinMicrogons::<Test>::set(initial_fission.liquidity_promised);
+		assert_noop!(
+			BitcoinLocks::cosign_rollover(
+				RuntimeOrigin::signed(2),
+				1,
+				expected_transaction_id.clone()
+			),
+			Error::<Test>::NoPermissions
+		);
+
+		// A higher current quote exceeds the owner's authorization and changes nothing.
+		ArgonPriceInUsd::set(Some(FixedU128::from_rational(1, 2)));
+		assert_noop!(
+			BitcoinLocks::cosign_rollover(
+				RuntimeOrigin::signed(1),
+				1,
+				expected_transaction_id.clone()
+			),
+			FissionError::<Test>::RepaymentBudgetExceeded
+		);
+		ArgonPriceInUsd::set(Some(FixedU128::one()));
+		set_argons(2, 100);
+		assert_noop!(
+			BitcoinLocks::cosign_rollover(
+				RuntimeOrigin::signed(1),
+				1,
+				expected_transaction_id.clone()
+			),
+			FissionError::<Test>::InsufficientFunds
+		);
+
+		// Price at acceptance applies, even when the request was made at a different price.
+		BitcoinPriceInUsd::set(Some(FixedU128::from_u32(31_000)));
+		set_argons(2, 1_000_000);
+		// A conflicting withdrawal rejects acceptance and rolls back the fee redemption too.
+		let old_maturity = argon_primitives::bitcoin::get_rounded_up_bitcoin_day_height(
+			LocksById::<Test>::get(1).unwrap().vault_claim_height,
+		);
+		DefaultVault::mutate(|vault| {
+			vault.request_securitization_exit(vault.securitization, old_maturity)
+		})
+		.unwrap();
+		assert_noop!(
+			BitcoinLocks::cosign_rollover(
+				RuntimeOrigin::signed(1),
+				1,
+				expected_transaction_id.clone()
+			),
+			Error::<Test>::InsufficientVaultFunds
+		);
+		DefaultVault::mutate(|vault| vault.cancel_securitization_exits(vault.securitization));
+
+		assert_ok!(BitcoinLocks::cosign_rollover(
+			RuntimeOrigin::signed(1),
+			1,
+			expected_transaction_id.clone()
+		));
+		let acceptance = crate::LockRolloverAcceptancesById::<Test>::get(1).unwrap();
+		assert_eq!(acceptance.redemption_amount, 310_000);
+		assert_eq!(Balances::free_balance(2), 690_000);
+		let fission = FissionByOwnerAndId::<Test>::get(2, 1).unwrap();
+		assert_eq!(fission.satoshis, SATOSHIS_PER_BITCOIN - 1000);
+		assert_eq!(fission.liquidity_promised, initial_fission.liquidity_promised - 620_000);
+		assert_eq!(fission.liquid_id, initial_fission.liquid_id);
+		let maturity = argon_primitives::bitcoin::get_rounded_up_bitcoin_day_height(height);
+		assert_eq!(
+			fission.cosigner_guarantee.fund_hold_extensions.get(&maturity),
+			Some(&fission.cosigner_guarantee.guaranteed_microgons)
+		);
+		assert_eq!(
+			pallet_mint::MintedBitcoinMicrogons::<Test>::get(),
+			initial_fission.liquidity_promised - 310_000
+		);
+		assert_eq!(MockTreasuryPositionProvider::bitcoin_position(2, 1), initial_position);
+		assert_eq!(LocksById::<Test>::get(1).unwrap().funded_satoshis, SATOSHIS_PER_BITCOIN);
+		assert_ok!(BitcoinLocks::cosign_rollover(
+			RuntimeOrigin::signed(1),
+			1,
+			expected_transaction_id.clone()
+		));
+		assert_eq!(Balances::free_balance(2), 690_000);
+		assert_noop!(
+			BitcoinLocks::cancel_rollover(RuntimeOrigin::signed(2), 1),
+			Error::<Test>::LockRolloverAlreadyAccepted
+		);
+		assert_noop!(
+			BitcoinLocks::request_release(
+				RuntimeOrigin::signed(2),
+				1,
+				make_script_pubkey(&[8; 32]),
+				1000,
+				1000
+			),
+			Error::<Test>::LockRolloverAlreadyAccepted
+		);
+
+		let deadline = acceptance.request.expires_at_bitcoin_height;
+		BitcoinBlockHeightChange::set((200, deadline));
+		BitcoinLocks::on_initialize(2);
+		assert_eq!(crate::LockRolloverAcceptancesById::<Test>::get(1), Some(acceptance));
+		#[cfg(feature = "try-runtime")]
+		assert_ok!(BitcoinLocks::try_state(2));
+
+		// An unrelated output at the successor cannot excuse an outside spend.
+		assert_ok!(BitcoinLocks::utxo_detected(
+			2,
+			UtxoRef { txid: H256Le([9; 32]), output_index: 0 },
+			SATOSHIS_PER_BITCOIN - 1000,
+			25
+		));
+		// Wait until the complete Bitcoin scan rules out a matching rollover.
+		assert_ok!(spent(1));
+		BitcoinLocks::on_initialize(3);
+		assert!(!crate::LockRolloverAcceptancesById::<Test>::contains_key(1));
+	});
+}
+
+#[test]
+fn rollover_fee_revisions_reuse_the_successor_and_redeem_only_the_increase() {
+	new_test_ext().execute_with(|| {
+		#[cfg(feature = "try-runtime")]
+		<BitcoinLocks as frame_support::traits::OnGenesis>::on_genesis();
+		BitcoinPriceInUsd::set(Some(FixedU128::from_u32(62_000)));
+		ArgonPriceInUsd::set(Some(FixedU128::one()));
+		UseRealBitcoinUtxoTracker::set(true);
+		let private_key = rollover_lock();
+		let rate = LocksById::<Test>::get(1)
+			.unwrap()
+			.cosigner_guarantee
+			.basis
+			.microgons_at_target_per_btc;
+		assert_ok!(BitcoinFissions::create(
+			RuntimeOrigin::signed(2),
+			1,
+			1,
+			1,
+			SATOSHIS_PER_BITCOIN,
+			rate,
+			None
+		));
+		set_argons(2, 5_000_000);
+		let height = 24 + LockDurationBlocks::get();
+		let (first_id, signatures) = rollover_signatures(1, height, 1000, private_key);
+		assert_ok!(BitcoinLocks::request_rollover(
+			RuntimeOrigin::signed(2),
+			1,
+			height,
+			1000,
+			620_000,
+			signatures
+		));
+		assert_ok!(BitcoinLocks::cosign_rollover(RuntimeOrigin::signed(1), 1, first_id.clone()));
+		let successor = LocksById::<Test>::get(2).unwrap();
+
+		// The same successor survives fee changes even after the initial height tolerance passes.
+		set_bitcoin_height(48);
+		let (replacement_id, signatures) = rollover_signatures(1, height, 2000, private_key);
+		assert_ok!(BitcoinLocks::request_rollover(
+			RuntimeOrigin::signed(2),
+			1,
+			height,
+			2000,
+			100,
+			signatures.clone()
+		));
+		assert_ok!(BitcoinLocks::cosign_rollover(RuntimeOrigin::signed(1), 1, first_id.clone()));
+		assert_eq!(Balances::free_balance(2), 4_380_000);
+		assert!(crate::LockRolloverRequestsById::<Test>::contains_key(1));
+		assert_noop!(
+			BitcoinLocks::cosign_rollover(RuntimeOrigin::signed(1), 1, H256Le([0; 32])),
+			Error::<Test>::RolloverTransactionMismatch
+		);
+		assert_noop!(
+			BitcoinLocks::cosign_rollover(RuntimeOrigin::signed(1), 1, replacement_id.clone()),
+			FissionError::<Test>::RepaymentBudgetExceeded
+		);
+
+		assert_ok!(BitcoinLocks::request_rollover(
+			RuntimeOrigin::signed(2),
+			1,
+			height,
+			2000,
+			620_000,
+			signatures
+		));
+		assert_ok!(BitcoinLocks::cosign_rollover(
+			RuntimeOrigin::signed(1),
+			1,
+			replacement_id.clone()
+		));
+		assert_eq!(Balances::free_balance(2), 3_760_000);
+		assert_eq!(
+			FissionByOwnerAndId::<Test>::get(2, 1).unwrap().satoshis,
+			SATOSHIS_PER_BITCOIN - 2000
+		);
+		assert_eq!(
+			LocksById::<Test>::get(2).unwrap().utxo_script_pubkey,
+			successor.utxo_script_pubkey
+		);
+		assert_eq!(crate::NextBitcoinLockId::<Test>::get(), Some(2));
+
+		// Cancelling or expiring an unaccepted revision leaves the accepted fee ceiling intact.
+		let (_, signatures) = rollover_signatures(1, height, 3000, private_key);
+		assert_ok!(BitcoinLocks::request_rollover(
+			RuntimeOrigin::signed(2),
+			1,
+			height,
+			3000,
+			620_000,
+			signatures
+		));
+		assert_ok!(BitcoinLocks::cancel_rollover(RuntimeOrigin::signed(2), 1));
+		let (_, signatures) = rollover_signatures(1, height, 4000, private_key);
+		assert_ok!(BitcoinLocks::request_rollover(
+			RuntimeOrigin::signed(2),
+			1,
+			height,
+			4000,
+			1_240_000,
+			signatures
+		));
+		let deadline = crate::LockRolloverRequestsById::<Test>::get(1)
+			.unwrap()
+			.expires_at_bitcoin_height;
+		BitcoinBlockHeightChange::set((48, deadline));
+		BitcoinLocks::on_initialize(2);
+		assert!(!crate::LockRolloverRequestsById::<Test>::contains_key(1));
+		assert_eq!(
+			crate::LockRolloverAcceptancesById::<Test>::get(1)
+				.unwrap()
+				.request
+				.expected_transaction_id,
+			replacement_id
+		);
+		assert_eq!(crate::LockRolloverPredecessorBySuccessorId::<Test>::get(2), Some(1));
+		assert_eq!(Balances::free_balance(2), 3_760_000);
+		// An earlier signed fee version can confirm after a higher fee was accepted.
+		let mut expected_fission = FissionByOwnerAndId::<Test>::get(2, 1).unwrap();
+		expected_fission.lock_id = 2;
+		let liquidity = MockTreasuryPositionProvider::fission_liquidity(2);
+		let mint_queue = pallet_mint::PendingBitcoinMintsByIndex::<Test>::iter()
+			.collect::<Vec<_>>()
+			.encode();
+		let original_ref =
+			LocksById::<Test>::get(1).unwrap().funding_utxos.keys().next().unwrap().clone();
+		assert_ok!(BitcoinUtxos::utxo_detected(1, original_ref.clone(), SATOSHIS_PER_BITCOIN, 12));
+		let rollover = UtxoRef { txid: first_id, output_index: 0 };
+		let mut funded = (1..=10)
+			.map(|id| BitcoinUtxoFunding {
+				lock_id: 2,
+				utxo_ref: UtxoRef { txid: H256Le([id; 32]), output_index: 0 },
+				satoshis: MinimumLockSatoshis::get(),
+				bitcoin_height: 25,
+				expected_satoshis: 0,
+			})
+			.collect::<Vec<_>>();
+		funded.push(BitcoinUtxoFunding {
+			lock_id: 2,
+			utxo_ref: rollover.clone(),
+			satoshis: SATOSHIS_PER_BITCOIN - 1000,
+			bitcoin_height: 25,
+			expected_satoshis: 0,
+		});
+		pallet_bitcoin_utxos::ConfirmedBitcoinBlockTip::<Test>::put(BitcoinBlock {
+			block_height: deadline,
+			block_hash: H256Le([9; 32]),
+		});
+		assert_ok!(BitcoinUtxos::sync(
+			RuntimeOrigin::none(),
+			BitcoinUtxoSyncV2 {
+				funded,
+				spent: vec![argon_primitives::inherents::BitcoinUtxoSpendV2 {
+					lock_id: 1,
+					utxo_ref: Some(original_ref.clone()),
+					bitcoin_height: 25,
+				}],
+				sync_to_block: BitcoinBlock { block_height: deadline, block_hash: H256Le([9; 32]) },
+			}
+		));
+		BitcoinLocks::on_initialize(3);
+		assert_eq!(
+			FissionByOwnerAndId::<Test>::get(2, 1).unwrap().encode(),
+			expected_fission.encode()
+		);
+		assert!(FissionIdsByLockId::<Test>::get(1).is_empty());
+		assert_eq!(FissionIdsByLockId::<Test>::get(2).into_iter().collect::<Vec<_>>(), vec![1]);
+		assert_eq!(MockTreasuryPositionProvider::fission_liquidity(2), liquidity);
+		assert_eq!(
+			pallet_mint::PendingBitcoinMintsByIndex::<Test>::iter()
+				.collect::<Vec<_>>()
+				.encode(),
+			mint_queue
+		);
+		assert_eq!(LocksById::<Test>::get(2).unwrap().funded_satoshis, SATOSHIS_PER_BITCOIN - 1000);
+		assert_eq!(LocksById::<Test>::get(1).unwrap().funded_satoshis, 0);
+		let refs = pallet_bitcoin_utxos::UtxoRefsByLockId::<Test>::get(2);
+		assert!(refs.contains(&rollover));
+		assert_eq!(refs.len(), 1);
+		assert!(!pallet_bitcoin_utxos::UtxoRefsByLockId::<Test>::get(1).contains(&original_ref));
+		assert_eq!(OrphanedUtxosByAccount::<Test>::iter_prefix(2).count(), 10);
+		assert!(!crate::LockRolloverAcceptancesById::<Test>::contains_key(1));
+		assert_eq!(Balances::free_balance(2), 3_760_000);
+		// Replaying either side cannot charge again or penalize the predecessor.
+		assert_ok!(BitcoinUtxos::utxo_detected(2, rollover, SATOSHIS_PER_BITCOIN - 1000, 25));
+		assert_ok!(BitcoinUtxos::utxo_spent(1, Some(original_ref), 25));
+
+		// A later backing deposit is registered independently of the orphan records.
+		let top_up = UtxoRef { txid: H256Le([20; 32]), output_index: 0 };
+		assert_ok!(BitcoinUtxos::utxo_detected(2, top_up.clone(), MinimumLockSatoshis::get(), 26));
+		assert!(pallet_bitcoin_utxos::UtxoRefsByLockId::<Test>::get(2).contains(&top_up));
+		assert_ok!(BitcoinUtxos::utxo_spent(2, Some(top_up), 27));
+		assert!(!LocksById::<Test>::contains_key(2));
+		assert!(!FissionByOwnerAndId::<Test>::contains_key(2, 1));
+
+		#[cfg(feature = "try-runtime")]
+		assert_ok!(BitcoinLocks::try_state(2));
+	});
+}
+
+#[test]
+fn rollover_only_counts_backing_against_the_utxo_limit() {
+	new_test_ext().execute_with(|| {
+		UseRealBitcoinUtxoTracker::set(true);
+		let private_key = rollover_lock();
+		let height = 24 + LockDurationBlocks::get();
+		let (txid, signatures) = rollover_signatures(1, height, 1000, private_key);
+		assert_ok!(BitcoinLocks::request_rollover(
+			RuntimeOrigin::signed(2),
+			1,
+			height,
+			1000,
+			1_000_000,
+			signatures
+		));
+		assert_ok!(BitcoinLocks::cosign_rollover(RuntimeOrigin::signed(1), 1, txid.clone()));
+
+		let orphan_ref = UtxoRef { txid: H256Le([10; 32]), output_index: 0 };
+		let amount = MinimumLockSatoshis::get();
+		for id in 1..=11 {
+			assert_ok!(BitcoinUtxos::utxo_detected(
+				2,
+				UtxoRef { txid: H256Le([id; 32]), output_index: 0 },
+				amount,
+				25
+			));
+		}
+		assert!(pallet_bitcoin_utxos::UtxoRefsByLockId::<Test>::get(2).is_empty());
+		assert_eq!(OrphanedUtxosByAccount::<Test>::iter_prefix(2).count(), 11);
+		assert_ok!(BitcoinLocks::request_orphaned_utxo_release(
+			RuntimeOrigin::signed(2),
+			orphan_ref.clone(),
+			make_script_pubkey(&[8; 32]),
+			1000
+		));
+		let orphan = OrphanedUtxosByAccount::<Test>::get(2, &orphan_ref).unwrap();
+
+		let backing_ref = UtxoRef { txid, output_index: 0 };
+		let backing = SATOSHIS_PER_BITCOIN - 1000;
+		assert_ok!(BitcoinUtxos::utxo_detected(2, backing_ref.clone(), backing, 25));
+		BitcoinLocks::on_initialize(2);
+		assert_eq!(
+			pallet_bitcoin_utxos::UtxoRefsByLockId::<Test>::get(2)
+				.into_iter()
+				.collect::<Vec<_>>(),
+			vec![backing_ref.clone()]
+		);
+
+		// Replaying the orphan preserves its release and produces no second detection event.
+		let event_count = System::event_count();
+		assert_ok!(BitcoinUtxos::utxo_detected(2, orphan_ref.clone(), amount, 25));
+		assert_eq!(System::event_count(), event_count);
+		assert_eq!(LocksById::<Test>::get(2).unwrap().funded_satoshis, backing);
+		assert_eq!(OrphanedUtxosByAccount::<Test>::get(2, &orphan_ref), Some(orphan));
+		pallet_bitcoin_utxos::ConfirmedBitcoinBlockTip::<Test>::put(BitcoinBlock {
+			block_height: 26,
+			block_hash: H256Le([26; 32]),
+		});
+		pallet_bitcoin_utxos::SynchedBitcoinBlock::<Test>::put(BitcoinBlock {
+			block_height: 25,
+			block_hash: H256Le([25; 32]),
+		});
+		assert_ok!(BitcoinLocks::cosign_orphaned_utxo_release(
+			RuntimeOrigin::signed(1),
+			2,
+			orphan_ref.clone(),
+			BitcoinSignature(BoundedVec::truncate_from(vec![0; 73])),
+		));
+		// The orphan record is gone, but replaying its block after cosigning is still ignored.
+		for height in [25, 26] {
+			pallet_bitcoin_utxos::InherentIncluded::<Test>::put(false);
+			assert_ok!(BitcoinUtxos::sync(
+				RuntimeOrigin::none(),
+				BitcoinUtxoSyncV2 {
+					funded: vec![BitcoinUtxoFunding {
+						lock_id: 2,
+						utxo_ref: orphan_ref.clone(),
+						satoshis: amount,
+						bitcoin_height: 25,
+						expected_satoshis: 0,
+					}],
+					spent: vec![],
+					sync_to_block: BitcoinBlock {
+						block_height: height,
+						block_hash: H256Le([height as u8; 32])
+					},
+				}
+			));
+			assert_eq!(LocksById::<Test>::get(2).unwrap().funded_satoshis, backing);
+		}
+		assert!(pallet_bitcoin_utxos::IgnoredOrphanedUtxos::<Test>::get().is_empty());
+		assert!(pallet_bitcoin_utxos::UtxoRefsByLockId::<Test>::get(2).contains(&backing_ref));
+		assert_ok!(BitcoinUtxos::utxo_spent(2, Some(backing_ref), 27));
+		assert!(!LocksById::<Test>::contains_key(2));
+	});
+}
+
+#[test]
+fn rollover_settlement_retains_confirmed_observations_across_failure_and_expiry() {
+	for successor_spent in [false, true] {
+		new_test_ext().execute_with(|| {
+			UseRealBitcoinUtxoTracker::set(true);
+			let private_key = rollover_lock();
+			let original = LocksById::<Test>::get(1).unwrap();
+			let original_ref = original.funding_utxos.keys().next().unwrap().clone();
+			assert_ok!(BitcoinUtxos::utxo_detected(
+				1,
+				original_ref.clone(),
+				SATOSHIS_PER_BITCOIN,
+				12
+			));
+			let height = 24 + LockDurationBlocks::get();
+			let (txid, signatures) = rollover_signatures(1, height, 1000, private_key);
+			assert_ok!(BitcoinLocks::request_rollover(
+				RuntimeOrigin::signed(2),
+				1,
+				height,
+				1000,
+				0,
+				signatures
+			));
+			assert_ok!(BitcoinLocks::cosign_rollover(RuntimeOrigin::signed(1), 1, txid.clone()));
+			pallet_bitcoin_utxos::SynchedBitcoinBlock::<Test>::put(BitcoinBlock {
+				block_height: 24,
+				block_hash: H256Le([4; 32]),
+			});
+			// Oracle height can advance while the complete Bitcoin scan is still behind.
+			BitcoinBlockHeightChange::set((24, original.vault_claim_height + 1));
+			BitcoinLocks::on_initialize(2);
+			assert!(LocksById::<Test>::contains_key(1));
+
+			FailReturnSecuritization::set(true);
+			let rollover = UtxoRef { txid, output_index: 0 };
+			assert_ok!(BitcoinUtxos::utxo_detected(
+				2,
+				rollover.clone(),
+				SATOSHIS_PER_BITCOIN - 1000,
+				25
+			));
+			assert_ok!(BitcoinUtxos::utxo_spent(1, Some(original_ref), 25));
+			assert_eq!(LocksById::<Test>::get(1).unwrap().funded_satoshis, SATOSHIS_PER_BITCOIN);
+			assert_eq!(LocksById::<Test>::get(2).unwrap().funded_satoshis, 0);
+			assert!(crate::PendingLockRolloverSettlements::<Test>::contains_key(1));
+			pallet_bitcoin_utxos::SynchedBitcoinBlock::<Test>::put(BitcoinBlock {
+				block_height: original.vault_claim_height + 1,
+				block_hash: H256Le([5; 32]),
+			});
+			if successor_spent {
+				assert_ok!(BitcoinUtxos::utxo_spent(2, Some(rollover), 26));
+			}
+			BitcoinLocks::on_initialize(3);
+			assert!(crate::PendingLockRolloverSettlements::<Test>::contains_key(1));
+			assert!(LocksById::<Test>::contains_key(1));
+
+			assert_eq!(DefaultVault::get().total_satoshis, SATOSHIS_PER_BITCOIN);
+			FailReturnSecuritization::set(false);
+			BitcoinLocks::on_initialize(4);
+			assert!(!crate::PendingLockRolloverSettlements::<Test>::contains_key(1));
+			assert!(!crate::LockRolloverAcceptancesById::<Test>::contains_key(1));
+			if successor_spent {
+				assert!(!LocksById::<Test>::contains_key(2));
+			} else {
+				assert_eq!(
+					LocksById::<Test>::get(2).unwrap().funded_satoshis,
+					SATOSHIS_PER_BITCOIN - 1000
+				);
+			}
+		});
+	}
+}
+
+#[test]
+fn rollover_acceptance_rejects_an_expired_request_before_cleanup() {
+	new_test_ext().execute_with(|| {
+		let private_key = rollover_lock();
+		let height = 24 + LockDurationBlocks::get();
+		let (expected_transaction_id, signatures) =
+			rollover_signatures(1, height, 1000, private_key);
+		assert_ok!(BitcoinLocks::request_rollover(
+			RuntimeOrigin::signed(2),
+			1,
+			height,
+			1000,
+			0,
+			signatures
+		));
+		let deadline = crate::LockRolloverRequestsById::<Test>::get(1)
+			.unwrap()
+			.expires_at_bitcoin_height;
+		BitcoinBlockHeightChange::set((24, deadline));
+		assert_noop!(
+			BitcoinLocks::cosign_rollover(
+				RuntimeOrigin::signed(1),
+				1,
+				expected_transaction_id.clone()
+			),
+			Error::<Test>::LockRolloverExpired
+		);
+	});
+}
+
+#[test]
+fn rollover_request_cancellation_and_expiry_preserve_independent_successor_funding() {
+	for cancel in [true, false] {
+		new_test_ext().execute_with(|| {
+			let private_key = rollover_lock();
+			let height = 24 + LockDurationBlocks::get();
+			let (_, signatures) = rollover_signatures(1, height, 1000, private_key);
+			assert_ok!(BitcoinLocks::request_rollover(
+				RuntimeOrigin::signed(2),
+				1,
+				height,
+				1000,
+				1_000_000,
+				signatures
+			));
+			assert_ok!(funding_received(2, 20_000_000));
+			let successor = LocksById::<Test>::get(2).unwrap();
+			assert_noop!(
+				BitcoinFissions::create(
+					RuntimeOrigin::signed(2),
+					1,
+					1,
+					2,
+					10_000_000,
+					62_000 * MICROGONS_PER_ARGON,
+					None
+				),
+				FissionError::<Test>::LockNotFunded
+			);
+			if cancel {
+				assert_ok!(BitcoinLocks::cancel_rollover(RuntimeOrigin::signed(2), 1));
+			} else {
+				let deadline = crate::LockRolloverRequestsById::<Test>::get(1)
+					.unwrap()
+					.expires_at_bitcoin_height;
+				BitcoinBlockHeightChange::set((24, deadline));
+				BitcoinLocks::on_initialize(2);
+			}
+			assert_eq!(LocksById::<Test>::get(2).unwrap().encode(), successor.encode());
+			assert!(WatchedUtxosById::get().contains_key(&2));
+			assert!(!crate::LockRolloverPredecessorBySuccessorId::<Test>::contains_key(2));
+			assert!(LockIdsByOwnerAccount::<Test>::contains_key(2, 2));
+			let (utxo_ref, orphan) = OrphanedUtxosByAccount::<Test>::iter_prefix(2).next().unwrap();
+			assert_eq!(orphan.satoshis, 20_000_000);
+			assert_ok!(BitcoinLocks::request_orphaned_utxo_release(
+				RuntimeOrigin::signed(2),
+				utxo_ref,
+				make_script_pubkey(&[8; 32]),
+				1000
+			));
+		});
+	}
+}
+
+#[test]
+fn rollover_request_is_cleaned_up_when_predecessor_is_spent() {
+	new_test_ext().execute_with(|| {
+		UseRealBitcoinUtxoTracker::set(true);
+		let private_key = rollover_lock();
+		let predecessor = LocksById::<Test>::get(1).unwrap();
+		let original_input = predecessor.funding_utxos.keys().next().unwrap().clone();
+		assert_ok!(BitcoinUtxos::utxo_detected(
+			1,
+			original_input.clone(),
+			predecessor.funded_satoshis,
+			12
+		));
+		assert_ok!(BitcoinFissions::create(
+			RuntimeOrigin::signed(2),
+			1,
+			1,
+			1,
+			SATOSHIS_PER_BITCOIN / 2,
+			predecessor.cosigner_guarantee.basis.microgons_at_target_per_btc,
+			None
+		));
+		let liability = FissionByOwnerAndId::<Test>::get(2, 1).unwrap().liquidity_promised;
+		let vault_before = DefaultVault::get().securitization;
+		let height = 24 + LockDurationBlocks::get();
+		let (_, signatures) = rollover_signatures(1, height, 1000, private_key);
+		assert_ok!(BitcoinLocks::request_rollover(
+			RuntimeOrigin::signed(2),
+			1,
+			height,
+			1000,
+			1_000_000,
+			signatures
+		));
+
+		assert_ok!(BitcoinUtxos::utxo_spent(1, Some(original_input), 24));
+		assert_eq!(vault_before - DefaultVault::get().securitization, liability);
+		assert!(!FissionByOwnerAndId::<Test>::contains_key(2, 1));
+		assert!(!LocksById::<Test>::contains_key(1));
+		assert!(!crate::LockRolloverRequestsById::<Test>::contains_key(1));
+		assert!(WatchedUtxosById::get().contains_key(&2));
+	});
+}
+
+#[test]
+fn rollover_request_rolls_back_when_successor_expiration_bucket_is_full() {
+	new_test_ext().execute_with(|| {
+		let private_key = rollover_lock();
+		let height = 24 + LockDurationBlocks::get();
+		let (_, signatures) = rollover_signatures(1, height, 1000, private_key);
+		LockExpirationsByBitcoinHeight::<Test>::insert(
+			height,
+			BoundedBTreeSet::<BitcoinLockId, ConstU32<100>>::try_from(
+				(1000..1100).collect::<std::collections::BTreeSet<_>>(),
+			)
+			.unwrap(),
+		);
+		assert_noop!(
+			BitcoinLocks::request_rollover(
+				RuntimeOrigin::signed(2),
+				1,
+				height,
+				1000,
+				1_000_000,
+				signatures
+			),
+			Error::<Test>::ExpirationAtBlockOverflow
+		);
+		assert_eq!(crate::NextBitcoinLockId::<Test>::get(), Some(1));
+		assert!(crate::LockRolloverExpirationsByBitcoinHeight::<Test>::iter().next().is_none());
+		assert!(!LocksById::<Test>::contains_key(2));
+		assert!(!WatchedUtxosById::get().contains_key(&2));
+	});
+}
+
+#[test]
+fn rollover_request_cleanup_keeps_unconfirmed_deposits_recoverable_through_the_real_tracker() {
+	for cancel in [true, false] {
+		new_test_ext().execute_with(|| {
+			UseRealBitcoinUtxoTracker::set(true);
+			let private_key = rollover_lock();
+			let height = 24 + LockDurationBlocks::get();
+			let (_, signatures) = rollover_signatures(1, height, 1000, private_key);
+			assert_ok!(BitcoinLocks::request_rollover(
+				RuntimeOrigin::signed(2),
+				1,
+				height,
+				1000,
+				1_000_000,
+				signatures
+			));
+			if cancel {
+				assert_ok!(BitcoinLocks::cancel_rollover(RuntimeOrigin::signed(2), 1));
+			} else {
+				let deadline = crate::LockRolloverRequestsById::<Test>::get(1)
+					.unwrap()
+					.expires_at_bitcoin_height;
+				BitcoinBlockHeightChange::set((24, deadline));
+				BitcoinLocks::on_initialize(2);
+			}
+			assert!(!crate::LockRolloverRequestsById::<Test>::contains_key(1));
+			assert!(BitcoinUtxos::active_utxo_addresses()
+				.iter()
+				.any(|(_, address)| address.lock_id == 2));
+			let deposit = UtxoRef { txid: H256Le([9; 32]), output_index: 0 };
+			assert_ok!(BitcoinUtxos::utxo_detected(2, deposit.clone(), 20_000_000, 25));
+			let successor = LocksById::<Test>::get(2).unwrap();
+			assert_eq!(successor.funding_utxos.get(&deposit), Some(&20_000_000));
+			assert_eq!(successor.funded_satoshis, 20_000_000);
+			assert_eq!(successor.cosigner_guarantee.guaranteed_microgons, 0);
+			assert_ok!(BitcoinLocks::request_release(
+				RuntimeOrigin::signed(2),
+				2,
+				make_script_pubkey(&[8; 32]),
+				19_999_000,
+				1000
+			));
+		});
+	}
+}
+
+#[test]
+fn rollover_request_expiry_processes_heights_skipped_by_the_oracle() {
+	new_test_ext().execute_with(|| {
+		let private_key = rollover_lock();
+		let height = 24 + LockDurationBlocks::get();
+		let (_, signatures) = rollover_signatures(1, height, 1000, private_key);
+		assert_ok!(BitcoinLocks::request_rollover(
+			RuntimeOrigin::signed(2),
+			1,
+			height,
+			1000,
+			1_000_000,
+			signatures
+		));
+		let deadline = crate::LockRolloverRequestsById::<Test>::get(1)
+			.unwrap()
+			.expires_at_bitcoin_height;
+		pallet_bitcoin_utxos::OracleOperatorAccount::<Test>::put(1);
+		assert_ok!(BitcoinUtxos::set_confirmed_block(
+			RuntimeOrigin::signed(1),
+			deadline - 1,
+			H256Le([1; 32])
+		));
+		pallet_bitcoin_utxos::SynchedBitcoinBlock::<Test>::put(BitcoinBlock::new(
+			deadline - 1,
+			H256Le([1; 32]),
+		));
+		BitcoinUtxos::on_initialize(2);
+		BitcoinBlockHeightChange::set(<BitcoinUtxos as Get<(u64, u64)>>::get());
+		BitcoinLocks::on_initialize(2);
+		assert!(crate::LockRolloverRequestsById::<Test>::contains_key(1));
+
+		assert_ok!(BitcoinUtxos::set_confirmed_block(
+			RuntimeOrigin::signed(1),
+			deadline + 1,
+			H256Le([2; 32])
+		));
+
+		BitcoinUtxos::on_initialize(3);
+		let produced_heights = <BitcoinUtxos as Get<(u64, u64)>>::get();
+		assert_eq!(produced_heights, (deadline + 1, deadline + 1));
+		BitcoinBlockHeightChange::set(produced_heights);
+		BitcoinLocks::on_initialize(3);
+		assert!(crate::LockRolloverRequestsById::<Test>::contains_key(1));
+		pallet_bitcoin_utxos::SynchedBitcoinBlock::<Test>::put(BitcoinBlock::new(
+			deadline + 1,
+			H256Le([2; 32]),
+		));
+		BitcoinLocks::on_initialize(4);
+		assert!(!crate::LockRolloverRequestsById::<Test>::contains_key(1));
+		assert!(!crate::LockRolloverPredecessorBySuccessorId::<Test>::contains_key(2));
+		assert!(!crate::LockRolloverExpirationsByBitcoinHeight::<Test>::contains_key(deadline));
+		assert_ok!(BitcoinLocks::request_release(
+			RuntimeOrigin::signed(2),
+			1,
+			make_script_pubkey(&[8; 32]),
+			SATOSHIS_PER_BITCOIN - 1000,
+			1000
+		));
+	});
+}
+
+#[test]
+fn release_request_cancels_unsigned_rollover() {
+	for (lock_id, successor_satoshis) in [(1, 0), (2, 0), (2, 20_000_000)] {
+		new_test_ext().execute_with(|| {
+			let private_key = rollover_lock();
+			let height = 24 + LockDurationBlocks::get();
+			let (_, signatures) = rollover_signatures(1, height, 1000, private_key);
+			assert_ok!(BitcoinLocks::request_rollover(
+				RuntimeOrigin::signed(2),
+				1,
+				height,
+				1000,
+				1_000_000,
+				signatures
+			));
+			if successor_satoshis > 0 {
+				assert_ok!(funding_received(2, successor_satoshis));
+			}
+			let satoshis = LocksById::<Test>::get(lock_id).unwrap().funded_satoshis;
+			if satoshis > 0 {
+				assert_noop!(
+					BitcoinLocks::request_release(
+						RuntimeOrigin::signed(2),
+						lock_id,
+						make_script_pubkey(&[8; 32]),
+						1000,
+						satoshis
+					),
+					Error::<Test>::BitcoinFeeTooHigh
+				);
+			}
+
+			assert_ok!(BitcoinLocks::request_release(
+				RuntimeOrigin::signed(2),
+				lock_id,
+				make_script_pubkey(&[8; 32]),
+				satoshis.saturating_sub(1000),
+				1000
+			));
+			assert!(!crate::LockRolloverRequestsById::<Test>::contains_key(1));
+			assert!(!crate::LockRolloverPredecessorBySuccessorId::<Test>::contains_key(2));
+			System::assert_has_event(
+				Event::<Test>::BitcoinLockRolloverCancelled { lock_id: 1, successor_lock_id: 2 }
+					.into(),
+			);
+			if satoshis > 0 {
+				assert!(LockReleaseRequestsById::<Test>::contains_key(lock_id));
+			} else {
+				assert!(!LocksById::<Test>::contains_key(lock_id));
+			}
+		});
+	}
 }

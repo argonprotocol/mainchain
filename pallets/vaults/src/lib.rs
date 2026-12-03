@@ -2046,6 +2046,18 @@ pub mod pallet {
 			Ok((total_fee, fee_discount))
 		}
 
+		fn extend_securitization_hold(
+			vault_id: VaultId,
+			guarantees: &[CosignerGuarantee<T::Balance>],
+			previous_expiration: BitcoinHeight,
+			expiration: BitcoinHeight,
+		) -> Result<(), VaultError> {
+			VaultsById::<T>::try_mutate(vault_id, |entry| {
+				let vault = entry.as_mut().ok_or(VaultError::VaultNotFound)?;
+				vault.extend_securitization_hold(guarantees, previous_expiration, expiration)
+			})
+		}
+
 		fn shrink_securitization(
 			vault_id: VaultId,
 			released_guarantee: &CosignerGuarantee<T::Balance>,

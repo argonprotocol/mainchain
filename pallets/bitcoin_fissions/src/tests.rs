@@ -15,6 +15,36 @@ use argon_primitives::{
 };
 
 #[test]
+fn exact_lock_redemption_crosses_fissions_and_rolls_back_pending_repayments() {
+	new_test_ext().execute_with(|| {
+		let rate = 100 * u128::from(SATOSHIS_PER_BITCOIN);
+		MockLocks::insert(1, MockLock { microgons_at_target_per_btc: rate, ..lock(1, 100) });
+		assert_ok!(BitcoinFissions::create(RuntimeOrigin::signed(1), 0, 77, 1, 10, rate, None));
+		assert_ok!(BitcoinFissions::create(RuntimeOrigin::signed(1), 1, 88, 1, 10, rate, None));
+		PendingLiquidRepayment::set(Some((1, 88)));
+		assert_noop!(
+			with_storage_layer(|| BitcoinFissions::redeem_lock_satoshis(&1, 1, 12, 1_200)),
+			Error::<Test>::LiquidRepaymentPending
+		);
+		PendingLiquidRepayment::set(None);
+
+		assert_eq!(
+			with_storage_layer(|| BitcoinFissions::redeem_lock_satoshis(&1, 1, 12, 1_200)).unwrap(),
+			1_200
+		);
+		assert!(!FissionByOwnerAndId::<Test>::contains_key(1, 0));
+		assert!(!FissionIdsByOwnerAndLiquid::<Test>::contains_key((1, 77), 0));
+		assert_eq!(FissionIdsByLockId::<Test>::get(1).into_iter().collect::<Vec<_>>(), vec![1]);
+		let fission = FissionByOwnerAndId::<Test>::get(1, 1).unwrap();
+		assert_eq!((fission.satoshis, fission.liquidity_promised), (8, 8 * rate));
+		assert_eq!(MockLocks::get(1).unwrap().fissioned_satoshis, 8);
+		assert_eq!(Balances::free_balance(1), 18_800);
+		assert_eq!(MockFissionRedemptionBurns::get(), 1_200);
+		assert_eq!(MockTreasuryPositionProvider::fission_liquidity(1), 8 * rate);
+	});
+}
+
+#[test]
 fn recovery_refunds_do_not_expand_the_bitcoin_repayment_and_only_actual_burn_is_retired() {
 	for (high_r, expected_burn) in [(50, 3_376), (80, 2_637), (100, 2_500)] {
 		new_test_ext().execute_with(|| {

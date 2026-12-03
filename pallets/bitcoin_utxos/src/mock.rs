@@ -3,7 +3,7 @@ use pallet_prelude::*;
 use crate as pallet_bitcoin_utxos;
 use argon_primitives::{
 	bitcoin::{BitcoinHeight, BitcoinLockId},
-	BitcoinUtxoEvents, BitcoinUtxoTracker,
+	BitcoinUtxoEvents, BitcoinUtxoTracker, UtxoDetection,
 };
 use pallet_prelude::argon_primitives::bitcoin::{Satoshis, UtxoRef};
 
@@ -35,40 +35,55 @@ parameter_types! {
 }
 
 pub struct StaticEventHandler;
+pub struct EventHandlerWeights;
+impl argon_primitives::BitcoinUtxoEventsWeightInfo for EventHandlerWeights {
+	fn utxo_detected() -> Weight {
+		Weight::from_parts(100, 10)
+	}
+	fn spent() -> Weight {
+		Weight::from_parts(100, 10)
+	}
+}
+
 impl BitcoinUtxoEvents<u64> for StaticEventHandler {
-	type Weights = ();
+	type Weights = EventHandlerWeights;
 
 	fn utxo_detected(
 		lock_id: BitcoinLockId,
 		utxo_ref: UtxoRef,
 		received_satoshis: Satoshis,
 		_bitcoin_height: u64,
-	) -> sp_runtime::DispatchResult {
+	) -> Result<UtxoDetection, DispatchError> {
 		UtxoDetectionCount::mutate(|count| *count = count.saturating_add(1));
 		if let Some(callback) = UtxoDetectedCallback::get() {
-			callback((lock_id, utxo_ref, received_satoshis))
+			callback((lock_id, utxo_ref, received_satoshis))?;
 		} else {
-			Ok(())
+			let mut funding = crate::UtxoRefsByLockId::<Test>::get(lock_id);
+			if funding.try_insert(utxo_ref).is_ok() {
+				BitcoinUtxos::set_funding_utxos(lock_id, funding.into_iter().collect())?;
+			}
 		}
+		Ok(UtxoDetection::New(Weight::from_parts(25, 2)))
 	}
 	fn spent(
 		lock_id: BitcoinLockId,
 		utxo_ref: UtxoRef,
 		bitcoin_height: BitcoinHeight,
-	) -> DispatchResult {
+	) -> Result<Weight, DispatchError> {
 		LastSpent::set(Some((lock_id, utxo_ref.clone(), bitcoin_height)));
 		if let Some(callback) = SpentCallback::get() {
-			callback((lock_id, utxo_ref, bitcoin_height))
+			callback((lock_id, utxo_ref, bitcoin_height)).map(|_| Weight::from_parts(25, 2))
 		} else {
 			BitcoinUtxos::unwatch_utxo(lock_id, &utxo_ref);
-			Ok(())
+			Ok(Weight::from_parts(25, 2))
 		}
 	}
 }
 
 impl pallet_bitcoin_utxos::Config for Test {
-	type WeightInfo = ();
+	type WeightInfo = crate::weights::WithProviderWeights<Test, ()>;
 	type MaxUtxosPerLock = MaxUtxosPerLock;
+	type MaxIgnoredUtxos = ConstU32<10>;
 	type EventHandler = StaticEventHandler;
 	type MinimumSatoshisPerUtxo = MinimumSatoshisPerUtxo;
 }
