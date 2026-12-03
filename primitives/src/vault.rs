@@ -49,8 +49,11 @@ pub trait BitcoinVaultProviderWeightInfo {
 	fn set_bitcoin_lock_flexible() -> Weight;
 	fn record_bitcoin_lock_funding() -> Weight;
 	fn reserve_securitization() -> Weight;
+	fn extend_securitization_hold(guarantees: u32) -> Weight;
+	fn shrink_securitization() -> Weight;
 	fn resecuritize() -> Weight;
-	fn burn() -> Weight;
+	/// Burn a batch of collateral guarantees, including a full hold schedule on each guarantee.
+	fn burn(guarantees: u32) -> Weight;
 	fn update_pending_cosign() -> Weight {
 		Weight::zero()
 	}
@@ -99,11 +102,19 @@ impl BitcoinVaultProviderWeightInfo for () {
 		Weight::zero()
 	}
 
+	fn extend_securitization_hold(_guarantees: u32) -> Weight {
+		Weight::zero()
+	}
+
+	fn shrink_securitization() -> Weight {
+		Weight::zero()
+	}
+
 	fn resecuritize() -> Weight {
 		Weight::zero()
 	}
 
-	fn burn() -> Weight {
+	fn burn(_guarantees: u32) -> Weight {
 		Weight::zero()
 	}
 }
@@ -307,6 +318,7 @@ pub trait TreasuryVaultProvider {
 }
 
 #[derive(
+	Default,
 	Clone,
 	Copy,
 	PartialEq,
@@ -344,7 +356,16 @@ impl<Balance: Codec + Copy + MaxEncodedLen + Default + AtLeast32BitUnsigned>
 
 /// Purchased cosigner coverage at a recorded Bitcoin basis, owned by one Lock or Fission.
 #[derive(
-	Clone, PartialEq, Eq, Encode, Decode, DecodeWithMemTracking, Debug, TypeInfo, MaxEncodedLen,
+	Default,
+	Clone,
+	PartialEq,
+	Eq,
+	Encode,
+	Decode,
+	DecodeWithMemTracking,
+	Debug,
+	TypeInfo,
+	MaxEncodedLen,
 )]
 pub struct CosignerGuarantee<Balance>
 where
@@ -412,6 +433,23 @@ impl<Balance: Codec + Copy + MaxEncodedLen + Default + AtLeast32BitUnsigned>
 				remaining.saturating_reduce(amount);
 				(!amount.is_zero()).then_some((height, amount))
 			})
+	}
+
+	/// Keep all paid collateral through this Bitcoin height, preserving any later holds.
+	pub fn extend_hold_until(&mut self, bitcoin_height: BitcoinHeight) -> Result<(), VaultError> {
+		let height = get_rounded_up_bitcoin_day_height(bitcoin_height);
+		self.fund_hold_extensions.retain(|deadline, _| *deadline > height);
+		let later = self
+			.fund_hold_extensions
+			.values()
+			.fold(Balance::zero(), |total, amount| total.saturating_add(*amount));
+		let extended = self.guaranteed_microgons.saturating_sub(later);
+		if !extended.is_zero() {
+			self.fund_hold_extensions
+				.try_insert(height, extended)
+				.map_err(|_| VaultError::InternalError)?;
+		}
+		Ok(())
 	}
 
 	/// Take part of this guarantee, carrying its securitization hold extensions.
@@ -561,6 +599,17 @@ pub trait BitcoinVaultProvider {
 		_released_guarantee: &CosignerGuarantee<Self::Balance>,
 		_lock_expiration: BitcoinHeight,
 		_release_unused_immediately: bool,
+	) -> Result<(), VaultError> {
+		Err(VaultError::InternalError)
+	}
+
+	/// Commit existing guarantees to a later maturity before authorizing a Bitcoin rollover.
+	/// Reject a conflicting scheduled withdrawal without releasing or buying new collateral.
+	fn extend_securitization_hold(
+		_vault_id: VaultId,
+		_guarantees: &[CosignerGuarantee<Self::Balance>],
+		_previous_expiration: BitcoinHeight,
+		_expiration: BitcoinHeight,
 	) -> Result<(), VaultError> {
 		Err(VaultError::InternalError)
 	}
@@ -928,6 +977,35 @@ impl<
 
 	pub fn undisplaced_flexible_securitization(&self) -> Balance {
 		self.flexible_securitization_locked.min(self.securitization_space())
+	}
+
+	/// Extend allocated collateral while honoring withdrawal commitments and later holds.
+	pub fn extend_securitization_hold(
+		&mut self,
+		guarantees: &[CosignerGuarantee<Balance>],
+		previous_expiration: BitcoinHeight,
+		expiration: BitcoinHeight,
+	) -> Result<(), VaultError> {
+		for guarantee in guarantees {
+			let amount = guarantee.guaranteed_microgons;
+			let mut extended = guarantee.clone();
+			extended.extend_hold_until(expiration)?;
+			self.update_locked_commitments(
+				guarantee,
+				previous_expiration,
+				Balance::zero(),
+				amount,
+				false,
+			)?;
+			self.update_locked_commitments(
+				&extended,
+				previous_expiration,
+				Balance::zero(),
+				amount,
+				true,
+			)?;
+		}
+		self.ensure_withdrawal_capacity()
 	}
 
 	pub fn set_reserved_securitization_space(
@@ -1865,6 +1943,36 @@ mod test {
 		successive.reserve_securitization(&securitization(50), false, 576).unwrap();
 		assert_err!(
 			successive.reserve_securitization(&securitization(1), false, 576),
+			VaultError::InsufficientVaultFunds
+		);
+	}
+
+	#[test]
+	fn rollover_maturity_preserves_later_holds_and_respects_withdrawals() {
+		let mut guarantee = securitization(80);
+		guarantee.fund_hold_extensions.try_insert(576, 20).unwrap();
+		let mut vault = default_vault(100);
+		vault.reserve_securitization(&guarantee, false, 144).unwrap();
+		// Twenty units came from collateral already committed through a later maturity.
+		vault.securitization_release_schedule.get_mut(&144).unwrap().locked_commitments = 60;
+		vault.scheduled_release(576).unwrap().locked_commitments = 20;
+		vault.extend_securitization_hold(&[guarantee.clone()], 144, 432).unwrap();
+		assert!(!vault.securitization_release_schedule.contains_key(&144));
+		assert_eq!(vault.securitization_release_schedule[&432].locked_commitments, 60);
+		assert_eq!(vault.securitization_release_schedule[&576].locked_commitments, 20);
+		assert_eq!(vault.securitization_locked, 80);
+		guarantee.extend_hold_until(432).unwrap();
+		assert_eq!(
+			guarantee.fund_hold_extensions.into_iter().collect::<Vec<_>>(),
+			vec![(432, 60), (576, 20)]
+		);
+
+		let mut withdrawing = default_vault(100);
+		let guarantee = securitization(80);
+		withdrawing.reserve_securitization(&guarantee, false, 144).unwrap();
+		withdrawing.request_securitization_exit(30, 288).unwrap();
+		assert_err!(
+			withdrawing.extend_securitization_hold(&[guarantee], 144, 432),
 			VaultError::InsufficientVaultFunds
 		);
 	}

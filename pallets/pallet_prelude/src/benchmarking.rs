@@ -2,8 +2,12 @@ use frame_support::traits::{
 	fungible::{Balanced, Credit},
 	tokens::{Balance as TokenBalance, Imbalance},
 };
+mod bitcoin_fissions;
 mod treasury_positions;
 mod treasury_rewards;
+pub use bitcoin_fissions::{
+	set_benchmark_lock_fission_guarantees, BenchmarkBitcoinFissionsProvider,
+};
 pub use treasury_positions::{
 	reset_benchmark_treasury_positions, BenchmarkTreasuryPositionProvider,
 	BenchmarkVaultEarningsProvider,
@@ -969,6 +973,7 @@ pub struct BenchmarkBitcoinUtxoTrackerState {
 	pub watched_utxos_by_id: BTreeMap<BitcoinLockId, BitcoinCosignScriptPubkey>,
 	pub bitcoin_network: BitcoinNetwork,
 	pub bitcoin_block_height_change: (BitcoinHeight, BitcoinHeight),
+	pub synched_bitcoin_height: BitcoinHeight,
 }
 
 impl Default for BenchmarkBitcoinUtxoTrackerState {
@@ -977,6 +982,7 @@ impl Default for BenchmarkBitcoinUtxoTrackerState {
 			watched_utxos_by_id: BTreeMap::new(),
 			bitcoin_network: BitcoinNetwork::Regtest,
 			bitcoin_block_height_change: (0, 0),
+			synched_bitcoin_height: 0,
 		}
 	}
 }
@@ -1001,7 +1007,7 @@ impl BitcoinUtxoTracker for BenchmarkBitcoinUtxoTracker {
 	}
 
 	fn get_synched_height() -> BitcoinHeight {
-		0
+		benchmark_bitcoin_utxo_tracker_state().synched_bitcoin_height
 	}
 
 	fn watch_for_utxo(
@@ -1011,6 +1017,14 @@ impl BitcoinUtxoTracker for BenchmarkBitcoinUtxoTracker {
 		let mut state = benchmark_bitcoin_utxo_tracker_state();
 		state.watched_utxos_by_id.insert(lock_id, script_pubkey);
 		set_benchmark_bitcoin_utxo_tracker_state(state);
+		Ok(())
+	}
+
+	fn set_funding_utxos(_lock_id: BitcoinLockId, _utxo_refs: Vec<UtxoRef>) -> DispatchResult {
+		Ok(())
+	}
+
+	fn ignore_orphaned_utxo(_utxo_ref: UtxoRef) -> DispatchResult {
 		Ok(())
 	}
 
@@ -1144,6 +1158,9 @@ where
 	pub canceled_locks: Vec<(VaultId, Balance)>,
 	pub treasury_frame_earnings: Vec<(VaultId, Balance)>,
 	pub charge_fee: bool,
+	/// Configured successful shrink/burn responses when the caller composes Vault weights.
+	/// The value is the burn payout in microgons; `None` keeps the accounting fixture active.
+	pub settlement_burned_amount: Option<Balance>,
 	pub pending_cosigns: BTreeMap<VaultId, BTreeSet<BitcoinLockId>>,
 	pub orphaned_utxo_cosigns: BTreeMap<VaultId, BTreeMap<AccountId, u32>>,
 }
@@ -1160,6 +1177,7 @@ where
 			canceled_locks: Vec::new(),
 			treasury_frame_earnings: Vec::new(),
 			charge_fee: false,
+			settlement_burned_amount: None,
 			pending_cosigns: BTreeMap::new(),
 			orphaned_utxo_cosigns: BTreeMap::new(),
 		}
@@ -1476,12 +1494,28 @@ where
 
 		Ok((total_fee, fee_discount))
 	}
+	fn extend_securitization_hold(
+		_vault_id: VaultId,
+		_guarantees: &[CosignerGuarantee<Balance>],
+		_previous: BitcoinHeight,
+		_expiration: BitcoinHeight,
+	) -> Result<(), VaultError> {
+		Ok(())
+	}
+
 	fn shrink_securitization(
 		vault_id: VaultId,
 		released: &CosignerGuarantee<Balance>,
 		lock_expiration: BitcoinHeight,
 		release_unused_immediately: bool,
 	) -> Result<(), VaultError> {
+		if benchmark_bitcoin_vault_provider_state::<AccountId, Balance>()
+			.settlement_burned_amount
+			.is_some()
+		{
+			return Ok(());
+		}
+
 		let amount = released.guaranteed_microgons;
 		let held = if release_unused_immediately {
 			released
@@ -1542,6 +1576,12 @@ where
 		is_flexible: bool,
 		market_rate: Self::Balance,
 	) -> Result<Self::Balance, VaultError> {
+		if let Some(amount) =
+			benchmark_bitcoin_vault_provider_state::<AccountId, Balance>().settlement_burned_amount
+		{
+			return Ok(amount);
+		}
+
 		mutate_benchmark_bitcoin_vault_provider_state::<AccountId, Balance, _>(|state| {
 			let vault = state.vaults.get_mut(&vault_id).ok_or(VaultError::VaultNotFound)?;
 			Ok(vault.burn(guarantees, market_rate, lock_expiration, is_flexible)?.burned_amount)

@@ -5,6 +5,7 @@ use argon_primitives::{
 	vault::{CosignerGuarantee, MAX_SECURITIZATION_RELEASE_SCHEDULE_ENTRIES},
 	BitcoinFissionsProvider, PriceIndex, PriceIndexUpdated, MICROGONS_PER_ARGON,
 };
+use frame_support::storage::with_storage_layer;
 use pallet_prelude::benchmarking::{set_benchmark_mining_clock, BenchmarkMiningClock};
 use polkadot_sdk::frame_benchmarking::v2::*;
 
@@ -343,6 +344,67 @@ mod benchmarks {
 	}
 
 	#[benchmark]
+	fn provider_redeem_lock_satoshis() -> Result<(), BenchmarkError> {
+		let (owner, satoshis) = lock_fissions::<T>()?;
+		#[block]
+		{
+			with_storage_layer(|| {
+				<Pallet<T> as BitcoinFissionsProvider<T::AccountId, T::Balance>>::redeem_lock_satoshis(
+					&owner, 1, satoshis - 1, u128::MAX.into())
+			})?;
+		}
+		assert_eq!(FissionIdsByLockId::<T>::get(1).len(), 1);
+		Ok(())
+	}
+
+	#[benchmark]
+	fn provider_redeem_lock_satoshis_complete() -> Result<(), BenchmarkError> {
+		let (owner, satoshis) = lock_fissions::<T>()?;
+		#[block]
+		{
+			with_storage_layer(|| {
+				<Pallet<T> as BitcoinFissionsProvider<T::AccountId, T::Balance>>::redeem_lock_satoshis(
+					&owner, 1, satoshis, u128::MAX.into())
+			})?;
+		}
+		assert!(FissionIdsByLockId::<T>::get(1).is_empty());
+		Ok(())
+	}
+
+	#[benchmark]
+	fn provider_extend_lock_guarantees() -> Result<(), BenchmarkError> {
+		let (owner, _) = lock_fissions::<T>()?;
+		#[block]
+		{
+			with_storage_layer(|| {
+				<Pallet<T> as BitcoinFissionsProvider<T::AccountId, T::Balance>>::extend_lock_guarantees(&owner, 1, 144)
+			})?;
+		}
+		assert!(FissionByOwnerAndId::<T>::get(&owner, 0)
+			.unwrap()
+			.cosigner_guarantee
+			.fund_hold_extensions
+			.contains_key(&144));
+		Ok(())
+	}
+
+	#[benchmark]
+	fn provider_move_to_lock() -> Result<(), BenchmarkError> {
+		let (owner, _) = lock_fissions::<T>()?;
+		#[block]
+		{
+			with_storage_layer(|| {
+				<Pallet<T> as BitcoinFissionsProvider<T::AccountId, T::Balance>>::move_to_lock(
+					&owner, 1, 2,
+				)
+			})?;
+		}
+		assert!(FissionIdsByLockId::<T>::get(1).is_empty());
+		assert_eq!(FissionIdsByLockId::<T>::get(2).len(), T::MaxFissionsPerLock::get() as usize);
+		Ok(())
+	}
+
+	#[benchmark]
 	fn provider_get_account_fission_liquidity() -> Result<(), BenchmarkError> {
 		let account_id: T::AccountId = account("fission-owner", 0, 0);
 		T::PositionProvider::account_quantity_updated(
@@ -551,4 +613,40 @@ fn repayment_fissions<T: Config>(
 	)
 	.unwrap();
 	Ok((owner, budget, prices))
+}
+
+/// Seed the maximum supported allocations on one Lock, including the largest hold maps.
+fn lock_fissions<T: Config>() -> Result<(T::AccountId, u64), BenchmarkError> {
+	let owner = funded_fission::<T>()?;
+	let mut template = FissionByOwnerAndId::<T>::get(&owner, 0).unwrap();
+	template.cosigner_guarantee.fund_hold_extensions.clear();
+	let entries = MAX_SECURITIZATION_RELEASE_SCHEDULE_ENTRIES;
+	let per_hold = CERTIFICATION_LIQUIDITY / u128::from(entries);
+	for day in 1..=entries {
+		let amount = if day == entries {
+			CERTIFICATION_LIQUIDITY - per_hold * u128::from(day - 1)
+		} else {
+			per_hold
+		};
+		template
+			.cosigner_guarantee
+			.fund_hold_extensions
+			.try_insert(u64::from(day) * 144, amount.into())
+			.unwrap();
+	}
+	FissionIdsByLockId::<T>::remove(1);
+	let count = T::MaxFissionsPerLock::get();
+	for id in 0..u64::from(count) {
+		FissionByOwnerAndId::<T>::insert(&owner, id, &template);
+		FissionIdsByLockId::<T>::mutate(1, |ids| ids.try_insert(id).unwrap());
+		FissionIdsByOwnerAndLiquid::<T>::insert((&owner, 1), id, ());
+	}
+	T::PositionProvider::account_quantity_updated(
+		&owner,
+		PositionQuantity::FissionLiquidity,
+		CERTIFICATION_LIQUIDITY,
+		CERTIFICATION_LIQUIDITY * u128::from(count),
+	)?;
+	T::Currency::mint_into(&owner, 1_000_000_000_000_000_000u128.into())?;
+	Ok((owner, FISSION_SATOSHIS * u64::from(count)))
 }

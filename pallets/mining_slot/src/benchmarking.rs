@@ -970,21 +970,21 @@ mod benchmarks {
 		for index in 0..MaxBidReveals::<T>::get() {
 			let miner: T::AccountId = account("live", index, 0);
 			PendingBids::<T>::mutate(&miner, |pending| {
-				if let Some(pending) = pending {
-					if pending.max.is_some() {
-						let max = maximum
-							.saturating_add(increment.saturating_mul((count + index).into()));
-						pending.max = Some(max);
-						pending.max_hash = Some(Pallet::<T>::bid_commitment(
-							pending.frame,
-							&funding,
-							&miner,
-							pending.bid,
-							max,
-							&pending.registration.authority_keys,
-							[index as u8; 32],
-						));
-					}
+				if let Some(pending) = pending &&
+					pending.max.is_some()
+				{
+					let max =
+						maximum.saturating_add(increment.saturating_mul((count + index).into()));
+					pending.max = Some(max);
+					pending.max_hash = Some(Pallet::<T>::bid_commitment(
+						pending.frame,
+						&funding,
+						&miner,
+						pending.bid,
+						max,
+						&pending.registration.authority_keys,
+						[index as u8; 32],
+					));
 				}
 			});
 		}

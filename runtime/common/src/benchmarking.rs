@@ -9,10 +9,9 @@ use polkadot_sdk::{
 	},
 };
 
-use argon_bitcoin::CosignReleaser;
 use argon_primitives::{
 	bitcoin::{
-		BitcoinCosignScriptPubkey, BitcoinHeight, BitcoinLockId, BitcoinSignature, BitcoinXPub,
+		BitcoinCosignScriptPubkey, BitcoinHeight, BitcoinLockId, BitcoinXPub,
 		CompressedBitcoinPubkey, FissionId, LiquidId, LiquidRepayPrices, Satoshis,
 	},
 	block_seal::FrameId,
@@ -44,8 +43,9 @@ pub use pallet_prelude::benchmarking::{
 	set_benchmark_bitcoin_vault_provider_state, set_benchmark_mining_clock,
 	set_benchmark_operational_accounts_provider_state,
 	set_benchmark_operational_rewards_provider_state, set_benchmark_price_provider_state,
-	BenchmarkAuthorityProvider, BenchmarkBitcoinBlockHeightChange, BenchmarkBitcoinNetwork,
-	BenchmarkBitcoinUtxoTracker, BenchmarkBitcoinUtxoTrackerState, BenchmarkBitcoinVaultProvider,
+	BenchmarkAuthorityProvider, BenchmarkBitcoinBlockHeightChange,
+	BenchmarkBitcoinFissionsProvider, BenchmarkBitcoinNetwork, BenchmarkBitcoinUtxoTracker,
+	BenchmarkBitcoinUtxoTrackerState, BenchmarkBitcoinVaultProvider,
 	BenchmarkBitcoinVaultProviderState, BenchmarkBlockRewardAccountsProvider,
 	BenchmarkBlockSealerProvider, BenchmarkCrosschainGatewayProvider, BenchmarkCurrentFrameId,
 	BenchmarkCurrentTick, BenchmarkDidStartNewFrame, BenchmarkMiningClock, BenchmarkNotaryProvider,
@@ -96,15 +96,7 @@ impl StabilizerPoolRewardProvider for BenchmarkStabilizerPoolRewards {
 }
 
 pub struct BenchmarkBitcoinSignatureVerifier;
-impl<T: pallet_bitcoin_locks::Config> BitcoinVerifier<T> for BenchmarkBitcoinSignatureVerifier {
-	fn verify_signatures(
-		_lock_releaser: CosignReleaser,
-		_pubkey: CompressedBitcoinPubkey,
-		_signatures: &[BitcoinSignature],
-	) -> Result<bool, DispatchError> {
-		Ok(true)
-	}
-}
+impl<T: pallet_bitcoin_locks::Config> BitcoinVerifier<T> for BenchmarkBitcoinSignatureVerifier {}
 
 pub struct BenchmarkBitcoinFissionLockProvider<AccountId, Balance, FeeCoupon>(
 	PhantomData<(AccountId, Balance, FeeCoupon)>,
