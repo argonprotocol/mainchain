@@ -267,7 +267,7 @@ fn reward_committed_argonots_earn_until_their_whole_withdrawal_is_due() {
 		);
 
 		LastBitcoinHeightChange::set((height - 1, height - 1));
-		<Vaults as TreasuryVaultProvider>::commit_securitization_for_rewards(1, 2_000);
+		<Vaults as TreasuryVaultProvider>::commit_securitization_for_rewards(1, 4_000);
 		assert_ok!(Vaults::set_argonot_securitization(RuntimeOrigin::signed(1), 2_000));
 		Vaults::on_initialize(2);
 		assert_eq!(
@@ -287,6 +287,86 @@ fn reward_committed_argonots_earn_until_their_whole_withdrawal_is_due() {
 		assert_eq!(Balances::balance_on_hold(&HoldReason::EnterVault.into(), &1), 2_000);
 		assert!(VaultsById::<Test>::get(1).unwrap().securitization_release_schedule.is_empty());
 	});
+}
+
+#[test]
+fn revalued_argonot_surplus_releases_without_releasing_crosschain_backing() {
+	new_test_ext().execute_with(|| {
+		set_argons(1, 120_000);
+		assert_ok!(Vaults::create(RuntimeOrigin::signed(1), default_vault()));
+		assert_ok!(Vaults::set_argonot_securitization(RuntimeOrigin::signed(1), 10_000));
+		<Vaults as TreasuryVaultProvider>::commit_securitization_for_rewards(1, 10_000);
+		assert_ok!(<Vaults as BitcoinVaultProvider>::encumber_argonots(&1, 8_000));
+
+		// Treasury's next frame valuation needs fewer tokens for the same backing value.
+		<Vaults as TreasuryVaultProvider>::commit_securitization_for_rewards(1, 5_000);
+		assert_noop!(
+			Vaults::set_argonot_securitization(RuntimeOrigin::signed(1), 5_000),
+			Error::<Test>::ArgonotsBelowEncumberedBacking
+		);
+		assert_ok!(Vaults::set_argonot_securitization(RuntimeOrigin::signed(1), 8_000));
+		assert_eq!(Balances::balance_on_hold(&HoldReason::EnterVault.into(), &1), 8_000);
+		assert!(VaultsById::<Test>::get(1).unwrap().securitization_release_schedule.is_empty());
+
+		assert_ok!(<Vaults as BitcoinVaultProvider>::release_encumbered_argonots(&1, 3_000));
+		assert_ok!(Vaults::set_argonot_securitization(RuntimeOrigin::signed(1), 5_000));
+		let backing = ArgonotSecuritizationByVaultId::<Test>::get(1).unwrap();
+		assert_eq!(backing.held_micronots, 5_000);
+		assert_eq!(backing.committed_micronots, 5_000);
+		assert_eq!(backing.encumbered_micronots, 5_000);
+		assert_eq!(Balances::balance_on_hold(&HoldReason::EnterVault.into(), &1), 5_000);
+		assert!(VaultsById::<Test>::get(1).unwrap().securitization_release_schedule.is_empty());
+
+		// Missing valuation or disabled participation must not clear an existing commitment.
+		<Vaults as TreasuryVaultProvider>::commit_securitization_for_rewards(1, 0);
+		assert_eq!(
+			ArgonotSecuritizationByVaultId::<Test>::get(1).unwrap().committed_micronots,
+			5_000
+		);
+	});
+}
+
+#[test]
+fn revalued_argonot_surplus_fulfills_pending_exits_and_preserves_remaining_notice() {
+	for repeat_withdrawal_request in [false, true] {
+		new_test_ext().execute_with(|| {
+			set_argons(1, 120_000);
+			assert_ok!(Vaults::create(RuntimeOrigin::signed(1), default_vault()));
+			assert_ok!(Vaults::set_argonot_securitization(RuntimeOrigin::signed(1), 10_000));
+			<Vaults as TreasuryVaultProvider>::commit_securitization_for_rewards(1, 10_000);
+			assert_ok!(Vaults::set_argonot_securitization(RuntimeOrigin::signed(1), 2_000));
+			let notice_height = *VaultsById::<Test>::get(1)
+				.unwrap()
+				.securitization_release_schedule
+				.keys()
+				.next()
+				.unwrap();
+
+			<Vaults as TreasuryVaultProvider>::commit_securitization_for_rewards(1, 5_000);
+			if repeat_withdrawal_request {
+				assert_ok!(Vaults::set_argonot_securitization(RuntimeOrigin::signed(1), 2_000));
+				let backing = ArgonotSecuritizationByVaultId::<Test>::get(1).unwrap();
+				assert_eq!(backing.held_micronots, 5_000);
+				assert_eq!(backing.committed_micronots, 5_000);
+				assert_eq!(Balances::balance_on_hold(&HoldReason::EnterVault.into(), &1), 5_000);
+				let vault = VaultsById::<Test>::get(1).unwrap();
+				assert_eq!(vault.securitization_release_schedule.len(), 1);
+				assert_eq!(
+					vault.securitization_release_schedule[&notice_height].argonot_withdrawals,
+					3_000
+				);
+			}
+
+			LastBitcoinHeightChange::set((notice_height, notice_height));
+			Vaults::on_initialize(2);
+			let backing = ArgonotSecuritizationByVaultId::<Test>::get(1).unwrap();
+			assert_eq!(backing.held_micronots, 2_000);
+			assert_eq!(backing.committed_micronots, 2_000);
+			assert_eq!(Balances::balance_on_hold(&HoldReason::EnterVault.into(), &1), 2_000);
+			assert!(VaultsById::<Test>::get(1).unwrap().securitization_release_schedule.is_empty());
+			assert!(VaultFundsReleasingByHeight::<Test>::get(notice_height).is_empty());
+		});
+	}
 }
 
 #[test]
@@ -377,6 +457,45 @@ fn burning_argonot_backing_reduces_commitments_and_unfunded_withdrawals() {
 		Vaults::on_initialize(2);
 		assert_eq!(<Vaults as BitcoinVaultProvider>::get_held_argonots(&1), Some(0));
 		assert_eq!(Balances::balance_on_hold(&HoldReason::EnterVault.into(), &1), 0);
+		assert!(VaultsById::<Test>::get(1).unwrap().securitization_release_schedule.is_empty());
+	});
+}
+
+#[test]
+fn burning_revalued_argonot_backing_preserves_funded_withdrawal_notices() {
+	new_test_ext().execute_with(|| {
+		set_argons(1, 120_000);
+		assert_ok!(Vaults::create(RuntimeOrigin::signed(1), default_vault()));
+		assert_ok!(Vaults::set_argonot_securitization(RuntimeOrigin::signed(1), 10_000));
+		<Vaults as TreasuryVaultProvider>::commit_securitization_for_rewards(1, 10_000);
+		assert_ok!(Vaults::set_argonot_securitization(RuntimeOrigin::signed(1), 2_000));
+		let notice_height = *VaultsById::<Test>::get(1)
+			.unwrap()
+			.securitization_release_schedule
+			.keys()
+			.next()
+			.unwrap();
+
+		assert_ok!(<Vaults as BitcoinVaultProvider>::encumber_argonots(&1, 1_000));
+		<Vaults as TreasuryVaultProvider>::commit_securitization_for_rewards(1, 5_000);
+		assert_ok!(<Vaults as BitcoinVaultProvider>::burn_encumbered_argonots(&1, 1_000));
+		let backing = ArgonotSecuritizationByVaultId::<Test>::get(1).unwrap();
+		assert_eq!(backing.held_micronots, 9_000);
+		assert_eq!(backing.committed_micronots, 5_000);
+		assert_eq!(backing.encumbered_micronots, 0);
+		let vault = VaultsById::<Test>::get(1).unwrap();
+		assert_eq!(vault.securitization_release_schedule.len(), 1);
+		assert_eq!(
+			vault.securitization_release_schedule[&notice_height].argonot_withdrawals,
+			8_000
+		);
+
+		LastBitcoinHeightChange::set((notice_height, notice_height));
+		Vaults::on_initialize(2);
+		let backing = ArgonotSecuritizationByVaultId::<Test>::get(1).unwrap();
+		assert_eq!(backing.held_micronots, 1_000);
+		assert_eq!(backing.committed_micronots, 1_000);
+		assert_eq!(Balances::balance_on_hold(&HoldReason::EnterVault.into(), &1), 1_000);
 		assert!(VaultsById::<Test>::get(1).unwrap().securitization_release_schedule.is_empty());
 	});
 }

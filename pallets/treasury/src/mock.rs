@@ -339,7 +339,9 @@ impl TreasuryVaultProvider for StaticTreasuryVaultProvider {
 		});
 		VaultRewardCommittedMicronots::mutate(|commitments| {
 			let amount = commitments.entry(vault_id).or_default();
-			*amount = (*amount).max(micronots);
+			if !micronots.is_zero() {
+				*amount = micronots;
+			}
 		});
 	}
 
