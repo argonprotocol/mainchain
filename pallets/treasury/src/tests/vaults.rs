@@ -410,9 +410,12 @@ fn vault_snapshot_values_argonot_backing_at_the_previous_frame_average() {
 		AverageArgonotPriceInMicrogons::set(3 * MICROGONS_PER_ARGON);
 		Treasury::lock_in_vault_capital(3);
 		assert_eq!(VaultRewardCommittedMicronots::get().get(&1).copied(), Some(6_666_667));
-		AverageArgonotPriceInMicrogons::set(0);
+		AverageArgonotPriceInMicrogons::set(6 * MICROGONS_PER_ARGON);
 		Treasury::lock_in_vault_capital(4);
-		assert_eq!(VaultRewardCommittedMicronots::get().get(&1).copied(), Some(6_666_667));
+		assert_eq!(VaultRewardCommittedMicronots::get().get(&1).copied(), Some(3_333_334));
+		AverageArgonotPriceInMicrogons::set(0);
+		Treasury::lock_in_vault_capital(5);
+		assert_eq!(VaultRewardCommittedMicronots::get().get(&1).copied(), Some(3_333_334));
 	});
 }
 

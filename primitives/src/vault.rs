@@ -211,7 +211,8 @@ where
 	#[codec(compact)]
 	pub held_micronots: Balance,
 
-	/// Argonots used in rewards that require one-year withdrawal notice, including pending exits.
+	/// Latest nonzero reward commitment, in micronots. Revalued surplus can leave immediately;
+	/// backing still required for rewards needs one-year withdrawal notice.
 	#[codec(compact)]
 	pub committed_micronots: Balance,
 
@@ -290,7 +291,8 @@ pub trait TreasuryVaultProvider {
 		max_vaults: u32,
 	) -> VaultSecuritizationRanking<Self::Balance, Self::AccountId>;
 
-	/// Apply the withdrawal-notice requirement to securitization used in a reward snapshot.
+	/// Update the withdrawal-notice requirement from a reward snapshot. A smaller nonzero Argonot
+	/// requirement frees revalued surplus; zero preserves the previous commitment.
 	fn commit_securitization_for_rewards(vault_id: VaultId, micronots: Self::Balance);
 
 	fn get_vault_operator(vault_id: VaultId) -> Option<Self::AccountId>;

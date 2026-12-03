@@ -760,8 +760,9 @@ pub mod pallet {
 
 		#[pallet::call_index(8)]
 		#[pallet::weight(T::WeightInfo::set_argonot_securitization())]
-		/// Set the desired Argonot backing. Unused funds release immediately; reward commitments
-		/// withdraw after one-year notice, continuing to participate until released.
+		/// Set the desired Argonot backing. Surplus above the latest reward commitment releases
+		/// immediately; required backing withdraws after one-year notice. Cross-chain backing stays
+		/// held.
 		pub fn set_argonot_securitization(
 			origin: OriginFor<T>,
 			#[pallet::compact] amount: T::Balance,
@@ -774,43 +775,40 @@ pub mod pallet {
 				amount >= commitment.encumbered_micronots,
 				Error::<T>::ArgonotsBelowEncumberedBacking,
 			);
-			let pending: T::Balance = vault
+
+			let scheduled_withdrawals: T::Balance = vault
 				.securitization_release_schedule
 				.values()
 				.map(|entry| entry.argonot_withdrawals)
 				.sum();
-			let current_target = commitment.held_micronots.saturating_sub(pending);
-			let mut held = commitment.held_micronots;
-			if amount > current_target {
-				vault.cancel_argonot_exits(amount.saturating_sub(current_target));
-				held = held.max(amount);
-			} else if amount < current_target {
-				let reduction = current_target.saturating_sub(amount);
-				let immediate = reduction.min(held.saturating_sub(
-					commitment.committed_micronots.max(commitment.encumbered_micronots),
-				));
-				held.saturating_reduce(immediate);
-				let notice = reduction.saturating_sub(immediate);
-				if !notice.is_zero() {
-					let notice_height = get_rounded_up_bitcoin_day_height(
-						T::BitcoinBlockHeightChange::get()
-							.1
-							.saturating_add(T::SecuritizationExitNoticeBlocks::get()),
-					);
-					vault
-						.scheduled_release(notice_height)
-						.map_err(Error::<T>::from)?
-						.argonot_withdrawals
-						.saturating_accrue(notice);
-					Self::track_securitization_withdrawal_schedule(vault_id, notice_height)
-						.map_err(Error::<T>::from)?;
-					Self::deposit_event(Event::ArgonotExitRequested {
-						vault_id,
-						amount: notice,
-						notice_ends_at: notice_height,
-					});
-				}
+
+			let held = amount.max(commitment.committed_micronots);
+			let pending_withdrawals = held.saturating_sub(amount);
+			if pending_withdrawals < scheduled_withdrawals {
+				vault.cancel_argonot_exits(
+					scheduled_withdrawals.saturating_sub(pending_withdrawals),
+				);
+			} else if pending_withdrawals > scheduled_withdrawals {
+				let notice = pending_withdrawals.saturating_sub(scheduled_withdrawals);
+				let notice_height = get_rounded_up_bitcoin_day_height(
+					T::BitcoinBlockHeightChange::get()
+						.1
+						.saturating_add(T::SecuritizationExitNoticeBlocks::get()),
+				);
+				vault
+					.scheduled_release(notice_height)
+					.map_err(Error::<T>::from)?
+					.argonot_withdrawals
+					.saturating_accrue(notice);
+				Self::track_securitization_withdrawal_schedule(vault_id, notice_height)
+					.map_err(Error::<T>::from)?;
+				Self::deposit_event(Event::ArgonotExitRequested {
+					vault_id,
+					amount: notice,
+					notice_ends_at: notice_height,
+				});
 			}
+
 			let hold_reason = HoldReason::EnterVault;
 			let current = T::OwnershipCurrency::balance_on_hold(&hold_reason.into(), &who);
 
@@ -1048,7 +1046,8 @@ pub mod pallet {
 				)
 				.map_err(|_| VaultError::UnrecoverableHold)?;
 				argonots.held_micronots.saturating_reduce(released);
-				argonots.committed_micronots.saturating_reduce(released);
+				argonots.committed_micronots =
+					argonots.committed_micronots.min(argonots.held_micronots);
 				if argonots.held_micronots.is_zero() {
 					let _ = frame_system::Pallet::<T>::dec_providers(&vault.operator_account_id);
 				}
@@ -1524,9 +1523,7 @@ pub mod pallet {
 			}
 			let mut securitization =
 				Self::argonot_securitization(vault_id, &vault.operator_account_id);
-			let committed = securitization
-				.committed_micronots
-				.max(micronots.min(securitization.held_micronots));
+			let committed = micronots.min(securitization.held_micronots);
 			if committed != securitization.committed_micronots {
 				securitization.committed_micronots = committed;
 				ArgonotSecuritizationByVaultId::<T>::insert(vault_id, securitization);
@@ -1766,9 +1763,7 @@ pub mod pallet {
 						.values()
 						.map(|entry| entry.argonot_withdrawals)
 						.sum();
-					vault.cancel_argonot_exits(
-						pending.saturating_sub(commitment.committed_micronots),
-					);
+					vault.cancel_argonot_exits(pending.saturating_sub(commitment.held_micronots));
 				}
 			});
 			ArgonotSecuritizationByVaultId::<T>::insert(vault_id, commitment);
