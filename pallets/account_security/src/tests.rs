@@ -736,7 +736,7 @@ fn changing_call_or_signed_metadata_invalidates_the_proofs() {
 		let RuntimeCall::AccountSecurity(Call::execute { call, .. }) = &mut changed else {
 			unreachable!()
 		};
-		*call = Box::new(RuntimeCall::System(frame_system::Call::remark { remark: vec![] }));
+		**call = RuntimeCall::System(frame_system::Call::remark { remark: vec![] });
 		assert_eq!(
 			Executive::apply_extrinsic(signed(1, changed)).unwrap(),
 			Err(SecurityError::InvalidSignature.into())

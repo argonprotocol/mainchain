@@ -325,11 +325,10 @@ impl<B: BlockT, C: AuxStore + 'static> ArgonAux<B, C> {
 			if notebook_number <= latest_runtime_notebook_number || notebook.tick > notebook_tick {
 				continue;
 			}
-			if notebook.audit_first_failure.is_some() {
+			if let Some(audit_failure) = &notebook.audit_first_failure {
 				warn!(
 					"Not adding additional notebooks for notary {} due to audit failure {}",
-					notary_id,
-					notebook.audit_first_failure.unwrap()
+					notary_id, audit_failure
 				);
 				break;
 			}
