@@ -74,9 +74,9 @@ pub(super) fn authorization(account: &AccountId) -> Authorization<Runtime> {
 
 pub(super) fn enrollment(exit: u8, recovery: u8) -> Policy<Runtime> {
 	Policy {
-		signers: vec![account(exit)].try_into().unwrap(),
+		signers: vec![account(exit).into()].try_into().unwrap(),
 		quorum: 1,
-		recovery_account: account(recovery),
+		recovery_account: account(recovery).into(),
 		recovery_delay: 0,
 	}
 }

@@ -1,12 +1,12 @@
 use crate::{self as pallet_account_security, *};
-use argon_primitives::Signature;
+use argon_primitives::{account_security::composite, Signature};
 use frame_metadata_hash_extension::CheckMetadataHash;
 use frame_support::{derive_impl, traits::InstanceFilter};
 use sp_core::{hashing::blake2_256, sr25519, Pair};
 use sp_runtime::{
 	generic,
 	traits::{ConstU128, IdentityLookup},
-	AccountId32,
+	AccountId32, MultiSigner,
 };
 
 pub type AccountId = AccountId32;
@@ -231,12 +231,13 @@ pub fn account(seed: u8) -> AccountId {
 }
 
 pub fn policy(seeds: &[u8], quorum: u16, recovery: u8) -> Policy<Test> {
-	let mut signers: Vec<_> = seeds.iter().map(|seed| account(*seed)).collect();
-	signers.sort();
+	let mut signers: Vec<_> =
+		seeds.iter().map(|seed| ApprovalSigner::from(account(*seed))).collect();
+	signers.sort_by(|a, b| a.id.cmp(&b.id));
 	Policy {
 		signers: signers.try_into().unwrap(),
 		quorum,
-		recovery_account: account(recovery),
+		recovery_account: account(recovery).into(),
 		recovery_delay: 0,
 	}
 }
@@ -321,6 +322,45 @@ pub fn sign_call(mut call: RuntimeCall, seeds: &[u8]) -> RuntimeCall {
 		Call::update_policy { approvals, .. } |
 		Call::cancel_policy_update { approvals, .. } |
 		Call::execute { approvals, .. } => *approvals = signatures,
+		_ => panic!("expected security entrypoint"),
+	}
+	call
+}
+
+pub fn composite_public(seeds: &[u8]) -> composite::Public {
+	let keys = seeds.iter().map(|seed| {
+		let public = sr25519::Pair::from_seed(&[*seed; 32]).public();
+		composite::PublicKey::Account(MultiSigner::from(public))
+	});
+	composite::Public::try_from(keys.collect::<Vec<_>>()).unwrap()
+}
+
+pub fn sign_composite(mut call: RuntimeCall, seeds: &[u8]) -> RuntimeCall {
+	let public = composite_public(seeds);
+	let signer = public.signer_id().unwrap();
+	let approval_payload = AccountSecurity::approval_payload(&call, false).unwrap();
+	let payload = composite::signing_payload(&signer, &approval_payload);
+	let signatures = seeds.iter().map(|seed| {
+		let pair = sr25519::Pair::from_seed(&[*seed; 32]);
+		composite::KeySignature::Account(pair.sign(&payload).into())
+	});
+	let proof = Approval {
+		signer,
+		with_metadata_hash: false,
+		signature: composite::Signature {
+			public,
+			signatures: signatures.collect::<Vec<_>>().try_into().unwrap(),
+		}
+		.into(),
+	};
+	let RuntimeCall::AccountSecurity(security) = &mut call else {
+		panic!("expected security call")
+	};
+	match security {
+		Call::register { approvals, .. } |
+		Call::update_policy { approvals, .. } |
+		Call::cancel_policy_update { approvals, .. } |
+		Call::execute { approvals, .. } => approvals.try_push(proof).unwrap(),
 		_ => panic!("expected security entrypoint"),
 	}
 	call

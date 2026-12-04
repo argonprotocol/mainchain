@@ -14,6 +14,86 @@ use sp_runtime::{
 
 use crate::Signature;
 
+pub mod composite;
+pub mod post_quantum;
+
+/// Proof type committed in a policy, independently of its 32-byte signer identity.
+#[derive(
+	Clone,
+	Copy,
+	Debug,
+	Eq,
+	PartialEq,
+	Encode,
+	Decode,
+	DecodeWithMemTracking,
+	MaxEncodedLen,
+	TypeInfo,
+	Serialize,
+	Deserialize,
+)]
+pub enum ApprovalKind {
+	/// Existing individual schemes, including P-256; preserves policies enrolled without a type.
+	#[codec(index = 0)]
+	Classical,
+	/// A native transaction-account signature; a matching signed origin may act as recovery.
+	#[codec(index = 1)]
+	Account,
+	/// A detached P-256 device proof; a signed origin cannot replace it.
+	#[codec(index = 2)]
+	P256,
+	/// A detached proof requiring every key committed by a composite identity.
+	#[codec(index = 3)]
+	Composite,
+}
+
+/// Enrolled authority: the identity and the proof type required to approve for it.
+#[derive(
+	Clone,
+	Debug,
+	Eq,
+	PartialEq,
+	Encode,
+	Decode,
+	DecodeWithMemTracking,
+	MaxEncodedLen,
+	TypeInfo,
+	Serialize,
+	Deserialize,
+)]
+pub struct ApprovalSigner<AccountId> {
+	/// Native account ID or hash commitment to a device/composite public key.
+	pub id: AccountId,
+	/// Authenticated proof type; identity bytes alone never select a verifier.
+	pub kind: ApprovalKind,
+}
+
+impl<AccountId: PartialEq> ApprovalSigner<AccountId> {
+	/// Match verified proofs without allowing a native proof to stand in for a composite.
+	pub fn is_approved_by(&self, approvals: &[Self]) -> bool {
+		approvals.iter().any(|approval| {
+			if approval.id != self.id {
+				return false;
+			}
+			if self.kind == ApprovalKind::Classical {
+				return matches!(approval.kind, ApprovalKind::Account | ApprovalKind::P256);
+			}
+			approval.kind == self.kind
+		})
+	}
+
+	/// Only native-compatible recovery roles may use the effective signed origin.
+	pub fn matches_origin(&self, account: &AccountId) -> bool {
+		self.id == *account && matches!(self.kind, ApprovalKind::Classical | ApprovalKind::Account)
+	}
+}
+
+impl<AccountId> From<AccountId> for ApprovalSigner<AccountId> {
+	fn from(id: AccountId) -> Self {
+		Self { id, kind: ApprovalKind::Classical }
+	}
+}
+
 /// Compressed SEC1 P-256 key. Its hash identifies an approval signer, not a transaction account.
 #[derive(
 	Clone,
@@ -90,6 +170,27 @@ pub enum ApprovalSignature {
 	/// Device proof; this variant is not accepted as an outer transaction signature.
 	#[codec(index = 4)]
 	P256(P256Signature),
+	/// One approval signer requiring every enrolled component key; never nested.
+	#[codec(index = 5)]
+	Composite(composite::Signature),
+}
+
+impl ApprovalSignature {
+	/// The proof type verified by this enum branch, never inferred from the account ID.
+	pub fn kind(&self) -> ApprovalKind {
+		match self {
+			Self::Ed25519(_) | Self::Sr25519(_) | Self::Ecdsa(_) | Self::Eth(_) =>
+				ApprovalKind::Account,
+			Self::P256(_) => ApprovalKind::P256,
+			Self::Composite(_) => ApprovalKind::Composite,
+		}
+	}
+}
+
+impl AsRef<ApprovalSignature> for ApprovalSignature {
+	fn as_ref(&self) -> &ApprovalSignature {
+		self
+	}
 }
 
 impl Verify for ApprovalSignature {
@@ -104,6 +205,7 @@ impl Verify for ApprovalSignature {
 			Self::P256(signature) => signature
 				.recover(message.get())
 				.is_ok_and(|public| &public.signer_id() == signer),
+			Self::Composite(signature) => signature.verify(message.get(), signer),
 		}
 	}
 }
@@ -192,6 +294,7 @@ impl_from_signature!(Sr25519, sr25519::Signature);
 impl_from_signature!(Ecdsa, ecdsa::Signature);
 impl_from_signature!(Eth, ecdsa::KeccakSignature);
 impl_from_signature!(P256, P256Signature);
+impl_from_signature!(Composite, composite::Signature);
 
 mod fixed_bytes {
 	use polkadot_sdk::sp_core::bytes::{

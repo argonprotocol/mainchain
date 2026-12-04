@@ -33,9 +33,12 @@ export function approvalFixture(
     policyHash: `0x${'44'.repeat(32)}`,
   };
   const policy = {
-    signers: [`0x${'55'.repeat(32)}`, `0x${'66'.repeat(32)}`],
+    signers: [
+      { id: `0x${'55'.repeat(32)}`, kind: 'Account' },
+      { id: `0x${'66'.repeat(32)}`, kind: 'P256' },
+    ],
     quorum: 2,
-    recoveryAccount: `0x${'88'.repeat(32)}`,
+    recoveryAccount: { id: `0x${'88'.repeat(32)}`, kind: 'Account' },
     recoveryDelay: 1_440,
   };
 
