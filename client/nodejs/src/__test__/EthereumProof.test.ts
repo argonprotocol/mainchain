@@ -2790,7 +2790,7 @@ it('refreshes an orphaned capture using cached events when historical logs are u
   const activityBlock = await executionClient.getBlock({ blockNumber: 10n });
   const getBlock = refreshed.executionClient.getBlock;
   vi.spyOn(refreshed.executionClient, 'getBlock').mockImplementation(async options => {
-    if (options.blockNumber === 10n) return activityBlock;
+    if (options?.blockNumber === 10n) return activityBlock;
     return getBlock(options);
   });
   vi.spyOn(refreshed.executionClient, 'getLogs').mockRejectedValue(
@@ -2888,7 +2888,7 @@ it('refreshes cached receipt coordinates when a gateway event block is replaced'
   const eventBlockClient = createExecutionClient({ blocks: [replacement] });
   const getBlock = refreshed.executionClient.getBlock;
   vi.spyOn(refreshed.executionClient, 'getBlock').mockImplementation(async options => {
-    if (options.blockNumber === 10n) return eventBlockClient.getBlock(options);
+    if (options?.blockNumber === 10n) return eventBlockClient.getBlock(options);
     return getBlock(options);
   });
   const readLogs = vi.spyOn(refreshed.executionClient, 'getLogs');

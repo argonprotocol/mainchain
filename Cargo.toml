@@ -61,7 +61,7 @@ authors = ["Argon <https://github.com/argonprotocol>"]
 description = "The Argon ecosystem is a stablecoin on top of bitcoin."
 homepage = "https://argonprotocol.org"
 license = "MIT-0"
-rust-version = "1.91.0"
+rust-version = "1.94.1"
 repository = "https://github.com/argonprotocol/mainchain"
 documentation = "https://argonprotocol.org/docs"
 
@@ -149,6 +149,7 @@ lru-cache = { version = "0.1.2" }
 getrandom = { version = "0.3.2" }
 rand = { version = "0.10.1" }
 rand-08 = { package = "rand", version = "0.8.6" }
+rand_chacha = { version = "0.3.1", default-features = false }
 lazy_static = "1.4.0"
 smallvec = { version = "1.13" }
 hex = { version = "0.4", default-features = false, features = ["alloc"] }
@@ -221,6 +222,8 @@ miniscript = { version = "12.0.0", default-features = false }
 bitcoind = { version = "0.36.1", default-features = false }
 k256 = { version = "0.13.3", default-features = false }
 p256 = { version = "0.13.2", default-features = false }
+libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["mldsa87"] }
+fips205 = { version = "=0.5.0", default-features = false, features = ["slh-dsa-sha2-256s"] }
 ecdsa = { version = "0.16.9", default-features = false }
 bip32 = { version = "0.5.1", default-features = false }
 base58 = { version = "0.2.0", default-features = false }

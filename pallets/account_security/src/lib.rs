@@ -4,7 +4,8 @@ extern crate alloc;
 
 use alloc::{boxed::Box, vec, vec::Vec};
 use argon_primitives::{
-	account_security::ApprovalSignature, AccountSecurityProvider, AccountSecurityProviderWeightInfo,
+	account_security::{composite::KeySignature, ApprovalSignature},
+	AccountSecurityProvider, AccountSecurityProviderWeightInfo,
 };
 use core::{iter::once, marker::PhantomData};
 use frame_support::{
@@ -30,6 +31,7 @@ use sp_runtime::{
 	},
 };
 
+pub mod migrations;
 #[cfg(test)]
 mod mock;
 #[cfg(test)]
@@ -41,6 +43,7 @@ mod weights;
 #[cfg(feature = "runtime-benchmarks")]
 mod benchmarking;
 
+pub use argon_primitives::account_security::{ApprovalKind, ApprovalSigner};
 pub use weights::WeightInfo;
 
 pub use types::{
@@ -50,6 +53,8 @@ pub use types::{
 use types::{ApprovalStatus, AuthorizationInspection};
 
 pub type RuntimeCallOf<T> = <T as SystemConfig>::RuntimeCall;
+
+const STORAGE_VERSION: StorageVersion = StorageVersion::new(1);
 
 /// Business rules are runtime-owned; this pallet owns proofs, policy changes and wrapper traversal.
 pub trait AccountSecurityPolicy<T: Config> {
@@ -97,7 +102,7 @@ pub mod pallet {
 		type Signature: Parameter
 			+ Member
 			+ MaxEncodedLen
-			+ Into<ApprovalSignature>
+			+ AsRef<ApprovalSignature>
 			+ Verify<Signer: IdentifyAccount<AccountId = Self::AccountId>>;
 		type MaxCallDepth: Get<u32>;
 		type MaxCalls: Get<u32>;
@@ -114,6 +119,7 @@ pub mod pallet {
 	}
 
 	#[pallet::pallet]
+	#[pallet::storage_version(STORAGE_VERSION)]
 	pub struct Pallet<T>(_);
 
 	/// One registration at the default account; linked members never duplicate it.
@@ -217,16 +223,15 @@ pub mod pallet {
 		pub fn register(
 			origin: OriginFor<T>,
 			account: T::AccountId,
-			signers: BoundedVec<T::AccountId, T::MaxSigners>,
+			signers: BoundedVec<ApprovalSigner<T::AccountId>, T::MaxSigners>,
 			quorum: u16,
-			recovery_account: T::AccountId,
+			recovery_account: ApprovalSigner<T::AccountId>,
 			recovery_delay: Tick,
 			authorization: Authorization<T>,
 			approvals: BoundedVec<Approval<T>, T::MaxApprovals>,
 		) -> DispatchResult {
 			let submitter = ensure_signed(origin)?;
 			let policy = Policy { signers, quorum, recovery_account, recovery_delay };
-
 			Self::ensure_default(&account)?;
 			ensure!(!Registrations::<T>::contains_key(&account), Error::<T>::AlreadyRegistered);
 			Self::check_authorization(&account, &authorization)?;
@@ -235,9 +240,9 @@ pub mod pallet {
 			let call = Call::<T>::register {
 				account: account.clone(),
 				signers: policy.signers.clone(),
-				quorum,
+				quorum: policy.quorum,
 				recovery_account: policy.recovery_account.clone(),
-				recovery_delay,
+				recovery_delay: policy.recovery_delay,
 				authorization: authorization.clone(),
 				approvals: BoundedVec::default(),
 			}
@@ -245,10 +250,10 @@ pub mod pallet {
 			let signers = Self::verify_approvals(&call, &approvals)?;
 			Self::ensure_main_consent(&submitter, &account, &signers)?;
 			for signer in &policy.signers {
-				ensure!(signers.contains(signer), Error::<T>::ApprovalRequired);
+				ensure!(signer.is_approved_by(&signers), Error::<T>::ApprovalRequired);
 			}
 			ensure!(
-				submitter == policy.recovery_account || signers.contains(&policy.recovery_account),
+				Self::recovery_approved(&policy.recovery_account, &submitter, &signers),
 				Error::<T>::ApprovalRequired
 			);
 
@@ -257,7 +262,6 @@ pub mod pallet {
 			Self::deposit_event(Event::Registered { account });
 			Ok(())
 		}
-
 		/// Normal signer changes use the current quorum immediately. Recovery uses the backup
 		/// after the current tick delay; replacing the backup or delay uses the current quorum
 		/// after that same delay. Main consent and new authorities' acceptance are always required.
@@ -266,16 +270,15 @@ pub mod pallet {
 		pub fn update_policy(
 			origin: OriginFor<T>,
 			account: T::AccountId,
-			signers: BoundedVec<T::AccountId, T::MaxSigners>,
+			signers: BoundedVec<ApprovalSigner<T::AccountId>, T::MaxSigners>,
 			quorum: u16,
-			recovery_account: T::AccountId,
+			recovery_account: ApprovalSigner<T::AccountId>,
 			recovery_delay: Tick,
 			authorization: Authorization<T>,
 			approvals: BoundedVec<Approval<T>, T::MaxApprovals>,
 		) -> DispatchResult {
 			let submitter = ensure_signed(origin)?;
 			let policy = Policy { signers, quorum, recovery_account, recovery_delay };
-
 			Self::ensure_default(&account)?;
 			Self::check_authorization(&account, &authorization)?;
 			let current = Registrations::<T>::get(&account).ok_or(Error::<T>::NotRegistered)?;
@@ -284,9 +287,9 @@ pub mod pallet {
 			let call = Call::<T>::update_policy {
 				account: account.clone(),
 				signers: policy.signers.clone(),
-				quorum,
+				quorum: policy.quorum,
 				recovery_account: policy.recovery_account.clone(),
-				recovery_delay,
+				recovery_delay: policy.recovery_delay,
 				authorization: authorization.clone(),
 				approvals: BoundedVec::default(),
 			}
@@ -300,21 +303,19 @@ pub mod pallet {
 			if !quorum_approved {
 				ensure!(!changes_recovery, Error::<T>::ApprovalRequired);
 				ensure!(
-					submitter == current.policy.recovery_account ||
-						signers.contains(&current.policy.recovery_account),
+					Self::recovery_approved(&current.policy.recovery_account, &submitter, &signers),
 					Error::<T>::ApprovalRequired
 				);
 			}
 			if policy.recovery_account != current.policy.recovery_account {
 				ensure!(
-					submitter == policy.recovery_account ||
-						signers.contains(&policy.recovery_account),
+					Self::recovery_approved(&policy.recovery_account, &submitter, &signers),
 					Error::<T>::ApprovalRequired
 				);
 			}
 			for signer in &policy.signers {
 				if !current.policy.signers.contains(signer) {
-					ensure!(signers.contains(signer), Error::<T>::ApprovalRequired);
+					ensure!(signer.is_approved_by(&signers), Error::<T>::ApprovalRequired);
 				}
 			}
 
@@ -354,7 +355,6 @@ pub mod pallet {
 			Self::deposit_event(Event::PolicyUpdated { account });
 			Ok(())
 		}
-
 		/// Submit one full call/batch and its collected off-chain approvals. The main account
 		/// signs the outer transaction or supplies its own proof when a relayer submits.
 		/// Every execution consumes the group's approval nonce and therefore requires quorum,
@@ -472,8 +472,8 @@ pub mod pallet {
 			.into();
 			let signers = Self::verify_approvals(&call, &approvals)?;
 			Self::ensure_main_consent(&submitter, &account, &signers)?;
-			let recovery_approved = submitter == current.policy.recovery_account ||
-				signers.contains(&current.policy.recovery_account);
+			let recovery_approved =
+				Self::recovery_approved(&current.policy.recovery_account, &submitter, &signers);
 			ensure!(
 				recovery_approved || Self::has_quorum(&current.policy, &signers),
 				Error::<T>::ApprovalRequired
@@ -576,31 +576,50 @@ impl<T: Config> Pallet<T> {
 			.map_err(|_| Error::<T>::InvalidSigningPayload)
 	}
 
-	/// Charge each proof's actual scheme; native proofs never inherit the P256 surcharge.
+	/// Charge each proof's scheme; composites include the maximum three component verifications.
 	/// Management measurements still retain their native proofs as a conservative base.
 	pub fn approval_weight(approvals: &[Approval<T>]) -> Weight {
-		let mut counts = [0u32; 5];
+		let mut ed25519 = 0;
+		let mut sr25519 = 0;
+		let mut ecdsa = 0;
+		let mut eth = 0;
+		let mut p256 = 0;
+		let mut composite = 0;
+		let mut ml_dsa87 = 0;
+		let mut slh_dsa = 0;
+
 		for approval in approvals {
-			let index = match approval.signature.clone().into() {
-				ApprovalSignature::Ed25519(_) => 0,
-				ApprovalSignature::Sr25519(_) => 1,
-				ApprovalSignature::Ecdsa(_) => 2,
-				ApprovalSignature::Eth(_) => 3,
-				ApprovalSignature::P256(_) => 4,
-			};
-			counts[index] += 1;
+			match approval.signature.as_ref() {
+				ApprovalSignature::Ed25519(_) => ed25519 += 1,
+				ApprovalSignature::Sr25519(_) => sr25519 += 1,
+				ApprovalSignature::Ecdsa(_) => ecdsa += 1,
+				ApprovalSignature::Eth(_) => eth += 1,
+				ApprovalSignature::P256(_) => p256 += 1,
+				ApprovalSignature::Composite(proof) => {
+					composite += 1;
+					for signature in &proof.signatures {
+						match signature {
+							KeySignature::MlDsa87(_) => ml_dsa87 += 1,
+							KeySignature::SlhDsaSha2256s(_) => slh_dsa += 1,
+							_ => {},
+						}
+					}
+				},
+			}
 		}
 
 		let verifiers = [
-			<T as Config>::WeightInfo::verify_ed25519,
-			<T as Config>::WeightInfo::verify_sr25519,
-			<T as Config>::WeightInfo::verify_ecdsa,
-			<T as Config>::WeightInfo::verify_eth,
-			<T as Config>::WeightInfo::verify_p256,
+			(ed25519, <T as Config>::WeightInfo::verify_ed25519 as fn(u32) -> Weight),
+			(sr25519, <T as Config>::WeightInfo::verify_sr25519),
+			(ecdsa, <T as Config>::WeightInfo::verify_ecdsa),
+			(eth, <T as Config>::WeightInfo::verify_eth),
+			(p256, <T as Config>::WeightInfo::verify_p256),
+			(composite, <T as Config>::WeightInfo::verify_composite),
+			(ml_dsa87, <T as Config>::WeightInfo::verify_ml_dsa87),
+			(slh_dsa, <T as Config>::WeightInfo::verify_slh_dsa_sha2_256s),
 		];
-		counts
+		verifiers
 			.into_iter()
-			.zip(verifiers)
 			.filter(|(count, _)| *count != 0)
 			.fold(Weight::zero(), |weight, (count, verify)| weight.saturating_add(verify(count)))
 	}
@@ -638,7 +657,7 @@ impl<T: Config> Pallet<T> {
 	fn verify_approvals(
 		call: &RuntimeCallOf<T>,
 		approvals: &[Approval<T>],
-	) -> Result<Vec<T::AccountId>, Error<T>> {
+	) -> Result<Vec<ApprovalSigner<T::AccountId>>, Error<T>> {
 		let plain_payload = if approvals.iter().any(|approval| !approval.with_metadata_hash) {
 			Self::approval_payload(call, false)?
 		} else {
@@ -652,14 +671,22 @@ impl<T: Config> Pallet<T> {
 
 		let mut signers = vec![];
 		for approval in approvals {
-			ensure!(!signers.contains(&approval.signer), Error::<T>::DuplicateApproval);
+			ensure!(
+				!signers
+					.iter()
+					.any(|signer: &ApprovalSigner<T::AccountId>| signer.id == approval.signer),
+				Error::<T>::DuplicateApproval
+			);
 			let payload =
 				if approval.with_metadata_hash { &metadata_payload } else { &plain_payload };
 			ensure!(
 				approval.signature.verify(payload.as_slice(), &approval.signer),
 				Error::<T>::InvalidSignature
 			);
-			signers.push(approval.signer.clone());
+			signers.push(ApprovalSigner {
+				id: approval.signer.clone(),
+				kind: approval.signature.as_ref().kind(),
+			});
 		}
 		Ok(signers)
 	}
@@ -667,9 +694,12 @@ impl<T: Config> Pallet<T> {
 	fn ensure_main_consent(
 		submitter: &T::AccountId,
 		account: &T::AccountId,
-		signers: &[T::AccountId],
+		signers: &[ApprovalSigner<T::AccountId>],
 	) -> Result<(), Error<T>> {
-		ensure!(submitter == account || signers.contains(account), Error::<T>::ApprovalRequired);
+		ensure!(
+			submitter == account || ApprovalSigner::from(account.clone()).is_approved_by(signers),
+			Error::<T>::ApprovalRequired
+		);
 		Ok(())
 	}
 
@@ -692,9 +722,22 @@ impl<T: Config> Pallet<T> {
 		Ok(())
 	}
 
-	fn has_quorum(policy: &Policy<T>, signers: &[T::AccountId]) -> bool {
-		policy.signers.iter().filter(|signer| signers.contains(signer)).count() >=
-			usize::from(policy.quorum)
+	fn has_quorum(policy: &Policy<T>, signers: &[ApprovalSigner<T::AccountId>]) -> bool {
+		let quorum = usize::from(policy.quorum);
+		policy
+			.signers
+			.iter()
+			.filter(|signer| signer.is_approved_by(signers))
+			.take(quorum)
+			.count() == quorum
+	}
+
+	fn recovery_approved(
+		recovery: &ApprovalSigner<T::AccountId>,
+		submitter: &T::AccountId,
+		signers: &[ApprovalSigner<T::AccountId>],
+	) -> bool {
+		recovery.matches_origin(submitter) || recovery.is_approved_by(signers)
 	}
 
 	fn store_policy(account: &T::AccountId, policy: Policy<T>) -> DispatchResult {
@@ -731,7 +774,11 @@ impl<T: Config> Pallet<T> {
 	/// Each active or pending policy owns one sufficient reference per independent authority.
 	/// This pays for a balance-free System record without granting provider-dependent consumers.
 	fn retain_policy_accounts(policy: &Policy<T>) {
-		for account in policy.signers.iter().chain(once(&policy.recovery_account)) {
+		for signer in policy.signers.iter().chain(once(&policy.recovery_account)) {
+			if !matches!(signer.kind, ApprovalKind::Classical | ApprovalKind::Account) {
+				continue;
+			}
+			let account = &signer.id;
 			System::<T>::inc_sufficients(account);
 			SystemAccount::<T>::mutate(account, |record| {
 				if record.nonce.is_zero() {
@@ -742,7 +789,11 @@ impl<T: Config> Pallet<T> {
 	}
 
 	fn release_policy_accounts(policy: &Policy<T>) {
-		for account in policy.signers.iter().chain(once(&policy.recovery_account)) {
+		for signer in policy.signers.iter().chain(once(&policy.recovery_account)) {
+			if !matches!(signer.kind, ApprovalKind::Classical | ApprovalKind::Account) {
+				continue;
+			}
+			let account = &signer.id;
 			System::<T>::dec_sufficients(account);
 		}
 	}
@@ -750,17 +801,20 @@ impl<T: Config> Pallet<T> {
 	fn validate_policy(group: &T::AccountId, policy: &Policy<T>) -> Result<(), Error<T>> {
 		let recovery = &policy.recovery_account;
 		ensure!(
-			T::CallAuthorizationPolicy::default_account(recovery) != *group,
+			T::CallAuthorizationPolicy::default_account(&recovery.id) != *group,
 			Error::<T>::KeysNotIndependent
 		);
 		ensure!(policy.quorum > 0, Error::<T>::InvalidPolicy);
 		ensure!(usize::from(policy.quorum) <= policy.signers.len(), Error::<T>::InvalidPolicy);
-		ensure!(policy.signers.windows(2).all(|pair| pair[0] < pair[1]), Error::<T>::InvalidPolicy);
+		ensure!(
+			policy.signers.windows(2).all(|pair| pair[0].id < pair[1].id),
+			Error::<T>::InvalidPolicy
+		);
 
 		for signer in &policy.signers {
-			ensure!(signer != recovery, Error::<T>::KeysNotIndependent);
+			ensure!(signer.id != recovery.id, Error::<T>::KeysNotIndependent);
 			ensure!(
-				T::CallAuthorizationPolicy::default_account(signer) != *group,
+				T::CallAuthorizationPolicy::default_account(&signer.id) != *group,
 				Error::<T>::KeysNotIndependent
 			);
 		}

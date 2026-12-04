@@ -2,6 +2,7 @@ use frame_support::{CloneNoBound, DebugNoBound, EqNoBound, PartialEqNoBound};
 use pallet_prelude::*;
 
 use super::Config;
+use argon_primitives::account_security::ApprovalSigner;
 
 /// Complete replacement configuration, shared by a standalone account or linked account group.
 #[derive(
@@ -17,12 +18,12 @@ use super::Config;
 )]
 #[scale_info(skip_type_params(T))]
 pub struct Policy<T: Config> {
-	/// Strictly sorted, unique accounts approving exits and sensitive authority changes.
-	pub signers: BoundedVec<T::AccountId, T::MaxSigners>,
+	/// Authorities sorted by unique identity; each commits its accepted proof type.
+	pub signers: BoundedVec<ApprovalSigner<T::AccountId>, T::MaxSigners>,
 	/// Required distinct signatures, from one through the number of signers inclusive.
 	pub quorum: u16,
 	/// Offline backup, separate from the protected group and the approval signers.
-	pub recovery_account: T::AccountId,
+	pub recovery_account: ApprovalSigner<T::AccountId>,
 	/// Waiting period in ticks for recovery, backup replacement or changes to this delay.
 	/// Zero explicitly disables the cancellation window. Changes wait the current delay.
 	pub recovery_delay: Tick,
@@ -115,7 +116,7 @@ pub struct Approval<T: Config> {
 	/// Policy signer identity authenticated by this proof; device identities cannot submit
 	/// transactions.
 	pub signer: T::AccountId,
-	/// Account or P256 proof over the canonical security call in the selected metadata-hash mode.
+	/// Individual or composite proof over the canonical call in the selected metadata-hash mode.
 	pub signature: T::Signature,
 	/// Include the runtime's actual metadata hash in native signing (e.g. Ledger clear signing).
 	/// The app cannot substitute a different hash; unsupported runtimes reject this mode.

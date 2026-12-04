@@ -4,7 +4,6 @@ use polkadot_sdk::*;
 use scale_info::scale;
 use sp_core::H256;
 use std::str::Utf8Error;
-use tracing::error;
 
 use argon_notary_audit::VerifyError;
 use argon_primitives::{tick::Tick, NotebookNumber};

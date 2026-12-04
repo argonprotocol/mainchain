@@ -2,7 +2,7 @@
   "specName": "argon",
   "implName": "argon",
   "authoringVersion": 1,
-  "specVersion": 163,
+  "specVersion": 164,
   "implVersion": 10,
   "apis": [
     [
@@ -90,7 +90,7 @@
       2
     ]
   ],
-  "transactionVersion": 7,
+  "transactionVersion": 8,
   "systemVersion": 1,
   "stateVersion": 1
 }

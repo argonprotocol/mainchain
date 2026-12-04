@@ -1,0 +1,26 @@
+{
+  "encoding": "FIPS 204/205 Pure, empty context, raw public keys and signatures",
+  "message": "512 bytes, byte i is i modulo 251",
+  "ml_dsa87": "AWS-LC 5.11.0 via aws-lc-rs 1.18.2; independently verified with libcrux-ml-dsa 0.0.12 portable",
+  "slh_dsa_sha2_256s": "OpenSSL 3.6.2 default provider randomized signing; independently verified with fips205 0.5.0",
+  "keys": "Ephemeral software signing keys were discarded. Public synthetic vectors only.",
+  "sha256": {
+    "message.hex (decoded bytes)": "d86e386278a71782a283f96aae4f4e7437471abef71136bd2811f98245488d89",
+    "ml_dsa87_public.hex (decoded bytes)": "93905fe43ce210f15a633ab2b603fdcb07ba716be538a51c7f24b466acabf91b",
+    "ml_dsa87_signature.hex (decoded bytes)": "05204cfe4995a50730ec5488e1491f858fa18c63bf5ac1a4230dc6e640c1cbb8",
+    "slh_dsa_sha2_256s_public.hex (decoded bytes)": "caf27b4d128cf157cfd32c7f142de97fd56269626fb9ab535497604c5ade8755",
+    "slh_dsa_sha2_256s_signature.hex (decoded bytes)": "caa585cc36ab7942b7696bde9872706ff1113c11e31d0e67785f7d220568703a"
+  },
+  "slh_wots_chain_steps": [
+    555,
+    480,
+    510,
+    450,
+    510,
+    480,
+    495,
+    555
+  ],
+  "slh_maximum_wots_chain_steps": 7920,
+  "slh_benchmark": "Two verifications of this exact fixture exceed maximum WOTS hash work and double the fixed verification work; not a formal wall-clock bound."
+}

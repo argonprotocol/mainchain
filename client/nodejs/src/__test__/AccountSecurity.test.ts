@@ -1,17 +1,114 @@
 import { describe, expect, it } from 'vitest';
+import { readFileSync } from 'node:fs';
 import { Metadata, TypeRegistry } from '@polkadot/types';
 import { decorateExtrinsics } from '@polkadot/types/metadata/decorate';
 import { blake2AsHex, blake2AsU8a } from '@polkadot/util-crypto';
-import { createAccountSecuritySigningPayload } from '../accountSecurity';
+import {
+  createAccountSecuritySigningPayload,
+  createCompositeAccountSecuritySigner,
+  createCompositeAccountSecuritySigningPayload,
+} from '../accountSecurity';
+import type {
+  ArgonPrimitivesAccountSecurityCompositePublic,
+  ArgonPrimitivesAccountSecurityCompositePublicKey,
+} from '@polkadot/types/lookup';
 import runtimeMetadata from '../../metadata.json';
 import runtimeVersion from '../../runtime_version.json';
 
 describe('account-security approval signatures', () => {
+  it('matches the Rust composite identity and keeps composite proofs approval-only', () => {
+    const registry = new TypeRegistry();
+    const metadata = new Metadata(registry, runtimeMetadata.result as `0x${string}`);
+    registry.setMetadata(metadata);
+    const keys = [
+      registry.createType<ArgonPrimitivesAccountSecurityCompositePublicKey>(
+        'ArgonPrimitivesAccountSecurityCompositePublicKey',
+        { Account: { Ed25519: `0x${'11'.repeat(32)}` } },
+      ),
+      registry.createType<ArgonPrimitivesAccountSecurityCompositePublicKey>(
+        'ArgonPrimitivesAccountSecurityCompositePublicKey',
+        { Account: { Sr25519: `0x${'22'.repeat(32)}` } },
+      ),
+    ];
+    const composite = createCompositeAccountSecuritySigner({ registry }, keys);
+    expect(composite.signer.kind.isComposite).toBe(true);
+    expect(composite.signer.id.toHex()).toBe(composite.signerId.toHex());
+    expect(composite.signerId.toHex()).toBe(
+      '0xf9398041bcb247d3ab67e229750b9c5e096ac8c7f4c897202113fe2876f998a6',
+    );
+    expect(
+      createCompositeAccountSecuritySigner({ registry }, [...keys].reverse()).signerId.toHex(),
+    ).not.toBe(composite.signerId.toHex());
+
+    const proof = {
+      Composite: {
+        public: composite.publicKey,
+        signatures: [
+          { Account: { Ed25519: `0x${'33'.repeat(64)}` } },
+          { Account: { Sr25519: `0x${'44'.repeat(64)}` } },
+        ],
+      },
+    };
+    const signature = registry.createType('ArgonPrimitivesAccountSecurityApprovalSignature', proof);
+    expect(signature.toU8a()[0]).toBe(5);
+    expect(
+      registry
+        .createType('ArgonPrimitivesAccountSecurityApprovalSignature', signature.toU8a())
+        .toHex(),
+    ).toBe(signature.toHex());
+    expect(() => registry.createType('ExtrinsicSignature', proof)).toThrow();
+    expect(() => createCompositeAccountSecuritySigner({ registry }, [])).toThrow('two or three');
+    expect(() => createCompositeAccountSecuritySigner({ registry }, [keys[0]])).toThrow(
+      'two or three',
+    );
+    expect(() => createCompositeAccountSecuritySigner({ registry }, [...keys, ...keys])).toThrow(
+      'two or three',
+    );
+    expect(() => createCompositeAccountSecuritySigner({ registry }, [keys[0], keys[0]])).toThrow(
+      'distinct',
+    );
+
+    const mlPublic = readFileSync(
+      new URL(
+        '../../../../primitives/src/account_security/test_vectors/ml_dsa87_public.hex',
+        import.meta.url,
+      ),
+      'utf8',
+    ).trim();
+    const slhPublic = readFileSync(
+      new URL(
+        '../../../../primitives/src/account_security/test_vectors/slh_dsa_sha2_256s_public.hex',
+        import.meta.url,
+      ),
+      'utf8',
+    ).trim();
+    const pqKeys = [
+      registry.createType<ArgonPrimitivesAccountSecurityCompositePublicKey>(
+        'ArgonPrimitivesAccountSecurityCompositePublicKey',
+        { MlDsa87: `0x${mlPublic}` },
+      ),
+      registry.createType<ArgonPrimitivesAccountSecurityCompositePublicKey>(
+        'ArgonPrimitivesAccountSecurityCompositePublicKey',
+        { SlhDsaSha2256s: `0x${slhPublic}` },
+      ),
+    ];
+    expect(createCompositeAccountSecuritySigner({ registry }, pqKeys).signerId.toHex()).toBe(
+      '0xae437fa8d8ffabbfe576df3ed0f7f963e74bb6dc88a6a6fb0e196130f9156824',
+    );
+  });
+
   it('supports P256 approvals without adding P256 transaction accounts', () => {
     const registry = new TypeRegistry();
     const metadata = new Metadata(registry, runtimeMetadata.result as `0x${string}`);
     expect(metadata.version).toBe(15);
     registry.setMetadata(metadata);
+
+    const systemVersion = metadata.asLatest.pallets
+      .find(pallet => pallet.name.eq('System'))!
+      .constants.find(constant => constant.name.eq('Version'))!;
+    const version = registry.createType('RuntimeVersion', systemVersion.value.toU8a(true));
+    expect(version.specVersion.toNumber()).toBe(runtimeVersion.specVersion);
+    expect(version.transactionVersion.toNumber()).toBe(runtimeVersion.transactionVersion);
 
     const deviceSignature = new Uint8Array(65).fill(7);
     deviceSignature[64] = 1;
@@ -88,6 +185,35 @@ describe('account-security approval signatures', () => {
     expect(blake2AsHex(signingBytes)).toBe(
       '0x5036dada2b8f6e62aa9e29224d5b7fec4d2d5c4180c5ef99242af5b8e5e65855',
     );
+
+    const composite = registry.createType<ArgonPrimitivesAccountSecurityCompositePublic>(
+      'ArgonPrimitivesAccountSecurityCompositePublic',
+      {
+        keys: [
+          { Account: { Ed25519: `0x${'11'.repeat(32)}` } },
+          { Account: { Sr25519: `0x${'22'.repeat(32)}` } },
+        ],
+      },
+    );
+    const compositeBytes = createCompositeAccountSecuritySigningPayload(api, composite, operation);
+    expect(blake2AsHex(compositeBytes)).toBe(
+      '0x5fce95e8784431da2206f2e541772ace63f62fdaadac47155fefcf6db434c022',
+    );
+
+    const longOperation = tx.accountSecurity.execute(
+      account,
+      tx.system.remark(`0x${'66'.repeat(600)}`),
+      authorization,
+      [],
+    );
+    const longPayload = createAccountSecuritySigningPayload(api, account, longOperation);
+    expect(
+      registry.createType('ExtrinsicPayload', longPayload, { version: 4 }).toU8a({ method: true })
+        .length,
+    ).toBeGreaterThan(256);
+    expect(
+      blake2AsHex(createCompositeAccountSecuritySigningPayload(api, composite, longOperation)),
+    ).toBe('0xc8f870083c9fdf7ea93040e2151a6aaeef95edf6c5acf3475b1cc48eddd9bdeb');
   });
 
   it('encodes registration and policy updates with one signer set and quorum', () => {
@@ -99,14 +225,17 @@ describe('account-security approval signatures', () => {
 
     // SCALE vectors for the single-quorum policy, including its replay authorization.
     for (const [kind, expected] of [
-      ['register', '0x40924fe06d3f5167e12fdef8f3d8b949351d17f83925a5c0a5772665b4cde01b'],
-      ['updatePolicy', '0x6fb3afb4d498fc9e9fc19153c7c646306e2269572558ab5a3f2a854bc3674ad1'],
+      ['register', '0xcca2ebebdfecd8deafb7ec90d6cac21bfe07118044cbffcf086625fc0dec2ad4'],
+      ['updatePolicy', '0x08d20ed9d2802c4ecfe896e0bada238a5588a09985d3a81cd5db5929ae1be8b7'],
     ] as const) {
       const operation = tx.accountSecurity[kind](
         account,
-        [`0x${'55'.repeat(32)}`, `0x${'66'.repeat(32)}`],
+        [
+          { id: `0x${'55'.repeat(32)}`, kind: 'Account' },
+          { id: `0x${'66'.repeat(32)}`, kind: 'P256' },
+        ],
         2,
-        `0x${'88'.repeat(32)}`,
+        { id: `0x${'88'.repeat(32)}`, kind: 'Account' },
         1_440,
         { group: account, nonce: 9, expiresAt: 100, policyHash: `0x${'44'.repeat(32)}` },
         [],
