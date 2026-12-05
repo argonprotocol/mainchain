@@ -629,6 +629,7 @@ pub mod pallet {
 			let redemption = T::LockProvider::calculate_redemption_amount(
 				satoshis,
 				fission.microgons_at_target_per_btc,
+				None,
 			)
 			.map_err(Error::<T>::from)?;
 			let liquidity =
@@ -791,6 +792,7 @@ impl<T: Config> BitcoinFissionsProvider<T::AccountId, T::Balance> for Pallet<T> 
 		account_id: &T::AccountId,
 		lock_id: BitcoinLockId,
 		satoshis: Satoshis,
+		microgons_at_target_per_btc: T::Balance,
 		max_redemption_amount: T::Balance,
 	) -> Result<T::Balance, DispatchError> {
 		let mut remaining = satoshis;
@@ -812,6 +814,7 @@ impl<T: Config> BitcoinFissionsProvider<T::AccountId, T::Balance> for Pallet<T> 
 			let redemption = T::LockProvider::calculate_redemption_amount(
 				repaid_satoshis,
 				fission.microgons_at_target_per_btc,
+				Some(microgons_at_target_per_btc),
 			)
 			.map_err(Error::<T>::from)?;
 			total_burned = total_burned.checked_add(&redemption).ok_or(Error::<T>::Overflow)?;

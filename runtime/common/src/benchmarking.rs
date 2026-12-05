@@ -164,7 +164,11 @@ where
 	fn calculate_redemption_amount(
 		satoshis: Satoshis,
 		microgons_at_target_per_btc: Balance,
+		requested_microgons_at_target_per_btc: Option<Balance>,
 	) -> Result<Balance, BitcoinFissionLockError> {
+		let microgons_at_target_per_btc = requested_microgons_at_target_per_btc
+			.unwrap_or(microgons_at_target_per_btc)
+			.min(microgons_at_target_per_btc);
 		Ok(BitcoinSecuritizationBasis { satoshis, microgons_at_target_per_btc, tick: 0 }
 			.btc_value_in_microgons())
 	}

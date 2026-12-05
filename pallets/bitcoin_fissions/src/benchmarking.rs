@@ -350,7 +350,7 @@ mod benchmarks {
 		{
 			with_storage_layer(|| {
 				<Pallet<T> as BitcoinFissionsProvider<T::AccountId, T::Balance>>::redeem_lock_satoshis(
-					&owner, 1, satoshis - 1, u128::MAX.into())
+					&owner, 1, satoshis - 1, MICROGONS_AT_TARGET_PER_BTC.into(), u128::MAX.into())
 			})?;
 		}
 		assert_eq!(FissionIdsByLockId::<T>::get(1).len(), 1);
@@ -364,7 +364,7 @@ mod benchmarks {
 		{
 			with_storage_layer(|| {
 				<Pallet<T> as BitcoinFissionsProvider<T::AccountId, T::Balance>>::redeem_lock_satoshis(
-					&owner, 1, satoshis, u128::MAX.into())
+					&owner, 1, satoshis, MICROGONS_AT_TARGET_PER_BTC.into(), u128::MAX.into())
 			})?;
 		}
 		assert!(FissionIdsByLockId::<T>::get(1).is_empty());

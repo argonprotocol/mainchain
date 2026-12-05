@@ -178,6 +178,7 @@ mod benchmarks {
 		reset_benchmark_environment::<T>();
 		let context = rollover_context::<T>(i, false)?;
 		let signatures = rollover_owner_signatures::<T>(context.lock_id, 1_000)?;
+		let rate = MicrogonsAtTargetPerBtcHistory::<T>::get().first().unwrap().1;
 		let owner = context.owner.clone();
 		whitelist_account!(owner);
 		#[extrinsic_call]
@@ -186,10 +187,45 @@ mod benchmarks {
 			context.lock_id,
 			400 + T::LockDurationBlocks::get(),
 			1_000,
+			rate,
 			u128::MAX.into(),
 			signatures,
 		);
 		assert!(LockRolloverRequestsById::<T>::contains_key(context.lock_id));
+		Ok(())
+	}
+
+	#[benchmark(pov_mode = Measured)]
+	fn request_rollover_fee_update(
+		i: Linear<1, MAX_UTXOS_PER_LOCK_BENCH>,
+	) -> Result<(), BenchmarkError> {
+		reset_benchmark_environment::<T>();
+		let context = rollover_context::<T>(i, false)?;
+		let request = rollover_request::<T>(&context, 1_000)?;
+		Pallet::<T>::cosign_rollover(
+			RawOrigin::Signed(context.operator.clone()).into(),
+			context.lock_id,
+			request.expected_transaction_id,
+		)?;
+		rollover_request::<T>(&context, 2_000)?;
+		let signatures = rollover_owner_signatures::<T>(context.lock_id, 3_000)?;
+		let rate = MicrogonsAtTargetPerBtcHistory::<T>::get().first().unwrap().1;
+		let owner = context.owner;
+		whitelist_account!(owner);
+		#[extrinsic_call]
+		request_rollover(
+			RawOrigin::Signed(owner),
+			context.lock_id,
+			400 + T::LockDurationBlocks::get(),
+			3_000,
+			rate,
+			u128::MAX.into(),
+			signatures,
+		);
+		assert_eq!(
+			LockRolloverRequestsById::<T>::get(context.lock_id).unwrap().bitcoin_network_fee,
+			3_000
+		);
 		Ok(())
 	}
 
@@ -840,8 +876,11 @@ mod benchmarks {
 		let cap = benchmark_microgons_at_target_per_btc::<T>()?;
 		#[block]
 		{
-			<Pallet<T> as BitcoinFissionLockProvider<T::AccountId, <T as Config>::Balance>>::calculate_redemption_amount(satoshis, cap)
-			.map_err(|_| BenchmarkError::Stop("redemption quote unavailable"))?;
+			// Bound both current-price redemption and the extension's caller-selected price.
+			for rate in [None, Some(cap)] {
+				<Pallet<T> as BitcoinFissionLockProvider<T::AccountId, <T as Config>::Balance>>::calculate_redemption_amount(satoshis, cap, rate)
+					.map_err(|_| BenchmarkError::Stop("redemption quote unavailable"))?;
+			}
 		}
 		Ok(())
 	}
@@ -1436,6 +1475,7 @@ fn rollover_request<T: Config>(
 		context.lock_id,
 		400 + T::LockDurationBlocks::get(),
 		fee,
+		MicrogonsAtTargetPerBtcHistory::<T>::get().first().unwrap().1,
 		u128::MAX.into(),
 		rollover_owner_signatures::<T>(context.lock_id, fee)?,
 	)?;
@@ -1452,6 +1492,19 @@ where
 {
 	let context = create_unfunded_lock::<T>(21)?;
 	fund_lock_with_utxos::<T>(&context, inputs, 40_000)?;
+	let rate = benchmark_microgons_at_target_per_btc::<T>()?;
+	let price_count = T::MaxBtcPriceTickAge::get();
+	set_benchmark_mining_clock(BenchmarkMiningClock {
+		current_tick: u64::from(price_count) + 1,
+		..Default::default()
+	});
+	// Select the oldest eligible quote to measure a complete history scan and its proof.
+	let history = (0..price_count)
+		.map(|index| (u64::from(index) + 1, rate.saturating_add(index.into())))
+		.collect::<Vec<_>>();
+	MicrogonsAtTargetPerBtcHistory::<T>::put(
+		BoundedVec::<_, T::MaxBtcPriceTickAge>::try_from(history).unwrap(),
+	);
 	MinimumSatoshis::<T>::put(1);
 	let mut lock = LocksById::<T>::get(context.lock_id).unwrap();
 	let first_hold = get_rounded_up_bitcoin_day_height(400 + T::LockDurationBlocks::get()) + 144;

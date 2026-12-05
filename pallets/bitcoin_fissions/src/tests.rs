@@ -23,13 +23,14 @@ fn exact_lock_redemption_crosses_fissions_and_rolls_back_pending_repayments() {
 		assert_ok!(BitcoinFissions::create(RuntimeOrigin::signed(1), 1, 88, 1, 10, rate, None));
 		PendingLiquidRepayment::set(Some((1, 88)));
 		assert_noop!(
-			with_storage_layer(|| BitcoinFissions::redeem_lock_satoshis(&1, 1, 12, 1_200)),
+			with_storage_layer(|| BitcoinFissions::redeem_lock_satoshis(&1, 1, 12, 100, 1_200)),
 			Error::<Test>::LiquidRepaymentPending
 		);
 		PendingLiquidRepayment::set(None);
 
 		assert_eq!(
-			with_storage_layer(|| BitcoinFissions::redeem_lock_satoshis(&1, 1, 12, 1_200)).unwrap(),
+			with_storage_layer(|| BitcoinFissions::redeem_lock_satoshis(&1, 1, 12, 100, 1_200))
+				.unwrap(),
 			1_200
 		);
 		assert!(!FissionByOwnerAndId::<Test>::contains_key(1, 0));
