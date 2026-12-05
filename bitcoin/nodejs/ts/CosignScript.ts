@@ -138,11 +138,13 @@ export class CosignScript {
    * @param psbt - The PSBT to cosign.
    * @param lock - The Bitcoin lock containing the vault information.
    * @param vaultXpriv - The vault's extended private key of which the xpub was used to create the vault.
+   * @param finalize - Finalize a fully signed PSBT so it can be broadcast.
    */
   public vaultCosignPsbt(
     psbt: Transaction,
     lock: ICosignScriptLock,
     vaultXpriv: HDKey,
+    finalize = false,
   ): Transaction {
     const parentFingerprint = lock.vaultXpubSources.parentFingerprint;
     const vaultFingerprint = vaultXpriv.identifier?.slice(0, 4);
@@ -170,7 +172,7 @@ export class CosignScript {
       u8aToHex(psbt.toPSBT()),
       vaultXpriv.privateExtendedKey,
       childPath,
-      false,
+      finalize,
     );
     psbt = this.psbtFromHex(signedPsbt);
 
