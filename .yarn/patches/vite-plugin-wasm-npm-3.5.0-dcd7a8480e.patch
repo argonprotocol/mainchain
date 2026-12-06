@@ -1,0 +1,13 @@
+diff --git a/dist/wasm-helper.js b/dist/wasm-helper.js
+index 2f1e9001ec0bb1c0cb45115fc4f295917ef99b88..7edbb630077a7209b18739d647268b8d1f41c032 100644
+--- a/dist/wasm-helper.js
++++ b/dist/wasm-helper.js
+@@ -4,7 +4,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
+ exports.code = exports.id = void 0;
+ // This file is copied from
+ // https://github.com/vitejs/vite/blob/3c0a6091fe96044e9dd84fbe5db3343339a88986/packages/vite/src/node/plugins/wasm.ts
+-exports.id = "/__vite-plugin-wasm-helper";
++exports.id = "\0__vite-plugin-wasm-helper";
+ /* istanbul ignore next */
+ const wasmHelper = async (opts = {}, url) => {
+     let result;
