@@ -1,10 +1,13 @@
-import { HDKey } from '@scure/bip32';
-import { Transaction } from '@scure/btc-signer';
+import {
+  BitcoinNetwork,
+  CosignScript,
+  getBip32Version,
+  HDKey,
+  type ICosignScriptLock,
+  Transaction,
+} from '@argonprotocol/bitcoin';
 import { u8aToHex } from '@argonprotocol/mainchain';
 import { expect, test } from 'vitest';
-import { CosignScript, type ICosignScriptLock } from '../CosignScript';
-import { getBip32Version } from '../KeysHelper';
-import { BitcoinNetwork } from '../wasm/bitcoin_bindings.js';
 
 test('vault signing can finalize every input after the owner signs', () => {
   const network = BitcoinNetwork.Regtest;
