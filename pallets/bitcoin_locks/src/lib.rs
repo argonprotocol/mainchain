@@ -545,8 +545,9 @@ pub mod pallet {
 		/// Exact satoshis paid to Bitcoin miners by the owner-signed transaction.
 		#[codec(compact)]
 		pub bitcoin_network_fee: Satoshis,
-		/// Maximum ARGON microgons the Vault may burn for fee redemption at acceptance.
-		pub max_redemption_amount: T::Balance,
+		/// ARGON microgons burned when this proposal was requested. Cancellation does not undo
+		/// this repayment or restore the retired Fission allocation and liquidity.
+		pub redemption_amount: T::Balance,
 		/// Transaction spending all frozen predecessor inputs into successor output zero.
 		pub expected_transaction_id: H256Le,
 		/// Owner Bitcoin signatures in ascending predecessor `UtxoRef` order.
@@ -570,11 +571,14 @@ pub mod pallet {
 	)]
 	#[scale_info(skip_type_params(T))]
 	pub struct LockRolloverAcceptance<T: Config> {
-		/// Owner-authorized transaction and spending limit captured at acceptance.
+		/// Owner-authorized transaction and repayment completed when it was requested.
 		pub request: LockRolloverRequest<T>,
-		/// ARGON microgons burned for this version's increase above the last accepted fee.
-		pub redemption_amount: T::Balance,
-		/// Mainchain block containing repayment; the Vault must wait for finality before signing.
+		/// Highest miner fee in satoshis already repaid against these frozen inputs. May exceed
+		/// the accepted transaction's fee after a higher revision is cancelled or expires.
+		#[codec(compact)]
+		pub repaid_bitcoin_network_fee: Satoshis,
+		/// Mainchain block authorizing Bitcoin signing after collateral maturity is extended.
+		/// The Vault must wait for this block's finality before signing.
 		pub accepted_at_block_number: BlockNumberFor<T>,
 	}
 
@@ -755,14 +759,15 @@ pub mod pallet {
 			vault_id: VaultId,
 			is_flexible: bool,
 		},
-		/// An owner proposed an exact Bitcoin rollover; no backing has moved.
+		/// An owner proposed an exact Bitcoin rollover and repaid its additional miner fee.
 		BitcoinLockRolloverRequested {
 			lock_id: BitcoinLockId,
 			successor_lock_id: BitcoinLockId,
+			redemption_amount: T::Balance,
 			expected_transaction_id: H256Le,
 			expires_at_bitcoin_height: BitcoinHeight,
 		},
-		/// The Vault committed the exact-fee repayment; Bitcoin signing must wait for finality.
+		/// The Vault extended collateral maturity and authorized signing after finality.
 		BitcoinLockRolloverAccepted {
 			lock_id: BitcoinLockId,
 			successor_lock_id: BitcoinLockId,
@@ -1682,9 +1687,11 @@ pub mod pallet {
 			Ok(())
 		}
 
-		/// Propose a successor with the same keys and later claim heights. Owner signatures
-		/// authorize spending every current funding input into one successor output. Acceptance
-		/// redeems the miner fee; remaining backing stays on the predecessor until settlement.
+		/// Propose a successor with the same keys and later claim heights, repaying the additional
+		/// miner fee immediately at the owner's eligible BTC price and current redemption
+		/// multiplier. Cancellation or expiry leaves this repayment completed. Owner signatures
+		/// authorize spending every current funding input into one successor output; backing
+		/// moves only on Bitcoin confirmation.
 		#[pallet::call_index(11)]
 		#[pallet::weight(T::WeightInfo::request_rollover(owner_signatures.len() as u32))]
 		pub fn request_rollover(
@@ -1692,6 +1699,7 @@ pub mod pallet {
 			lock_id: BitcoinLockId,
 			vault_claim_height: BitcoinHeight,
 			bitcoin_network_fee: Satoshis,
+			microgons_at_target_per_btc: T::Balance,
 			max_redemption_amount: T::Balance,
 			owner_signatures: BoundedVec<BitcoinSignature, T::MaxUtxosPerLock>,
 		) -> DispatchResult {
@@ -1705,7 +1713,7 @@ pub mod pallet {
 			ensure!(!Self::is_release_pending(lock_id), Error::<T>::LockInProcessOfRelease);
 			ensure!(lock.is_funded(), Error::<T>::LockNotFunded);
 
-			let accepted = LockRolloverAcceptancesById::<T>::get(lock_id);
+			let mut accepted = LockRolloverAcceptancesById::<T>::get(lock_id);
 			let previous = accepted.as_ref();
 			let bitcoin_height = T::BitcoinBlockHeightChange::get().1;
 			let open_claim_height = vault_claim_height
@@ -1798,7 +1806,28 @@ pub mod pallet {
 					.ok_or(Error::<T>::OverflowError)?
 			};
 
-			if previous.is_none() {
+			Self::resolve_microgons_at_target_per_btc(Some(microgons_at_target_per_btc))?;
+			let repaid_fee =
+				previous.map(|entry| entry.repaid_bitcoin_network_fee).unwrap_or_default();
+			let fee_increase = bitcoin_network_fee.saturating_sub(repaid_fee);
+			let redemption_satoshis = fee_increase.min(lock.fissioned_satoshis);
+			let redemption_amount = if redemption_satoshis > 0 {
+				T::FissionsProvider::redeem_lock_satoshis(
+					&who,
+					lock_id,
+					redemption_satoshis,
+					microgons_at_target_per_btc,
+					max_redemption_amount,
+				)?
+			} else {
+				T::Balance::zero()
+			};
+			if let Some(accepted) = accepted.as_mut() {
+				accepted.repaid_bitcoin_network_fee = repaid_fee.max(bitcoin_network_fee);
+				LockRolloverAcceptancesById::<T>::insert(lock_id, accepted);
+			}
+
+			if accepted.is_none() {
 				let successor = LockedBitcoin {
 					cosigner_guarantee: Default::default(),
 					securitization_hold_expiration_bitcoin_height: None,
@@ -1845,7 +1874,7 @@ pub mod pallet {
 				LockRolloverRequest::<T> {
 					successor_lock_id,
 					bitcoin_network_fee,
-					max_redemption_amount,
+					redemption_amount,
 					expected_transaction_id: expected_transaction_id.clone(),
 					owner_signatures,
 					expires_at_bitcoin_height,
@@ -1854,14 +1883,15 @@ pub mod pallet {
 			Self::deposit_event(Event::BitcoinLockRolloverRequested {
 				lock_id,
 				successor_lock_id,
+				redemption_amount,
 				expected_transaction_id,
 				expires_at_bitcoin_height,
 			});
 			Ok(())
 		}
 
-		/// Cancel an unaccepted proposal. The successor remains a normal receive Lock so deposits
-		/// awaiting Bitcoin confirmation remain recoverable after cancellation.
+		/// Cancel an unaccepted proposal without undoing its repayment. The successor remains a
+		/// normal receive Lock so deposits awaiting confirmation remain recoverable.
 		#[pallet::call_index(12)]
 		#[pallet::weight(T::WeightInfo::cancel_rollover())]
 		pub fn cancel_rollover(origin: OriginFor<T>, lock_id: BitcoinLockId) -> DispatchResult {
@@ -1879,8 +1909,8 @@ pub mod pallet {
 			Ok(())
 		}
 
-		/// Commit the exact fee increase before any Bitcoin signature is produced. The Vault must
-		/// wait for finalized acceptance before signing, including before submitting signatures.
+		/// Extend collateral maturity before authorizing the already repaid proposal. The Vault
+		/// must wait for finalized acceptance before producing any Bitcoin signature.
 		#[pallet::call_index(13)]
 		#[pallet::weight(T::WeightInfo::cosign_rollover())]
 		pub fn cosign_rollover(
@@ -1913,29 +1943,6 @@ pub mod pallet {
 				Error::<T>::LockRolloverExpired
 			);
 
-			let previous_fee = accepted
-				.as_ref()
-				.map(|entry| entry.request.bitcoin_network_fee)
-				.unwrap_or_default();
-			let fee_increase = request
-				.bitcoin_network_fee
-				.checked_sub(previous_fee)
-				.ok_or(Error::<T>::InvalidRolloverFeeUpdate)?;
-			if accepted.is_some() {
-				ensure!(fee_increase > 0, Error::<T>::InvalidRolloverFeeUpdate);
-			}
-			let redemption_satoshis = fee_increase.min(lock.fissioned_satoshis);
-			let redemption_amount = if redemption_satoshis > 0 {
-				T::FissionsProvider::redeem_lock_satoshis(
-					&lock.owner_account,
-					lock_id,
-					redemption_satoshis,
-					request.max_redemption_amount,
-				)?
-			} else {
-				T::Balance::zero()
-			};
-
 			let successor_lock_id = request.successor_lock_id;
 			if accepted.is_none() {
 				// Commit the later collateral maturity before the Vault is allowed to sign Bitcoin.
@@ -1967,11 +1974,15 @@ pub mod pallet {
 				}
 				LocksById::<T>::insert(lock_id, lock);
 			}
+			let redemption_amount = request.redemption_amount;
+			let repaid_bitcoin_network_fee = accepted
+				.map(|entry| entry.repaid_bitcoin_network_fee)
+				.unwrap_or(request.bitcoin_network_fee);
 			LockRolloverAcceptancesById::<T>::insert(
 				lock_id,
 				LockRolloverAcceptance {
 					request,
-					redemption_amount,
+					repaid_bitcoin_network_fee,
 					accepted_at_block_number: frame_system::Pallet::<T>::block_number(),
 				},
 			);
@@ -3507,10 +3518,22 @@ impl<T: Config> BitcoinFissionLockProvider<T::AccountId, T::Balance> for Pallet<
 
 	fn calculate_redemption_amount(
 		satoshis: Satoshis,
-		microgons_at_target_per_btc: T::Balance,
+		original_microgons_at_target_per_btc: T::Balance,
+		microgons_at_target_per_btc: Option<T::Balance>,
 	) -> Result<T::Balance, BitcoinFissionLockError> {
-		let cap = BitcoinSecuritizationBasis { satoshis, microgons_at_target_per_btc, tick: 0 }
-			.btc_value_in_microgons();
+		let cap = BitcoinSecuritizationBasis {
+			satoshis,
+			microgons_at_target_per_btc: original_microgons_at_target_per_btc,
+			tick: 0,
+		}
+		.btc_value_in_microgons();
+		if let Some(microgons_at_target_per_btc) = microgons_at_target_per_btc {
+			let btc_value_in_microgons =
+				BitcoinSecuritizationBasis { satoshis, microgons_at_target_per_btc, tick: 0 }
+					.btc_value_in_microgons();
+			return Self::calculate_redemption_amount(btc_value_in_microgons, Some(cap))
+				.map_err(|_| BitcoinFissionLockError::Overflow);
+		}
 		Self::calculate_redemption_amount_from_satoshis(&satoshis, Some(cap))
 			.map_err(|_| BitcoinFissionLockError::NoBitcoinPricesAvailable)
 	}
