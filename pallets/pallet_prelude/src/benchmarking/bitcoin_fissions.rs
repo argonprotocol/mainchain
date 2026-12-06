@@ -52,6 +52,7 @@ where
 		_: BitcoinLockId,
 		_: Satoshis,
 		_: Balance,
+		_: Balance,
 	) -> Result<Balance, DispatchError> {
 		Ok(Balance::default())
 	}

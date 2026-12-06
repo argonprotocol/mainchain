@@ -51,6 +51,10 @@ pub(crate) fn check<T: Config>() -> Result<(), sp_runtime::TryRuntimeError> {
 		);
 		if let Some(previous) = LockRolloverAcceptancesById::<T>::get(lock_id) {
 			ensure!(
+				previous.repaid_bitcoin_network_fee >= request.bitcoin_network_fee,
+				"Pending rollover fee exceeds its completed repayment"
+			);
+			ensure!(
 				request.successor_lock_id == previous.request.successor_lock_id,
 				"Fee update changes the successor"
 			);
@@ -64,8 +68,8 @@ pub(crate) fn check<T: Config>() -> Result<(), sp_runtime::TryRuntimeError> {
 		let request = &accepted.request;
 		check_rollover_request::<T>(lock_id, request)?;
 		ensure!(
-			accepted.redemption_amount <= request.max_redemption_amount,
-			"Accepted rollover exceeds the owner's spending limit"
+			accepted.repaid_bitcoin_network_fee >= request.bitcoin_network_fee,
+			"Accepted rollover fee exceeds its completed repayment"
 		);
 		let predecessor = LocksById::<T>::get(lock_id).ok_or("Accepted predecessor is missing")?;
 		let satoshis = predecessor
@@ -123,6 +127,11 @@ fn check_rollover_request<T: Config>(
 	request: &LockRolloverRequest<T>,
 ) -> Result<(), sp_runtime::TryRuntimeError> {
 	let predecessor = LocksById::<T>::get(lock_id).ok_or("Rollover predecessor Lock is missing")?;
+	ensure!(
+		predecessor.fissioned_satoshis <=
+			predecessor.funded_satoshis.saturating_sub(request.bitcoin_network_fee),
+		"Rollover has not repaid enough Bitcoin for its fee"
+	);
 	let successor = LocksById::<T>::get(request.successor_lock_id)
 		.ok_or("Rollover successor Lock is missing")?;
 	ensure!(

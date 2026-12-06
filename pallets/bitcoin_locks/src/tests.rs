@@ -5326,6 +5326,7 @@ fn mixed_rate_liquid_settlement_removes_actual_bitcoin_and_covered_bitcoin() {
 				let budget =
 					<BitcoinLocks as BitcoinFissionLockProvider<u64, Balance>>::calculate_redemption_amount(
 						1, rate,
+						None,
 					)
 					.unwrap();
 				assert_ok!(with_storage_layer(|| {
@@ -5349,6 +5350,7 @@ fn mixed_rate_liquid_settlement_removes_actual_bitcoin_and_covered_bitcoin() {
 				let budget =
 					<BitcoinLocks as BitcoinFissionLockProvider<u64, Balance>>::calculate_redemption_amount(
 						30_000_000, rate,
+						None,
 					)
 					.unwrap();
 				assert_ok!(with_storage_layer(|| {
@@ -5881,23 +5883,24 @@ fn repayment_window_requires_the_hold_and_release_notice_before_bitcoin_claim() 
 }
 
 #[test]
-fn rollover_request_preserves_liquid_and_cancel_or_expiry_releases_only_the_proposal() {
+fn rollover_cancellation_and_expiry_preserve_completed_repayment() {
 	new_test_ext().execute_with(|| {
 		#[cfg(feature = "try-runtime")]
 		<BitcoinLocks as frame_support::traits::OnGenesis>::on_genesis();
 		let private_key = rollover_lock();
-		let predecessor = LocksById::<Test>::get(1).unwrap();
+		let rate = 62_000 * MICROGONS_PER_ARGON;
 		assert_ok!(BitcoinFissions::create(
 			RuntimeOrigin::signed(2),
 			1,
 			1,
 			1,
 			SATOSHIS_PER_BITCOIN / 2,
-			predecessor.cosigner_guarantee.basis.microgons_at_target_per_btc,
+			rate,
 			None
 		));
-		let predecessor = LocksById::<Test>::get(1).unwrap();
-		let fission = FissionByOwnerAndId::<Test>::get(2, 1).unwrap();
+		let initial_fission = FissionByOwnerAndId::<Test>::get(2, 1).unwrap();
+		let initial_balance = Balances::free_balance(2);
+		pallet_mint::MintedBitcoinMicrogons::<Test>::set(initial_fission.liquidity_promised);
 		let mints: Vec<_> = pallet_mint::PendingBitcoinMintsByIndex::<Test>::iter().collect();
 		let vault = DefaultVault::get();
 		let height = 24 + LockDurationBlocks::get();
@@ -5909,11 +5912,19 @@ fn rollover_request_preserves_liquid_and_cancel_or_expiry_releases_only_the_prop
 			1,
 			height,
 			1000,
+			rate,
 			1_000_000,
 			signatures
 		));
 		let request = crate::LockRolloverRequestsById::<Test>::get(1).unwrap();
+		assert_eq!(request.redemption_amount, 620_000);
 		let successor = LocksById::<Test>::get(request.successor_lock_id).unwrap();
+		let predecessor = LocksById::<Test>::get(1).unwrap();
+		let repaid_fission = FissionByOwnerAndId::<Test>::get(2, 1).unwrap();
+		assert_eq!(repaid_fission.satoshis, initial_fission.satoshis - 1000);
+		assert_eq!(repaid_fission.liquidity_promised, initial_fission.liquidity_promised - 620_000);
+		assert_eq!(repaid_fission.liquid_id, initial_fission.liquid_id);
+		assert_eq!(Balances::free_balance(2), initial_balance - 620_000);
 		assert_eq!(successor.vault_claim_height, height);
 		assert_ne!(successor.utxo_script_pubkey, predecessor.utxo_script_pubkey);
 		assert_eq!(successor.funded_satoshis, 0);
@@ -5923,7 +5934,6 @@ fn rollover_request_preserves_liquid_and_cancel_or_expiry_releases_only_the_prop
 				.allocated_securitization,
 			0
 		);
-		assert_eq!(LocksById::<Test>::get(1).unwrap().encode(), predecessor.encode());
 		assert_eq!(DefaultVault::get(), vault);
 		#[cfg(feature = "try-runtime")]
 		assert_ok!(BitcoinLocks::try_state(1));
@@ -5935,36 +5945,40 @@ fn rollover_request_preserves_liquid_and_cancel_or_expiry_releases_only_the_prop
 		assert_ok!(BitcoinLocks::cancel_rollover(RuntimeOrigin::signed(2), 1));
 		assert!(!crate::LockRolloverRequestsById::<Test>::contains_key(1));
 		assert_noop!(
-			BitcoinLocks::cosign_rollover(
-				RuntimeOrigin::signed(1),
-				1,
-				expected_transaction_id.clone()
-			),
+			BitcoinLocks::cosign_rollover(RuntimeOrigin::signed(1), 1, expected_transaction_id),
 			Error::<Test>::LockRolloverNotFound
 		);
 		assert!(WatchedUtxosById::get().contains_key(&request.successor_lock_id));
-		assert_noop!(
-			BitcoinLocks::cancel_rollover(RuntimeOrigin::signed(2), 1),
-			Error::<Test>::LockRolloverNotFound
-		);
+		assert_eq!(LocksById::<Test>::get(1).unwrap().encode(), predecessor.encode());
+		assert_eq!(FissionByOwnerAndId::<Test>::get(2, 1), Some(repaid_fission));
+		assert_eq!(Balances::free_balance(2), initial_balance - 620_000);
 
+		// A new rollover after cancellation is a separate repayment against the remaining debt.
 		let (_, signatures) = rollover_signatures(1, height + 1, 1000, private_key);
 		assert_ok!(BitcoinLocks::request_rollover(
 			RuntimeOrigin::signed(2),
 			1,
 			height + 1,
 			1000,
+			rate,
 			1_000_000,
 			signatures
 		));
 		assert_eq!(crate::LockRolloverRequestsById::<Test>::get(1).unwrap().successor_lock_id, 3);
+		let predecessor = LocksById::<Test>::get(1).unwrap();
+		let repaid_fission = FissionByOwnerAndId::<Test>::get(2, 1).unwrap();
 		BitcoinBlockHeightChange::set((24, request.expires_at_bitcoin_height));
 		BitcoinLocks::on_initialize(2);
 		assert!(!crate::LockRolloverRequestsById::<Test>::contains_key(1));
 		assert!(WatchedUtxosById::get().contains_key(&3));
 		assert_eq!(LocksById::<Test>::get(1).unwrap().encode(), predecessor.encode());
+		assert_eq!(FissionByOwnerAndId::<Test>::get(2, 1), Some(repaid_fission));
+		assert_eq!(Balances::free_balance(2), initial_balance - 1_240_000);
+		assert_eq!(
+			pallet_mint::MintedBitcoinMicrogons::<Test>::get(),
+			initial_fission.liquidity_promised - 1_240_000
+		);
 		assert_eq!(DefaultVault::get(), vault);
-		assert_eq!(FissionByOwnerAndId::<Test>::get(2, 1), Some(fission));
 		assert_eq!(
 			pallet_mint::PendingBitcoinMintsByIndex::<Test>::iter().collect::<Vec<_>>(),
 			mints
@@ -5992,6 +6006,7 @@ fn rollover_request_binds_owner_signatures_to_every_input_and_exact_output() {
 				1,
 				height,
 				1000,
+				62_000 * MICROGONS_PER_ARGON,
 				1_000_000,
 				signatures.clone()
 			),
@@ -6003,6 +6018,7 @@ fn rollover_request_binds_owner_signatures_to_every_input_and_exact_output() {
 				1,
 				height,
 				1001,
+				62_000 * MICROGONS_PER_ARGON,
 				1_000_000,
 				signatures.clone()
 			),
@@ -6014,6 +6030,7 @@ fn rollover_request_binds_owner_signatures_to_every_input_and_exact_output() {
 				1,
 				height + 1,
 				1000,
+				62_000 * MICROGONS_PER_ARGON,
 				1_000_000,
 				signatures.clone()
 			),
@@ -6025,6 +6042,7 @@ fn rollover_request_binds_owner_signatures_to_every_input_and_exact_output() {
 				1,
 				height,
 				1000,
+				62_000 * MICROGONS_PER_ARGON,
 				1_000_000,
 				vec![signatures[0].clone()].try_into().unwrap()
 			),
@@ -6037,6 +6055,7 @@ fn rollover_request_binds_owner_signatures_to_every_input_and_exact_output() {
 				1,
 				height,
 				1000,
+				62_000 * MICROGONS_PER_ARGON,
 				1_000_000,
 				reversed
 			),
@@ -6054,6 +6073,7 @@ fn rollover_request_binds_owner_signatures_to_every_input_and_exact_output() {
 				1,
 				height,
 				1000,
+				62_000 * MICROGONS_PER_ARGON,
 				1_000_000,
 				wrong_owner
 			),
@@ -6065,6 +6085,7 @@ fn rollover_request_binds_owner_signatures_to_every_input_and_exact_output() {
 			1,
 			height,
 			1000,
+			62_000 * MICROGONS_PER_ARGON,
 			1_000_000,
 			signatures
 		));
@@ -6084,6 +6105,7 @@ fn rollover_request_height_window_and_old_claim_deadline_are_enforced() {
 					1,
 					rejected,
 					1000,
+					62_000 * MICROGONS_PER_ARGON,
 					1_000_000,
 					signatures.clone()
 				),
@@ -6097,6 +6119,7 @@ fn rollover_request_height_window_and_old_claim_deadline_are_enforced() {
 				1,
 				accepted,
 				1000,
+				62_000 * MICROGONS_PER_ARGON,
 				1_000_000,
 				signatures
 			));
@@ -6110,6 +6133,7 @@ fn rollover_request_height_window_and_old_claim_deadline_are_enforced() {
 				1,
 				height,
 				1000,
+				62_000 * MICROGONS_PER_ARGON,
 				1_000_000,
 				signatures
 			),
@@ -6129,6 +6153,7 @@ fn rollover_request_freezes_inputs_and_blocks_conflicting_lock_actions() {
 			1,
 			height,
 			1000,
+			62_000 * MICROGONS_PER_ARGON,
 			1_000_000,
 			signatures.clone()
 		));
@@ -6138,6 +6163,7 @@ fn rollover_request_freezes_inputs_and_blocks_conflicting_lock_actions() {
 				1,
 				height,
 				1000,
+				62_000 * MICROGONS_PER_ARGON,
 				1_000_000,
 				signatures
 			),
@@ -6194,7 +6220,7 @@ fn rollover_request_freezes_inputs_and_blocks_conflicting_lock_actions() {
 }
 
 #[test]
-fn rollover_acceptance_redeems_the_exact_fee_and_cannot_charge_twice() {
+fn rollover_request_fixes_the_repayment_before_prices_and_vault_acceptance_change() {
 	new_test_ext().execute_with(|| {
 		#[cfg(feature = "try-runtime")]
 		<BitcoinLocks as frame_support::traits::OnGenesis>::on_genesis();
@@ -6217,17 +6243,80 @@ fn rollover_acceptance_redeems_the_exact_fee_and_cannot_charge_twice() {
 		let height = 200 + LockDurationBlocks::get();
 		let (expected_transaction_id, signatures) =
 			rollover_signatures(1, height, 1000, private_key);
+		let initial_fission = FissionByOwnerAndId::<Test>::get(2, 1).unwrap();
+		let initial_position = MockTreasuryPositionProvider::bitcoin_position(2, 1);
+		pallet_mint::MintedBitcoinMicrogons::<Test>::set(initial_fission.liquidity_promised);
+		BitcoinPriceInUsd::set(Some(FixedU128::from_u32(31_000)));
+		BitcoinLocks::on_finalize(1);
+		BitcoinPriceInUsd::set(Some(FixedU128::from_u32(62_000)));
+		let requested_rate = 31_000 * MICROGONS_PER_ARGON;
+
+		assert_noop!(
+			BitcoinLocks::request_rollover(
+				RuntimeOrigin::signed(2),
+				1,
+				height,
+				1000,
+				0,
+				620_000,
+				signatures.clone()
+			),
+			Error::<Test>::IneligibleMicrogonsAtTargetPerBtcRequested
+		);
+		assert_noop!(
+			BitcoinLocks::request_rollover(
+				RuntimeOrigin::signed(2),
+				1,
+				height,
+				1000,
+				requested_rate,
+				309_999,
+				signatures.clone()
+			),
+			FissionError::<Test>::RepaymentBudgetExceeded
+		);
+		set_argons(2, 100);
+		assert_noop!(
+			BitcoinLocks::request_rollover(
+				RuntimeOrigin::signed(2),
+				1,
+				height,
+				1000,
+				requested_rate,
+				620_000,
+				signatures.clone()
+			),
+			FissionError::<Test>::InsufficientFunds
+		);
+		set_argons(2, 1_000_000);
 		assert_ok!(BitcoinLocks::request_rollover(
 			RuntimeOrigin::signed(2),
 			1,
 			height,
 			1000,
+			requested_rate,
 			620_000,
 			signatures
 		));
-		let initial_fission = FissionByOwnerAndId::<Test>::get(2, 1).unwrap();
-		let initial_position = MockTreasuryPositionProvider::bitcoin_position(2, 1);
-		pallet_mint::MintedBitcoinMicrogons::<Test>::set(initial_fission.liquidity_promised);
+		assert_eq!(Balances::free_balance(2), 690_000);
+		assert_eq!(
+			crate::LockRolloverRequestsById::<Test>::get(1).unwrap().redemption_amount,
+			310_000
+		);
+		let repaid_fission = FissionByOwnerAndId::<Test>::get(2, 1).unwrap();
+		assert_eq!(repaid_fission.satoshis, SATOSHIS_PER_BITCOIN - 1000);
+		System::assert_has_event(
+			Event::BitcoinLockRolloverRequested {
+				lock_id: 1,
+				successor_lock_id: 2,
+				redemption_amount: 310_000,
+				expected_transaction_id: expected_transaction_id.clone(),
+				expires_at_bitcoin_height: crate::LockRolloverRequestsById::<Test>::get(1)
+					.unwrap()
+					.expires_at_bitcoin_height,
+			}
+			.into(),
+		);
 		assert_noop!(
 			BitcoinLocks::cosign_rollover(
 				RuntimeOrigin::signed(2),
@@ -6237,31 +6326,10 @@ fn rollover_acceptance_redeems_the_exact_fee_and_cannot_charge_twice() {
 			Error::<Test>::NoPermissions
 		);
 
-		// A higher current quote exceeds the owner's authorization and changes nothing.
+		// Neither the BTC quote nor the redemption multiplier at acceptance can change payment.
+		BitcoinPriceInUsd::set(Some(FixedU128::from_u32(124_000)));
 		ArgonPriceInUsd::set(Some(FixedU128::from_rational(1, 2)));
-		assert_noop!(
-			BitcoinLocks::cosign_rollover(
-				RuntimeOrigin::signed(1),
-				1,
-				expected_transaction_id.clone()
-			),
-			FissionError::<Test>::RepaymentBudgetExceeded
-		);
-		ArgonPriceInUsd::set(Some(FixedU128::one()));
-		set_argons(2, 100);
-		assert_noop!(
-			BitcoinLocks::cosign_rollover(
-				RuntimeOrigin::signed(1),
-				1,
-				expected_transaction_id.clone()
-			),
-			FissionError::<Test>::InsufficientFunds
-		);
-
-		// Price at acceptance applies, even when the request was made at a different price.
-		BitcoinPriceInUsd::set(Some(FixedU128::from_u32(31_000)));
-		set_argons(2, 1_000_000);
-		// A conflicting withdrawal rejects acceptance and rolls back the fee redemption too.
+		// A conflicting withdrawal rejects acceptance without undoing the completed repayment.
 		let old_maturity = argon_primitives::bitcoin::get_rounded_up_bitcoin_day_height(
 			LocksById::<Test>::get(1).unwrap().vault_claim_height,
 		);
@@ -6277,6 +6345,8 @@ fn rollover_acceptance_redeems_the_exact_fee_and_cannot_charge_twice() {
 			),
 			Error::<Test>::InsufficientVaultFunds
 		);
+		assert_eq!(Balances::free_balance(2), 690_000);
+		assert_eq!(FissionByOwnerAndId::<Test>::get(2, 1), Some(repaid_fission));
 		DefaultVault::mutate(|vault| vault.cancel_securitization_exits(vault.securitization));
 
 		assert_ok!(BitcoinLocks::cosign_rollover(
@@ -6285,7 +6355,7 @@ fn rollover_acceptance_redeems_the_exact_fee_and_cannot_charge_twice() {
 			expected_transaction_id.clone()
 		));
 		let acceptance = crate::LockRolloverAcceptancesById::<Test>::get(1).unwrap();
-		assert_eq!(acceptance.redemption_amount, 310_000);
+		assert_eq!(acceptance.request.redemption_amount, 310_000);
 		assert_eq!(Balances::free_balance(2), 690_000);
 		let fission = FissionByOwnerAndId::<Test>::get(2, 1).unwrap();
 		assert_eq!(fission.satoshis, SATOSHIS_PER_BITCOIN - 1000);
@@ -6345,6 +6415,59 @@ fn rollover_acceptance_redeems_the_exact_fee_and_cannot_charge_twice() {
 }
 
 #[test]
+fn rollover_repayment_preserves_each_fission_cap_and_uses_the_request_curve() {
+	new_test_ext().execute_with(|| {
+		let private_key = rollover_lock();
+		BitcoinPriceInUsd::set(Some(FixedU128::from_u32(31_000)));
+		BitcoinLocks::on_finalize(1);
+		for (id, rate) in [(1, 31_000), (2, 62_000)] {
+			assert_ok!(BitcoinFissions::create(
+				RuntimeOrigin::signed(2),
+				id,
+				id,
+				1,
+				10_000_000,
+				rate * MICROGONS_PER_ARGON,
+				None
+			));
+		}
+		BitcoinPriceInUsd::set(Some(FixedU128::from_u32(124_000)));
+		BitcoinLocks::on_finalize(2);
+		ArgonPriceInUsd::set(Some(FixedU128::from_rational(95, 100)));
+		set_argons(2, 6_000 * MICROGONS_PER_ARGON);
+		let initial_liquidity = MockTreasuryPositionProvider::fission_liquidity(2);
+		let height = 24 + LockDurationBlocks::get();
+		let (_, signatures) = rollover_signatures(1, height, 15_000_000, private_key);
+
+		assert_ok!(BitcoinLocks::request_rollover(
+			RuntimeOrigin::signed(2),
+			1,
+			height,
+			15_000_000,
+			124_000 * MICROGONS_PER_ARGON,
+			5_890 * MICROGONS_PER_ARGON,
+			signatures
+		));
+		// At R=0.95 the redemption multiplier is 0.95. Each Fission contributes a capped
+		// 3,100 ARGN basis, even though the selected BTC rate is higher than both caps.
+		assert_eq!(
+			crate::LockRolloverRequestsById::<Test>::get(1).unwrap().redemption_amount,
+			5_890 * MICROGONS_PER_ARGON
+		);
+		assert_eq!(Balances::free_balance(2), 110 * MICROGONS_PER_ARGON);
+		assert!(!FissionByOwnerAndId::<Test>::contains_key(2, 1));
+		let remaining = FissionByOwnerAndId::<Test>::get(2, 2).unwrap();
+		assert_eq!(remaining.satoshis, 5_000_000);
+		assert_eq!(remaining.liquidity_promised, 3_100 * MICROGONS_PER_ARGON);
+		assert_eq!(
+			initial_liquidity - MockTreasuryPositionProvider::fission_liquidity(2),
+			6_200 * MICROGONS_PER_ARGON
+		);
+		assert_eq!(LocksById::<Test>::get(1).unwrap().fissioned_satoshis, 5_000_000);
+	});
+}
+
+#[test]
 fn rollover_fee_revisions_reuse_the_successor_and_redeem_only_the_increase() {
 	new_test_ext().execute_with(|| {
 		#[cfg(feature = "try-runtime")]
@@ -6375,6 +6498,7 @@ fn rollover_fee_revisions_reuse_the_successor_and_redeem_only_the_increase() {
 			1,
 			height,
 			1000,
+			62_000 * MICROGONS_PER_ARGON,
 			620_000,
 			signatures
 		));
@@ -6384,34 +6508,36 @@ fn rollover_fee_revisions_reuse_the_successor_and_redeem_only_the_increase() {
 		// The same successor survives fee changes even after the initial height tolerance passes.
 		set_bitcoin_height(48);
 		let (replacement_id, signatures) = rollover_signatures(1, height, 2000, private_key);
-		assert_ok!(BitcoinLocks::request_rollover(
-			RuntimeOrigin::signed(2),
-			1,
-			height,
-			2000,
-			100,
-			signatures.clone()
-		));
-		assert_ok!(BitcoinLocks::cosign_rollover(RuntimeOrigin::signed(1), 1, first_id.clone()));
-		assert_eq!(Balances::free_balance(2), 4_380_000);
-		assert!(crate::LockRolloverRequestsById::<Test>::contains_key(1));
 		assert_noop!(
-			BitcoinLocks::cosign_rollover(RuntimeOrigin::signed(1), 1, H256Le([0; 32])),
-			Error::<Test>::RolloverTransactionMismatch
-		);
-		assert_noop!(
-			BitcoinLocks::cosign_rollover(RuntimeOrigin::signed(1), 1, replacement_id.clone()),
+			BitcoinLocks::request_rollover(
+				RuntimeOrigin::signed(2),
+				1,
+				height,
+				2000,
+				62_000 * MICROGONS_PER_ARGON,
+				100,
+				signatures.clone()
+			),
 			FissionError::<Test>::RepaymentBudgetExceeded
 		);
+		assert_ok!(BitcoinLocks::cosign_rollover(RuntimeOrigin::signed(1), 1, first_id.clone()));
+		assert_eq!(Balances::free_balance(2), 4_380_000);
+		assert!(!crate::LockRolloverRequestsById::<Test>::contains_key(1));
 
 		assert_ok!(BitcoinLocks::request_rollover(
 			RuntimeOrigin::signed(2),
 			1,
 			height,
 			2000,
+			62_000 * MICROGONS_PER_ARGON,
 			620_000,
 			signatures
 		));
+		assert_eq!(Balances::free_balance(2), 3_760_000);
+		assert_noop!(
+			BitcoinLocks::cosign_rollover(RuntimeOrigin::signed(1), 1, H256Le([0; 32])),
+			Error::<Test>::RolloverTransactionMismatch
+		);
 		assert_ok!(BitcoinLocks::cosign_rollover(
 			RuntimeOrigin::signed(1),
 			1,
@@ -6435,9 +6561,30 @@ fn rollover_fee_revisions_reuse_the_successor_and_redeem_only_the_increase() {
 			1,
 			height,
 			3000,
+			62_000 * MICROGONS_PER_ARGON,
 			620_000,
 			signatures
 		));
+		assert_ok!(BitcoinLocks::cancel_rollover(RuntimeOrigin::signed(2), 1));
+		assert_eq!(Balances::free_balance(2), 3_140_000);
+		assert_eq!(
+			crate::LockRolloverAcceptancesById::<Test>::get(1)
+				.unwrap()
+				.repaid_bitcoin_network_fee,
+			3000
+		);
+		let (_, signatures) = rollover_signatures(1, height, 3000, private_key);
+		assert_ok!(BitcoinLocks::request_rollover(
+			RuntimeOrigin::signed(2),
+			1,
+			height,
+			3000,
+			rate,
+			0,
+			signatures
+		));
+		assert_eq!(crate::LockRolloverRequestsById::<Test>::get(1).unwrap().redemption_amount, 0);
+		assert_eq!(Balances::free_balance(2), 3_140_000);
 		assert_ok!(BitcoinLocks::cancel_rollover(RuntimeOrigin::signed(2), 1));
 		let (_, signatures) = rollover_signatures(1, height, 4000, private_key);
 		assert_ok!(BitcoinLocks::request_rollover(
@@ -6445,6 +6592,7 @@ fn rollover_fee_revisions_reuse_the_successor_and_redeem_only_the_increase() {
 			1,
 			height,
 			4000,
+			62_000 * MICROGONS_PER_ARGON,
 			1_240_000,
 			signatures
 		));
@@ -6462,8 +6610,8 @@ fn rollover_fee_revisions_reuse_the_successor_and_redeem_only_the_increase() {
 			replacement_id
 		);
 		assert_eq!(crate::LockRolloverPredecessorBySuccessorId::<Test>::get(2), Some(1));
-		assert_eq!(Balances::free_balance(2), 3_760_000);
-		// An earlier signed fee version can confirm after a higher fee was accepted.
+		assert_eq!(Balances::free_balance(2), 2_520_000);
+		// A cheaper signed transaction can confirm; extra repayments remain debt reductions.
 		let mut expected_fission = FissionByOwnerAndId::<Test>::get(2, 1).unwrap();
 		expected_fission.lock_id = 2;
 		let liquidity = MockTreasuryPositionProvider::fission_liquidity(2);
@@ -6528,7 +6676,7 @@ fn rollover_fee_revisions_reuse_the_successor_and_redeem_only_the_increase() {
 		assert!(!pallet_bitcoin_utxos::UtxoRefsByLockId::<Test>::get(1).contains(&original_ref));
 		assert_eq!(OrphanedUtxosByAccount::<Test>::iter_prefix(2).count(), 10);
 		assert!(!crate::LockRolloverAcceptancesById::<Test>::contains_key(1));
-		assert_eq!(Balances::free_balance(2), 3_760_000);
+		assert_eq!(Balances::free_balance(2), 2_520_000);
 		// Replaying either side cannot charge again or penalize the predecessor.
 		assert_ok!(BitcoinUtxos::utxo_detected(2, rollover, SATOSHIS_PER_BITCOIN - 1000, 25));
 		assert_ok!(BitcoinUtxos::utxo_spent(1, Some(original_ref), 25));
@@ -6558,6 +6706,7 @@ fn rollover_only_counts_backing_against_the_utxo_limit() {
 			1,
 			height,
 			1000,
+			62_000 * MICROGONS_PER_ARGON,
 			1_000_000,
 			signatures
 		));
@@ -6664,6 +6813,7 @@ fn rollover_settlement_retains_confirmed_observations_across_failure_and_expiry(
 				1,
 				height,
 				1000,
+				62_000 * MICROGONS_PER_ARGON,
 				0,
 				signatures
 			));
@@ -6729,6 +6879,7 @@ fn rollover_acceptance_rejects_an_expired_request_before_cleanup() {
 			1,
 			height,
 			1000,
+			62_000 * MICROGONS_PER_ARGON,
 			0,
 			signatures
 		));
@@ -6759,6 +6910,7 @@ fn rollover_request_cancellation_and_expiry_preserve_independent_successor_fundi
 				1,
 				height,
 				1000,
+				62_000 * MICROGONS_PER_ARGON,
 				1_000_000,
 				signatures
 			));
@@ -6832,12 +6984,13 @@ fn rollover_request_is_cleaned_up_when_predecessor_is_spent() {
 			1,
 			height,
 			1000,
+			62_000 * MICROGONS_PER_ARGON,
 			1_000_000,
 			signatures
 		));
 
 		assert_ok!(BitcoinUtxos::utxo_spent(1, Some(original_input), 24));
-		assert_eq!(vault_before - DefaultVault::get().securitization, liability);
+		assert_eq!(vault_before - DefaultVault::get().securitization, liability - 620_000);
 		assert!(!FissionByOwnerAndId::<Test>::contains_key(2, 1));
 		assert!(!LocksById::<Test>::contains_key(1));
 		assert!(!crate::LockRolloverRequestsById::<Test>::contains_key(1));
@@ -6849,6 +7002,15 @@ fn rollover_request_is_cleaned_up_when_predecessor_is_spent() {
 fn rollover_request_rolls_back_when_successor_expiration_bucket_is_full() {
 	new_test_ext().execute_with(|| {
 		let private_key = rollover_lock();
+		assert_ok!(BitcoinFissions::create(
+			RuntimeOrigin::signed(2),
+			1,
+			1,
+			1,
+			SATOSHIS_PER_BITCOIN,
+			62_000 * MICROGONS_PER_ARGON,
+			None
+		));
 		let height = 24 + LockDurationBlocks::get();
 		let (_, signatures) = rollover_signatures(1, height, 1000, private_key);
 		LockExpirationsByBitcoinHeight::<Test>::insert(
@@ -6864,6 +7026,7 @@ fn rollover_request_rolls_back_when_successor_expiration_bucket_is_full() {
 				1,
 				height,
 				1000,
+				62_000 * MICROGONS_PER_ARGON,
 				1_000_000,
 				signatures
 			),
@@ -6889,6 +7052,7 @@ fn rollover_request_cleanup_keeps_unconfirmed_deposits_recoverable_through_the_r
 				1,
 				height,
 				1000,
+				62_000 * MICROGONS_PER_ARGON,
 				1_000_000,
 				signatures
 			));
@@ -6933,6 +7097,7 @@ fn rollover_request_expiry_processes_heights_skipped_by_the_oracle() {
 			1,
 			height,
 			1000,
+			62_000 * MICROGONS_PER_ARGON,
 			1_000_000,
 			signatures
 		));
@@ -6996,6 +7161,7 @@ fn release_request_cancels_unsigned_rollover() {
 				1,
 				height,
 				1000,
+				62_000 * MICROGONS_PER_ARGON,
 				1_000_000,
 				signatures
 			));

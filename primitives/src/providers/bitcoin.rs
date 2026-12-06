@@ -306,13 +306,15 @@ pub trait BitcoinFissionsProvider<AccountId, Balance> {
 	) -> Result<Balance, DispatchError> {
 		Err(DispatchError::Other("Liquid repayment unavailable"))
 	}
-	/// Redeem exactly this many allocated satoshis at current ordinary redemption prices.
+	/// Redeem exactly this many allocated satoshis at the caller's validated BTC price and the
+	/// current redemption multiplier, preserving each Fission's original price cap.
 	/// Burn the owner's ARGON within their signed spending limit and retire the matching debt.
 	/// The caller must propagate errors to its storage transaction, including failed burns.
 	fn redeem_lock_satoshis(
 		_account_id: &AccountId,
 		_lock_id: BitcoinLockId,
 		_satoshis: Satoshis,
+		_microgons_at_target_per_btc: Balance,
 		_max_redemption_amount: Balance,
 	) -> Result<Balance, DispatchError> {
 		Err(DispatchError::Other("Lock redemption unavailable"))
@@ -479,10 +481,13 @@ pub trait BitcoinFissionLockProvider<AccountId, Balance: Codec + MaxEncodedLen> 
 		Err(BitcoinFissionLockError::LockNotFound)
 	}
 
-	/// Current redemption quote for the requested Bitcoin allocation and its original price cap.
+	/// Redemption quote for a Bitcoin allocation, capped at its original target-normalized BTC
+	/// price. Use the caller's validated BTC price when supplied, otherwise the current price.
+	/// Both paths apply the current redemption multiplier.
 	fn calculate_redemption_amount(
 		_satoshis: Satoshis,
-		_microgons_at_target_per_btc: Balance,
+		_original_microgons_at_target_per_btc: Balance,
+		_microgons_at_target_per_btc: Option<Balance>,
 	) -> Result<Balance, BitcoinFissionLockError> {
 		Err(BitcoinFissionLockError::NoBitcoinPricesAvailable)
 	}

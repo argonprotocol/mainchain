@@ -32,6 +32,7 @@ use pallet_prelude::*;
 pub trait WeightInfo {
 	fn provider_utxo_detected() -> Weight;
 	fn request_rollover(input_count: u32) -> Weight;
+	fn request_rollover_fee_update(input_count: u32) -> Weight;
 	fn cosign_rollover() -> Weight;
 	fn cancel_rollover() -> Weight;
 	fn rollover_settlement() -> Weight;
@@ -136,8 +137,13 @@ where
 {
 	fn request_rollover(input_count: u32) -> Weight {
 		Base::request_rollover(input_count)
+			.max(Base::request_rollover_fee_update(input_count))
+			.saturating_add(FissionsProviderWeight::redeem_lock_satoshis())
 			.saturating_add(UtxoTrackerWeights::<T>::watch_for_utxo())
 			.saturating_add(UtxoTrackerWeights::<T>::get_block_height_change())
+	}
+	fn request_rollover_fee_update(input_count: u32) -> Weight {
+		Self::request_rollover(input_count)
 	}
 	fn cancel_rollover() -> Weight {
 		Base::cancel_rollover()
@@ -146,7 +152,6 @@ where
 		let guarantees = T::FissionsProvider::max_fissions_per_lock().saturating_add(1);
 		Base::cosign_rollover()
 			.saturating_add(VaultProviderWeight::is_owner())
-			.saturating_add(FissionsProviderWeight::redeem_lock_satoshis())
 			.saturating_add(FissionsProviderWeight::get_lock_fission_guarantees())
 			.saturating_add(FissionsProviderWeight::extend_lock_guarantees())
 			.saturating_add(VaultProviderWeight::extend_securitization_hold(guarantees))
@@ -438,6 +443,9 @@ impl<T: Config> BitcoinUtxoEventsWeightInfo for ProviderWeightAdapter<T> {
 // For backwards compatibility and tests.
 impl WeightInfo for () {
 	fn request_rollover(_input_count: u32) -> Weight {
+		Weight::zero()
+	}
+	fn request_rollover_fee_update(_input_count: u32) -> Weight {
 		Weight::zero()
 	}
 	fn cosign_rollover() -> Weight {

@@ -288,6 +288,7 @@ impl BitcoinFissionLockProvider<u64, u128> for MockLockProvider {
 	fn calculate_redemption_amount(
 		satoshis: Satoshis,
 		_: u128,
+		_: Option<u128>,
 	) -> Result<u128, BitcoinFissionLockError> {
 		(satoshis as u128)
 			.checked_mul(RedemptionMicrogonsPerSatoshi::get())
@@ -347,6 +348,7 @@ pub fn repay_fission(
 		let amount = MockLockProvider::calculate_redemption_amount(
 			satoshis,
 			fission.microgons_at_target_per_btc,
+			None,
 		)
 		.map_err(Error::<Test>::from)?;
 		let liquidity =
