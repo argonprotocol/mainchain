@@ -141,7 +141,7 @@ __metadata:
     typescript: "npm:~5.8.3"
     typescript-eslint: "npm:^8.39.1"
     vite: "npm:^7.1.12"
-    vite-plugin-wasm: "patch:vite-plugin-wasm@npm%3A3.5.0#~/.yarn/patches/vite-plugin-wasm-npm-3.5.0-dcd7a8480e.patch"
+    vite-plugin-wasm: "npm:^3.5.0"
     vitest: "npm:^5.0.0"
   dependenciesMeta:
     esbuild:
@@ -10529,21 +10529,12 @@ __metadata:
   languageName: node
   linkType: hard
 
-"vite-plugin-wasm@npm:3.5.0":
+"vite-plugin-wasm@npm:^3.5.0":
   version: 3.5.0
   resolution: "vite-plugin-wasm@npm:3.5.0"
   peerDependencies:
     vite: ^2 || ^3 || ^4 || ^5 || ^6 || ^7
   checksum: 10c0/39d77b60eb10aececd41e7592ef109fb3404ea1cc3275238eb627e8f3fca9796a4f501fdbee402e7f8c8cbc0aa87b4cae5efcf7fd7de75bbf194b733558661a1
-  languageName: node
-  linkType: hard
-
-"vite-plugin-wasm@patch:vite-plugin-wasm@npm%3A3.5.0#~/.yarn/patches/vite-plugin-wasm-npm-3.5.0-dcd7a8480e.patch":
-  version: 3.5.0
-  resolution: "vite-plugin-wasm@patch:vite-plugin-wasm@npm%3A3.5.0#~/.yarn/patches/vite-plugin-wasm-npm-3.5.0-dcd7a8480e.patch::version=3.5.0&hash=c5565d"
-  peerDependencies:
-    vite: ^2 || ^3 || ^4 || ^5 || ^6 || ^7
-  checksum: 10c0/d7d4905aa1ed105191b710417e5c52cdbf9370ee8b95128a1752ac1576e4da9f54af27eac0e00db1268f12decc61f2cf778bfa9ea1c024b8fe125cc9cd1f9ca6
   languageName: node
   linkType: hard
 
