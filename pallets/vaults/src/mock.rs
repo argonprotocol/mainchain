@@ -298,7 +298,6 @@ parameter_types! {
 	pub static VaultViewOfCosignPendingLocks: BTreeMap<VaultId,  BTreeSet<BitcoinLockId>> = BTreeMap::new();
 
 	pub const TicksPerBitcoinBlock: u64 = 10;
-	pub const ArgonTicksPerDay: u64 = 1440;
 }
 
 pub struct StaticPriceProvider;
@@ -357,7 +356,7 @@ impl pallet_bitcoin_locks::Config for Test {
 	type FeeCouponSignature = polkadot_sdk::sp_runtime::testing::TestSignature;
 	type GetBitcoinNetwork = GetBitcoinNetwork;
 	type VaultProvider = Vaults;
-	type ArgonTicksPerDay = ArgonTicksPerDay;
+	type TicksPerFrame = TicksPerFrame;
 	type MaxConcurrentlyReleasingLocks = MaxConcurrentlyReleasingLocks;
 	type LockDurationBlocks = LockDurationBlocks;
 	type RolloverHeightToleranceBlocks = ConstU64<6>;

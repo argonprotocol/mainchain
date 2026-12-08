@@ -379,7 +379,7 @@ impl pallet_bitcoin_locks::Config for Runtime {
 		Vaults,
 		benchmarking::BenchmarkBitcoinVaultProvider<Balances, AccountId, Balance>
 	);
-	type ArgonTicksPerDay = TicksPerDay;
+	type TicksPerFrame = GetTicksPerFrame;
 	type MaxConcurrentlyReleasingLocks = MaxConcurrentlyReleasingLocks;
 	type LockDurationBlocks = BitcoinLockDurationBlocks;
 	type RolloverHeightToleranceBlocks = BitcoinLockRolloverHeightToleranceBlocks;

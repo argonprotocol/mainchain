@@ -173,7 +173,7 @@ mod benchmarks {
 		Ok(())
 	}
 
-	#[benchmark(pov_mode = Measured)]
+	#[benchmark(pov_mode = Measured { MiningSlot::MiningConfig: MaxEncodedLen })]
 	fn request_rollover(i: Linear<1, MAX_UTXOS_PER_LOCK_BENCH>) -> Result<(), BenchmarkError> {
 		reset_benchmark_environment::<T>();
 		let context = rollover_context::<T>(i, false)?;
