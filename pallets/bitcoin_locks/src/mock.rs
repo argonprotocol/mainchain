@@ -128,7 +128,7 @@ parameter_types! {
 	pub static VaultViewOfCosignPendingLocks: BTreeMap<VaultId,  BTreeSet<BitcoinLockId>> = BTreeMap::new();
 	pub static VaultViewOfOrphanedUtxoCosigns: BTreeMap<VaultId,  BTreeMap<u64, u32>> = BTreeMap::new();
 	pub const TicksPerBitcoinBlock: u64 = 10;
-	pub const ArgonTicksPerDay: u64 = 1440;
+	pub static TicksPerFrame: Tick = 1440;
 	pub static CurrentTick: Tick = 1;
 	pub static DidStartNewFrame: bool = true;
 	pub static UseRealBitcoinVerifier: bool = false;
@@ -724,7 +724,7 @@ impl pallet_bitcoin_locks::Config for Test {
 	type FeeCouponSignature = polkadot_sdk::sp_runtime::testing::TestSignature;
 	type GetBitcoinNetwork = GetBitcoinNetwork;
 	type VaultProvider = StaticVaultProvider;
-	type ArgonTicksPerDay = ArgonTicksPerDay;
+	type TicksPerFrame = TicksPerFrame;
 	type MaxConcurrentlyReleasingLocks = MaxConcurrentlyReleasingLocks;
 	type LockDurationBlocks = LockDurationBlocks;
 	type RolloverHeightToleranceBlocks = ConstU64<6>;
@@ -781,6 +781,7 @@ impl pallet_mint::Config for Test {
 
 // Build genesis storage according to the mock runtime.
 pub fn new_test_ext() -> TestState {
+	TicksPerFrame::set(1440);
 	FailReturnSecuritization::set(false);
 	UseRealBitcoinVerifier::set(false);
 	UseRealBitcoinUtxoTracker::set(false);

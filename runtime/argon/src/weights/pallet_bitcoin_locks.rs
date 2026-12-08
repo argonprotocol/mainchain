@@ -23,13 +23,15 @@ pub struct WeightInfo<T>(PhantomData<T>);
 impl<T: frame_system::Config> pallet_bitcoin_locks::WeightInfo for WeightInfo<T> {
 	/// Storage: `BitcoinLocks::LocksById` (r:1 w:0)
 	/// Proof: `BitcoinLocks::LocksById` (`max_values`: None, `max_size`: Some(13518), added: 15993, mode: `MaxEncodedLen`)
+	/// Storage: `MiningSlot::MiningConfig` (r:1 w:0)
+	/// Proof: `MiningSlot::MiningConfig` (`max_values`: Some(1), `max_size`: Some(24), added: 519, mode: `MaxEncodedLen`)
 	fn provider_has_repayment_window() -> Weight {
 		// Proof Size summary in bytes:
 		//  Measured:  `13325`
 		//  Estimated: `16983`
-		// Minimum execution time: 28_000_000 picoseconds.
+		// Minimum execution time: 27_000_000 picoseconds.
 		Weight::from_parts(29_000_000, 16983)
-			.saturating_add(T::DbWeight::get().reads(1))
+			.saturating_add(T::DbWeight::get().reads(2))
 		}
 	/// Storage: `BitcoinLocks::LocksById` (r:1 w:0)
 	/// Proof: `BitcoinLocks::LocksById` (`max_values`: None, `max_size`: Some(13518), added: 15993, mode: `MaxEncodedLen`)
@@ -85,7 +87,7 @@ impl<T: frame_system::Config> pallet_bitcoin_locks::WeightInfo for WeightInfo<T>
 	/// Storage: `BitcoinLocks::LockRolloverPredecessorBySuccessorId` (r:1 w:0)
 	/// Proof: `BitcoinLocks::LockRolloverPredecessorBySuccessorId` (`max_values`: None, `max_size`: Some(24), added: 2499, mode: `MaxEncodedLen`)
 	/// Storage: `BitcoinLocks::LockRolloverAcceptancesById` (r:1 w:0)
-	/// Proof: `BitcoinLocks::LockRolloverAcceptancesById` (`max_values`: None, `max_size`: Some(7710), added: 10185, mode: `MaxEncodedLen`)
+	/// Proof: `BitcoinLocks::LockRolloverAcceptancesById` (`max_values`: None, `max_size`: Some(7702), added: 10177, mode: `MaxEncodedLen`)
 	/// Storage: `BitcoinLocks::LockRolloverRequestsById` (r:1 w:0)
 	/// Proof: `BitcoinLocks::LockRolloverRequestsById` (`max_values`: None, `max_size`: Some(7690), added: 10165, mode: `MaxEncodedLen`)
 	/// Storage: `BitcoinLocks::LockReleaseRequestsById` (r:1 w:1)
@@ -94,6 +96,8 @@ impl<T: frame_system::Config> pallet_bitcoin_locks::WeightInfo for WeightInfo<T>
 	/// Proof: `BitcoinLocks::PendingPartialReleaseByLockId` (`max_values`: None, `max_size`: Some(64), added: 2539, mode: `MaxEncodedLen`)
 	/// Storage: `BitcoinLocks::MinimumSatoshis` (r:1 w:0)
 	/// Proof: `BitcoinLocks::MinimumSatoshis` (`max_values`: Some(1), `max_size`: Some(8), added: 503, mode: `MaxEncodedLen`)
+	/// Storage: `MiningSlot::MiningConfig` (r:1 w:0)
+	/// Proof: `MiningSlot::MiningConfig` (`max_values`: Some(1), `max_size`: Some(24), added: 519, mode: `MaxEncodedLen`)
 	/// Storage: `BitcoinLocks::LockReleaseCosignHeightById` (r:1 w:0)
 	/// Proof: `BitcoinLocks::LockReleaseCosignHeightById` (`max_values`: None, `max_size`: Some(29), added: 2504, mode: `MaxEncodedLen`)
 	/// Storage: `BitcoinLocks::LockCosignDueByFrame` (r:1 w:1)
@@ -102,9 +106,9 @@ impl<T: frame_system::Config> pallet_bitcoin_locks::WeightInfo for WeightInfo<T>
 		// Proof Size summary in bytes:
 		//  Measured:  `4617`
 		//  Estimated: `16983`
-		// Minimum execution time: 2_071_000_000 picoseconds.
-		Weight::from_parts(2_157_000_000, 16983)
-			.saturating_add(T::DbWeight::get().reads(9))
+		// Minimum execution time: 2_082_000_000 picoseconds.
+		Weight::from_parts(2_143_000_000, 16983)
+			.saturating_add(T::DbWeight::get().reads(10))
 			.saturating_add(T::DbWeight::get().writes(2))
 		}
 	/// Storage: `BitcoinLocks::LocksById` (r:1 w:1)
@@ -121,6 +125,8 @@ impl<T: frame_system::Config> pallet_bitcoin_locks::WeightInfo for WeightInfo<T>
 	/// Proof: `BitcoinLocks::LockRolloverRequestsById` (`max_values`: None, `max_size`: Some(7690), added: 10165, mode: `Measured`)
 	/// Storage: `BitcoinLocks::LockRolloverPredecessorBySuccessorId` (r:1 w:1)
 	/// Proof: `BitcoinLocks::LockRolloverPredecessorBySuccessorId` (`max_values`: None, `max_size`: Some(24), added: 2499, mode: `Measured`)
+	/// Storage: `MiningSlot::MiningConfig` (r:1 w:0)
+	/// Proof: `MiningSlot::MiningConfig` (`max_values`: Some(1), `max_size`: Some(24), added: 519, mode: `MaxEncodedLen`)
 	/// Storage: `BitcoinLocks::MinimumSatoshis` (r:1 w:0)
 	/// Proof: `BitcoinLocks::MinimumSatoshis` (`max_values`: Some(1), `max_size`: Some(8), added: 503, mode: `Measured`)
 	/// Storage: `BitcoinLocks::NextBitcoinLockId` (r:1 w:1)
@@ -140,11 +146,11 @@ impl<T: frame_system::Config> pallet_bitcoin_locks::WeightInfo for WeightInfo<T>
 		// Proof Size summary in bytes:
 		//  Measured:  `170007 + i * (44 +/- 0)`
 		//  Estimated: `173472 + i * (44 +/- 0)`
-		// Minimum execution time: 1_201_000_000 picoseconds.
-		Weight::from_parts(817_573_518, 173472)
-			// Standard Error: 325_434
-			.saturating_add(Weight::from_parts(249_483_645, 0).saturating_mul(i.into()))
-			.saturating_add(T::DbWeight::get().reads(12))
+		// Minimum execution time: 1_186_000_000 picoseconds.
+		Weight::from_parts(804_375_932, 173472)
+			// Standard Error: 490_632
+			.saturating_add(Weight::from_parts(254_040_640, 0).saturating_mul(i.into()))
+			.saturating_add(T::DbWeight::get().reads(13))
 			.saturating_add(T::DbWeight::get().writes(8))
 				.saturating_add(Weight::from_parts(0, 44).saturating_mul(i.into()))
 		}

@@ -3468,7 +3468,7 @@ fn can_release_a_bitcoin() {
 		// 1. We would create a psbt and output address
 		let release_script_pubkey = make_script_pubkey(&[0; 32]);
 		let ticks_per_bitcoin_block = TicksPerBitcoinBlock::get();
-		let cosign_due_ticks = LockReleaseCosignDeadlineFrames::get() * ArgonTicksPerDay::get();
+		let cosign_due_ticks = LockReleaseCosignDeadlineFrames::get() * TicksPerFrame::get();
 		// must be the right user!
 		assert_err!(
 			BitcoinLocks::request_release(
@@ -5868,8 +5868,7 @@ fn repayment_window_requires_the_hold_and_release_notice_before_bitcoin_claim() 
 			None,
 		));
 		let expiry = LocksById::<Test>::get(1).unwrap().vault_claim_height;
-		let required_ticks =
-			(30 + LockReleaseCosignDeadlineFrames::get()) * ArgonTicksPerDay::get();
+		let required_ticks = (30 + LockReleaseCosignDeadlineFrames::get()) * TicksPerFrame::get();
 		let boundary = expiry - required_ticks / TicksPerBitcoinBlock::get();
 
 		set_bitcoin_height(boundary - 1);
@@ -7200,6 +7199,83 @@ fn release_request_cancels_unsigned_rollover() {
 			} else {
 				assert!(!LocksById::<Test>::contains_key(lock_id));
 			}
+		});
+	}
+}
+
+#[test]
+fn lock_action_cutoffs_use_financial_frames_on_normal_and_accelerated_networks() {
+	// The mock allows five cosign frames: 720 Bitcoin blocks normally, five on dev.
+	for (ticks_per_frame, cosign_blocks, repayment_blocks) in [(1440, 720, 5040), (10, 5, 35)] {
+		new_test_ext().execute_with(|| {
+			TicksPerFrame::set(ticks_per_frame);
+			let private_key = rollover_lock();
+			let expiry = LocksById::<Test>::get(1).unwrap().vault_claim_height;
+
+			// A 30-frame hold must leave the full cosign window before the claim height.
+			set_bitcoin_height(expiry - repayment_blocks - 1);
+			assert!(BitcoinLocks::can_repay_before_expiry(1, 30));
+			set_bitcoin_height(expiry - repayment_blocks);
+			assert!(!BitcoinLocks::can_repay_before_expiry(1, 30));
+
+			// Neither action may start exactly at the cosign cutoff.
+			set_bitcoin_height(expiry - cosign_blocks);
+			let height = BitcoinBlockHeightChange::get().1 + LockDurationBlocks::get();
+			let (_, signatures) = rollover_signatures(1, height, 1000, private_key);
+			assert_noop!(
+				BitcoinLocks::request_rollover(
+					RuntimeOrigin::signed(2),
+					1,
+					height,
+					1000,
+					62_000 * MICROGONS_PER_ARGON,
+					1_000_000,
+					signatures
+				),
+				Error::<Test>::BitcoinReleaseInitiationDeadlinePassed
+			);
+			let release_script = make_script_pubkey(&[0; 32]);
+			assert_noop!(
+				BitcoinLocks::request_release(
+					RuntimeOrigin::signed(2),
+					1,
+					release_script.clone(),
+					SATOSHIS_PER_BITCOIN - 1000,
+					1000
+				),
+				Error::<Test>::BitcoinReleaseInitiationDeadlinePassed
+			);
+
+			// One Bitcoin block earlier, both requests must still be possible.
+			set_bitcoin_height(expiry - cosign_blocks - 1);
+			let height = BitcoinBlockHeightChange::get().1 + LockDurationBlocks::get();
+			let (expected_transaction_id, signatures) =
+				rollover_signatures(1, height, 1000, private_key);
+			assert_ok!(BitcoinLocks::request_rollover(
+				RuntimeOrigin::signed(2),
+				1,
+				height,
+				1000,
+				62_000 * MICROGONS_PER_ARGON,
+				1_000_000,
+				signatures
+			));
+			assert_eq!(
+				crate::LockRolloverRequestsById::<Test>::get(1).unwrap().expected_transaction_id,
+				expected_transaction_id
+			);
+			assert_ok!(BitcoinLocks::cancel_rollover(RuntimeOrigin::signed(2), 1));
+			assert_ok!(BitcoinLocks::request_release(
+				RuntimeOrigin::signed(2),
+				1,
+				release_script,
+				SATOSHIS_PER_BITCOIN - 1000,
+				1000
+			));
+			assert_eq!(
+				LockReleaseRequestsById::<Test>::get(1).unwrap().cosign_due_frame,
+				CurrentFrameId::get() + LockReleaseCosignDeadlineFrames::get()
+			);
 		});
 	}
 }

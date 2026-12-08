@@ -161,9 +161,9 @@ pub mod pallet {
 			Balance = Self::Balance,
 		>;
 
-		/// Argon tick per day
+		/// Actual ticks per financial frame, including accelerated networks.
 		#[pallet::constant]
-		type ArgonTicksPerDay: Get<Tick>;
+		type TicksPerFrame: Get<Tick>;
 
 		/// Maximum releasing utxos at a time
 		#[pallet::constant]
@@ -1268,13 +1268,10 @@ pub mod pallet {
 				);
 			}
 
-			// The user must request a co-sign 10 days before the vault can claim on bitcoin to give
-			// them enough time to react. At the time of claim height, the utxo is claimable on the
-			// bitcoin network, so this time frame must be "inside" the claim height
-			// NOTE: we are losing a little cosign time here since we are rounding up to 10 entire
-			// frames
-			let ticks_until_cosign_overdue = T::LockReleaseCosignDeadlineFrames::get()
-				.saturating_mul(T::ArgonTicksPerDay::get());
+			// Reserve the full cosign window before the vault can claim on Bitcoin.
+			// Frames use the configured network duration, including accelerated networks.
+			let ticks_until_cosign_overdue =
+				T::LockReleaseCosignDeadlineFrames::get().saturating_mul(T::TicksPerFrame::get());
 
 			let safe_bitcoin_blocks_remaining =
 				lock.vault_claim_height.saturating_sub(T::BitcoinBlockHeightChange::get().1);
@@ -1748,7 +1745,7 @@ pub mod pallet {
 				);
 
 				let ticks_until_cosign_overdue = T::LockReleaseCosignDeadlineFrames::get()
-					.saturating_mul(T::ArgonTicksPerDay::get());
+					.saturating_mul(T::TicksPerFrame::get());
 				let ticks_until_vault_claim = lock
 					.vault_claim_height
 					.saturating_sub(bitcoin_height)
@@ -3500,7 +3497,7 @@ impl<T: Config> BitcoinFissionLockProvider<T::AccountId, T::Balance> for Pallet<
 		let Some(height) = T::BitcoinUtxoTracker::get_confirmed_height() else { return false };
 		let required_ticks = hold_frames
 			.saturating_add(T::LockReleaseCosignDeadlineFrames::get())
-			.saturating_mul(T::ArgonTicksPerDay::get());
+			.saturating_mul(T::TicksPerFrame::get());
 		let remaining_ticks = lock
 			.vault_claim_height
 			.saturating_sub(height)
