@@ -107,6 +107,10 @@ parameter_types! {
 	pub const StabilizerPoolMaxPriceBucketsPerFrame: u32 = 24;
 	pub const StabilizerPoolMinPriceBucketCoverage: Percent = Percent::from_percent(75);
 
+	// ### pallet_account_commitments
+	pub const CommitmentMaxNoticeFrames: FrameId = 365;
+	pub const CommitmentProgramExitCirculation: Balance = 1_000_000_000_000 * MICROGONS_PER_ARGON;
+
 	// ### pallet_treasury
 	pub const MaxActiveArgonotBondLots: u32 = 1_000;
 	pub const MaxBondCollateralLots: u32 = 10;
@@ -279,8 +283,8 @@ parameter_types! {
 	///
 	/// The pallet integrity checks require this envelope to cover the contract's per-block
 	/// activity cap, including maximum-size events, encoded proof bytes, and provider weights.
-	/// 128 includes 25 worst-case Vault callbacks per activity, plus proof verification,
-	/// settlement, and pool validation, below half the available Normal extrinsic weight.
+	/// The bound includes 25 worst-case Vault callbacks per activity, full pending-transfer
+	/// cleanup, proof verification and pool validation within the Normal extrinsic weight limit.
 	pub const MaxActivitiesPerGatewayProof: u32 = 128;
 	/// Reserved byte budget for the signed extrinsic envelope, excluding its call.
 	/// This is runtime policy, not part of the Ethereum proof encoding.
@@ -571,19 +575,24 @@ mod tests {
 				);
 				assert_eq!(Balances::balance(&staker), initial_staker_balance);
 				assert_ok!(TreasuryPositions::collect(RuntimeOrigin::signed(staker.clone())));
-				assert_eq!(Balances::balance(&staker), initial_staker_balance + stake_payout);
+				// Without a commitment, Collect pays the 1% base share and returns the rest.
+				let collected_stake = stake_payout / 100;
+				let withheld_stake = stake_payout - collected_stake;
+				assert_eq!(Balances::balance(&staker), initial_staker_balance + collected_stake);
 				assert_eq!(
-					Balances::total_issuance(),
-					initial_issuance - reserved_from_circulation
+					pallet_treasury::RewardReserves::<Runtime>::get().argonot_stakes,
+					withheld_stake
 				);
+				let total_burned = reserved_from_circulation + withheld_stake;
+				assert_eq!(Balances::total_issuance(), initial_issuance - total_burned);
 				let bitcoin_issuance = pallet_mint::MintedBitcoinMicrogons::<Runtime>::get();
 				assert_eq!(
 					bitcoin_issuance,
-					initial_bitcoin_issuance - reserved_from_circulation / 2
+					initial_bitcoin_issuance - reserved_from_circulation / 2 - withheld_stake / 2
 				);
 				assert_eq!(
 					pallet_mint::BlockMintAction::<Runtime>::get().1.argon_burned,
-					reserved_from_circulation
+					total_burned
 				);
 				assert_eq!(
 					Balances::total_issuance() - 2 * bitcoin_issuance,

@@ -223,25 +223,73 @@ describe('account-security approval signatures', () => {
     const tx = decorateExtrinsics(registry, metadata.asLatest, metadata.version);
     const account = `0x${'11'.repeat(32)}`;
 
+    const signers = [
+      { id: `0x${'55'.repeat(32)}`, kind: 'Account' },
+      { id: `0x${'66'.repeat(32)}`, kind: 'P256' },
+    ];
+    const recovery = { id: `0x${'88'.repeat(32)}`, kind: 'Account' };
+    const authorization = {
+      group: account,
+      nonce: 9,
+      expiresAt: 100,
+      policyHash: `0x${'44'.repeat(32)}`,
+    };
+    const registration = tx.accountSecurity.register(
+      account,
+      signers,
+      2,
+      recovery,
+      1_440,
+      [],
+      authorization,
+      [],
+    );
+    const update = tx.accountSecurity.updatePolicy(
+      account,
+      signers,
+      2,
+      recovery,
+      1_440,
+      authorization,
+      [],
+    );
+
     // SCALE vectors for the single-quorum policy, including its replay authorization.
-    for (const [kind, expected] of [
-      ['register', '0xcca2ebebdfecd8deafb7ec90d6cac21bfe07118044cbffcf086625fc0dec2ad4'],
-      ['updatePolicy', '0x08d20ed9d2802c4ecfe896e0bada238a5588a09985d3a81cd5db5929ae1be8b7'],
-    ] as const) {
-      const operation = tx.accountSecurity[kind](
-        account,
-        [
-          { id: `0x${'55'.repeat(32)}`, kind: 'Account' },
-          { id: `0x${'66'.repeat(32)}`, kind: 'P256' },
-        ],
-        2,
-        { id: `0x${'88'.repeat(32)}`, kind: 'Account' },
-        1_440,
-        { group: account, nonce: 9, expiresAt: 100, policyHash: `0x${'44'.repeat(32)}` },
-        [],
-      );
-      expect(blake2AsHex(operation.toU8a())).toBe(expected);
-    }
+    expect(blake2AsHex(registration.toU8a())).toBe(
+      '0xe01629ad6e922ae3c7ff12f0be7918f30a00aa4b3f2e2d63a1a822da2f28861c',
+    );
+    expect(blake2AsHex(update.toU8a())).toBe(
+      '0x08d20ed9d2802c4ecfe896e0bada238a5588a09985d3a81cd5db5929ae1be8b7',
+    );
+  });
+
+  it('binds fee-wallet consent to the owner, wallet list and replay authorization', () => {
+    const registry = new TypeRegistry();
+    const metadata = new Metadata(registry, runtimeMetadata.result as `0x${string}`);
+    registry.setMetadata(metadata);
+    const tx = decorateExtrinsics(registry, metadata.asLatest, metadata.version);
+    const account = `0x${'11'.repeat(32)}`;
+    const wallet = `0x${'22'.repeat(32)}`;
+    const operation = tx.accountSecurity.linkFeeWallets(
+      account,
+      [wallet],
+      { group: account, nonce: 9, expiresAt: 100, policyHash: `0x${'44'.repeat(32)}` },
+      [{ signer: wallet, signature: { Sr25519: `0x${'55'.repeat(64)}` }, withMetadataHash: false }],
+    );
+    const api = {
+      registry,
+      genesisHash: registry.createType('Hash', `0x${'45'.repeat(32)}`),
+      runtimeVersion: registry.createType('RuntimeVersion', runtimeVersion),
+    };
+
+    const payload = createAccountSecuritySigningPayload(api, wallet, operation);
+    const decoded = registry.createType('Call', payload.method);
+    expect(decoded.method).toBe('linkFeeWallets');
+    expect(decoded.args.slice(0, 3).map(arg => arg.toHex())).toEqual(
+      operation.args.slice(0, 3).map(arg => arg.toHex()),
+    );
+    expect(decoded.args[3].toJSON()).toEqual([]);
+    expect(operation.args[3].toJSON()).toHaveLength(1);
   });
 
   it('binds cancellation to one pending update and clears proofs only from the signed copy', () => {

@@ -1,8 +1,8 @@
 use alloc::{boxed::Box, vec::Vec};
 use argon_primitives::{
 	ethereum::{LiquidRepayAuthorization, UniswapPurchase},
-	AccountId as ArgonAccountId, EthereumBlockNumber, OperationalAccountsHook, Signature,
-	TickProvider, UniswapPurchaseProvider,
+	AccountId as ArgonAccountId, EthereumBlockNumber, GatewayTransferObserver,
+	OperationalAccountsHook, Signature, TickProvider, UniswapPurchaseProvider,
 };
 use codec::DecodeAll;
 use frame_support::{
@@ -112,8 +112,9 @@ pub(crate) enum GatewayActivityApplyError {
 	Reject(DispatchError),
 }
 
+/// Applied gateway state together with conservative owner-work units for weight reclamation.
 pub(crate) type GatewayActivityApplyResult<T> =
-	Result<GatewayState<<T as Config>::Balance>, GatewayActivityApplyError>;
+	Result<(GatewayState<<T as Config>::Balance>, u32), GatewayActivityApplyError>;
 
 /// Authenticated source-block activities, independent of the proof used to establish them.
 pub(crate) struct GatewayActivityBlock<T: Config> {
@@ -122,6 +123,9 @@ pub(crate) struct GatewayActivityBlock<T: Config> {
 }
 
 pub(crate) struct GatewayActivityBlockOutcome<T: Config> {
+	/// Owner-work units for requests, reservation rows and authority/council settlements.
+	/// Each unit is conservatively charged as one maximum-size request cleanup.
+	pub transfer_cleanup_operations: u32,
 	pub latest_gateway_state: Option<GatewayState<T::Balance>>,
 	pub pause: Option<GatewaySyncPause>,
 }
@@ -133,6 +137,7 @@ impl From<DispatchError> for GatewayActivityApplyError {
 }
 
 struct GatewayActivityContext<T: Config> {
+	transfer_cleanup_operations: u32,
 	source_chain: SourceChain,
 	gateway_state: GatewayState<T::Balance>,
 }
@@ -157,11 +162,11 @@ impl<T: Config> GatewayActivityContext<T> {
 				expected_gateway_activity_nonce.saturating_add(1),
 			Error::<T>::UnexpectedGatewayActivityNonce,
 		);
-		Ok(Self { source_chain, gateway_state })
+		Ok(Self { source_chain, gateway_state, transfer_cleanup_operations: 0 })
 	}
 
-	fn applied(self) -> GatewayState<T::Balance> {
-		self.gateway_state
+	fn applied(self) -> (GatewayState<T::Balance>, u32) {
+		(self.gateway_state, self.transfer_cleanup_operations)
 	}
 
 	fn pause(&self, reason: GatewaySyncPauseReason) -> GatewayActivityApplyError {
@@ -257,10 +262,16 @@ impl<T: Config> Pallet<T> {
 		block: GatewayActivityBlock<T>,
 	) -> Result<GatewayActivityBlockOutcome<T>, DispatchError> {
 		let mut expected_nonce = starting_nonce;
-		let mut outcome = GatewayActivityBlockOutcome { latest_gateway_state: None, pause: None };
+		let mut outcome = GatewayActivityBlockOutcome {
+			transfer_cleanup_operations: 0,
+			latest_gateway_state: None,
+			pause: None,
+		};
 		for activity in block.activities {
 			match Self::apply_proved_gateway_activity(source_chain, expected_nonce, activity) {
-				Ok(state) => {
+				Ok((state, cleanup_operations)) => {
+					outcome.transfer_cleanup_operations =
+						outcome.transfer_cleanup_operations.saturating_add(cleanup_operations);
 					expected_nonce = state.gateway_activity_nonce;
 					outcome.latest_gateway_state = Some(state);
 				},
@@ -277,14 +288,18 @@ impl<T: Config> Pallet<T> {
 		}
 
 		// Expiry follows the supplied activities, using their block rather than the proof anchor.
-		if let Err(reason) =
-			Self::expire_transfer_outs_through_block(source_chain, block.block_number)
-		{
-			outcome.pause = Some(GatewaySyncPause {
-				last_good_gateway_activity_nonce: expected_nonce,
-				failed_gateway_activity_nonce: expected_nonce,
-				reason,
-			});
+		match Self::expire_transfer_outs_through_block(source_chain, block.block_number) {
+			Ok(cleanup_operations) => {
+				outcome.transfer_cleanup_operations =
+					outcome.transfer_cleanup_operations.saturating_add(cleanup_operations);
+			},
+			Err(reason) => {
+				outcome.pause = Some(GatewaySyncPause {
+					last_good_gateway_activity_nonce: expected_nonce,
+					failed_gateway_activity_nonce: expected_nonce,
+					reason,
+				});
+			},
 		}
 		Ok(outcome)
 	}
@@ -370,6 +385,11 @@ impl<T: Config> Pallet<T> {
 			}
 
 			Self::record_transfer_in(&transfer.to, transfer.asset, transfer.amount);
+			T::GatewayTransferObserver::on_transfer_in(
+				&transfer.to,
+				transfer.asset,
+				transfer.amount,
+			)?;
 			if transfer.asset == AssetKind::Argon {
 				T::OperationalAccountsHook::account_uniswap_argon_transfers_in_updated(
 					&transfer.to,
@@ -384,7 +404,7 @@ impl<T: Config> Pallet<T> {
 	}
 
 	fn apply_minting_authority_activation(
-		context: GatewayActivityContext<T>,
+		mut context: GatewayActivityContext<T>,
 		destination_signing_key: H160,
 		microgon_collateral: T::Balance,
 		micronot_collateral: T::Balance,
@@ -392,6 +412,7 @@ impl<T: Config> Pallet<T> {
 		shared_signature_count: u32,
 		relayer_argon_account_id: [u8; 32],
 	) -> GatewayActivityApplyResult<T> {
+		context.transfer_cleanup_operations = 1;
 		let relayer_argon_account_id = Self::argon_account_id(relayer_argon_account_id);
 		let mut repayment_amount = T::Balance::default();
 		let mut destination_chain = None;
@@ -506,13 +527,15 @@ impl<T: Config> Pallet<T> {
 	}
 
 	fn apply_minting_authority_deactivation(
-		context: GatewayActivityContext<T>,
+		mut context: GatewayActivityContext<T>,
 		destination_signing_key: H160,
 		microgon_collateral: T::Balance,
 		micronot_collateral: T::Balance,
 	) -> GatewayActivityApplyResult<T> {
-		Self::invalidate_all_transfer_reservations(destination_signing_key)
-			.map_err(|reason| context.pause(reason))?;
+		context.transfer_cleanup_operations =
+			Self::invalidate_all_transfer_reservations(destination_signing_key)
+				.map_err(|reason| context.pause(reason))?
+				.saturating_add(1);
 
 		let mut authority_account_id = None;
 		let mut local_microgon_collateral = T::Balance::default();
@@ -567,9 +590,10 @@ impl<T: Config> Pallet<T> {
 	}
 
 	fn apply_global_issuance_council_rotation(
-		context: GatewayActivityContext<T>,
+		mut context: GatewayActivityContext<T>,
 		council_hash: H256,
 	) -> GatewayActivityApplyResult<T> {
+		context.transfer_cleanup_operations = 1;
 		let council = GlobalIssuanceCouncilByHash::<T>::get(council_hash)
 			.ok_or_else(|| context.pause(GatewaySyncPauseReason::GlobalIssuanceCouncilNotFound))?;
 		let prunable_council_hash = Self::roll_active_global_issuance_council(
@@ -598,7 +622,7 @@ impl<T: Config> Pallet<T> {
 		expected_gateway_activity_nonce: GatewayActivityNonce,
 		decoded_activity: DecodedGatewayActivity<T>,
 	) -> GatewayActivityApplyResult<T> {
-		let context = GatewayActivityContext::new(
+		let mut context = GatewayActivityContext::new(
 			source_chain,
 			decoded_activity.gateway_state().clone(),
 			expected_gateway_activity_nonce,
@@ -701,6 +725,10 @@ impl<T: Config> Pallet<T> {
 						error,
 					});
 				}
+				if amount != T::Balance::default() {
+					T::GatewayTransferObserver::on_transfer_in(&to, AssetKind::Argon, amount)?;
+				}
+
 				Self::deposit_event(Event::TransferToArgonFromSwapSettled {
 					source_chain,
 					purchase,
@@ -788,7 +816,7 @@ impl<T: Config> Pallet<T> {
 					})
 				};
 				context.ensure_gateway_circulation_matches_local_state(finalized_transfer)?;
-				Self::finalize_transfer_out_from_gateway(
+				context.transfer_cleanup_operations = Self::finalize_transfer_out_from_gateway(
 					context.source_chain,
 					transfer_id,
 					asset,
@@ -800,8 +828,9 @@ impl<T: Config> Pallet<T> {
 			},
 			DecodedGatewayActivity::TransferOutOfArgonCanceled { transfer_id, .. } => {
 				context.ensure_gateway_circulation_matches_local_state(None)?;
-				Self::cancel_transfer_out_from_gateway(context.source_chain, transfer_id)
-					.map_err(|reason| context.pause(reason))?;
+				context.transfer_cleanup_operations =
+					Self::cancel_transfer_out_from_gateway(context.source_chain, transfer_id)
+						.map_err(|reason| context.pause(reason))?;
 				Ok(context.applied())
 			},
 		}
@@ -829,10 +858,14 @@ mod test {
 			EthereumCombinedReceiptProof, EthereumExecutionBlockProof, EthereumReceiptProofReceipt,
 			LiquidRepayAuthorization,
 		},
-		EthereumLog, EthereumReceiptLog, Signature, UniswapPurchase, MICROGONS_PER_ARGON,
+		CrosschainTransferProvider, EthereumLog, EthereumReceiptLog,
+		GatewayTransferObserverWeightInfo, Signature, UniswapPurchase, MICROGONS_PER_ARGON,
 	};
 	use polkadot_sdk::{
-		frame_support::traits::{OnFinalize, OnInitialize},
+		frame_support::{
+			dispatch::GetDispatchInfo,
+			traits::{OnFinalize, OnInitialize, UnfilteredDispatchable},
+		},
 		sp_core::{sr25519, Pair},
 		sp_io::hashing::keccak_256,
 	};
@@ -844,6 +877,100 @@ mod test {
 			Some(1),
 		),
 	];
+
+	#[test]
+	fn successful_proofs_return_unused_cleanup_weight_to_the_block() {
+		for (use_storage_proof, queued_approvals) in [
+			(false, 0),
+			(true, 0),
+			(false, 3),
+			(true, 3),
+			(false, 100),
+			(true, 100),
+			(false, 101),
+			(true, 101),
+		] {
+			new_test_ext().execute_with(|| {
+				assert_ok!(CrosschainTransfer::set_chain_config(
+					RuntimeOrigin::root(),
+					SourceChain::Ethereum,
+					chain_config()
+				));
+				if queued_approvals > 0 {
+					configure_single_member_ethereum_council(
+						account(9),
+						1,
+						1_000,
+						&council_signing_pair(1),
+					);
+					let council_hash = ActiveGlobalIssuanceCouncilByDestinationChain::<Test>::get(
+						SourceChain::Ethereum,
+					)
+					.unwrap();
+					for nonce in 1..=queued_approvals {
+						CouncilApprovalQueueByDestinationChainAndNonce::<Test>::insert(
+							SourceChain::Ethereum,
+							nonce as u64,
+							CouncilApprovalQueueEntry::<Test> {
+								approving_council_hash: council_hash,
+								target: CouncilApprovalTargetId::MintingAuthorityActivation(h160(
+									nonce as u8,
+								)),
+								target_payload_hash: H256::zero(),
+								due_frame_id: 1,
+								previous_approval_hash: H256::zero(),
+								approval_hash: H256::zero(),
+								approved_total_weight: 0,
+								signatures: Default::default(),
+							},
+						);
+					}
+					NextCouncilApprovalQueueNonceByDestinationChain::<Test>::insert(
+						SourceChain::Ethereum,
+						queued_approvals as u64,
+					);
+				}
+
+				let burn = CrosschainTransfer::burn_account(SourceChain::Ethereum);
+				assert_ok!(Balances::mint_into(&burn, 1_000));
+				let activity = argon_activity_log_with_circulation(account(2), 1, 100, 900, 0);
+				let call = if use_storage_proof {
+					crate::Call::<Test>::prove_gateway_activity_storage {
+						source_chain: SourceChain::Ethereum,
+						previous_gateway_activity_nonce: 0,
+						proof: storage_proof(1, H256::zero(), vec![activity]),
+					}
+				} else {
+					crate::Call::<Test>::prove_gateway_activity {
+						source_chain: SourceChain::Ethereum,
+						previous_gateway_activity_nonce: 0,
+						proof_batch: proof_batch(vec![activity_logs(vec![activity])]),
+					}
+				};
+
+				let info = call.get_dispatch_info();
+				let previous_block_weight = System::block_weight().total();
+				System::register_extra_weight_unchecked(info.call_weight, info.class);
+				let post = call
+					.dispatch_bypass_filter(RuntimeOrigin::signed(account(1)))
+					.expect("valid incoming proof");
+				assert_eq!(Balances::balance(&account(2)), 100);
+				assert_eq!(Balances::balance(&burn), 900);
+				assert_eq!(post.pays_fee, Pays::No);
+				let used = post.actual_weight.expect("successful proof reports its actual weight");
+				let unused_cleanup = crate::weights::pending_transfer_cleanup::<Test>(100)
+					.saturating_sub(crate::weights::pending_transfer_cleanup::<Test>(
+						queued_approvals,
+					));
+				assert_eq!(used, info.call_weight.saturating_sub(unused_cleanup));
+				assert_ok!(System::reclaim_weight(&info, &post));
+				assert_eq!(
+					System::block_weight().total(),
+					previous_block_weight.saturating_add(used)
+				);
+			});
+		}
+	}
 
 	#[test]
 	fn failed_purchase_admission_preserves_delivery_and_does_not_block_later_activity() {
@@ -919,6 +1046,13 @@ mod test {
 			);
 			assert!(RecordedPurchases::get().is_empty());
 			assert_eq!(Balances::balance(&owner), 100_000_000);
+			assert_eq!(
+				ReceivedTransfers::get(),
+				vec![
+					(owner, AssetKind::Argon, 100_000_000),
+					(account(3), AssetKind::Argon, 100_000_000),
+				]
+			);
 		});
 	}
 
@@ -963,11 +1097,25 @@ mod test {
 					20_000,
 				),
 			];
+			let proof = proof_batch(vec![activity_logs(logs)]);
+			RejectTransferIn::set(true);
+			assert_noop!(
+				CrosschainTransfer::prove_gateway_activity(
+					RuntimeOrigin::signed(account(1)),
+					SourceChain::Ethereum,
+					0,
+					proof.clone()
+				),
+				DispatchError::Other("investment accounting unavailable")
+			);
+			assert_eq!(Balances::balance(&recipient), 0);
+			assert_eq!(Balances::balance(&burn), 30_000);
+			RejectTransferIn::set(false);
 			assert_ok!(CrosschainTransfer::prove_gateway_activity(
 				RuntimeOrigin::signed(account(1)),
 				SourceChain::Ethereum,
 				0,
-				proof_batch(vec![activity_logs(logs)])
+				proof
 			));
 			assert_eq!(
 				(Balances::balance(&recipient), Ownership::balance(&recipient)),
@@ -1132,6 +1280,14 @@ mod test {
 			assert_eq!(transfers.microgons_in, 250);
 			assert_eq!(transfers.argon_transfers_in_count, 1);
 			assert_eq!(ArgonFlowUpdates::get(), vec![(recipient.clone(), 250)]);
+			assert_eq!(
+				ReceivedTransfers::get(),
+				vec![
+					(recipient.clone(), AssetKind::Argon, 1_000),
+					(recipient.clone(), AssetKind::Argon, 250),
+					(recipient.clone(), AssetKind::Argon, 500),
+				]
+			);
 			assert_eq!(
 				GatewayStateBySourceChain::<Test>::get(SourceChain::Ethereum)
 					.unwrap()
@@ -2020,7 +2176,7 @@ mod test {
 	}
 
 	#[test]
-	fn storage_expiry_uses_the_consumed_locator_block_and_refunds_only_once() {
+	fn storage_expiry_refunds_all_requests_at_the_consumed_locator_and_rejects_replay() {
 		new_test_ext().execute_with(|| {
 			configure_single_member_ethereum_council(
 				account(10),
@@ -2037,9 +2193,32 @@ mod test {
 				h160(0x71),
 				5_000
 			));
+			let other_users = (77..94).map(account).collect::<Vec<_>>();
+			for other_user in &other_users {
+				assert_ok!(Balances::mint_into(other_user, 6_000));
+				assert_ok!(CrosschainTransfer::transfer_out(
+					RuntimeOrigin::signed(other_user.clone()),
+					SourceChain::Ethereum,
+					AssetKind::Argon,
+					h160(0x72),
+					5_000,
+				));
+			}
 			let transfer_id = transfer_out_id(&user, 1);
 			let deadline =
 				TransferOutById::<Test>::get(transfer_id).unwrap().valid_until_ethereum_block;
+			let before_expiry_weight = crate::weights::gateway_transfer_cleanup_weight::<Test>(
+				SourceChain::Ethereum,
+				deadline,
+			);
+			let after_expiry_weight = crate::weights::gateway_transfer_cleanup_weight::<Test>(
+				SourceChain::Ethereum,
+				deadline + 1,
+			);
+			assert_eq!(
+				after_expiry_weight.saturating_sub(before_expiry_weight),
+				<MockGatewayTransferObserver as GatewayTransferObserverWeightInfo>::on_transfer_out_refunded().saturating_mul(18),
+			);
 			// The storage anchor is newer than this locator. It must not expire the transfer.
 			LatestExecutionBlockNumber::set(Some(deadline + 10));
 			let before_expiry = storage_proof(
@@ -2061,12 +2240,39 @@ mod test {
 				H256::repeat_byte(8),
 				vec![argon_activity_log(account(3), 2, 0)],
 			);
-			assert_ok!(CrosschainTransfer::prove_gateway_activity_storage(
+			let declared_weight = crate::weights::gateway_storage_proof_weight::<Test>(
+				SourceChain::Ethereum, &after_expiry,
+			);
+			let post = CrosschainTransfer::prove_gateway_activity_storage(
 				RuntimeOrigin::signed(account(1)),
 				SourceChain::Ethereum,
 				1,
-				after_expiry
-			));
+				after_expiry.clone()
+			).expect("valid expiry proof");
+			let unused_cleanup = crate::weights::pending_transfer_cleanup::<Test>(100)
+				.saturating_sub(crate::weights::pending_transfer_cleanup::<Test>(18));
+			assert!(unused_cleanup.ref_time() > 0);
+			assert_eq!(post.actual_weight, Some(declared_weight.saturating_sub(unused_cleanup)));
+			assert!(TransferOutById::<Test>::iter().next().is_none());
+			assert_eq!(
+				GatewayStateBySourceChain::<Test>::get(SourceChain::Ethereum)
+					.unwrap()
+					.gateway_activity_nonce,
+				2
+			);
+
+			for other_user in other_users {
+				assert_eq!(Balances::balance(&other_user), 6_000);
+			}
+			assert_noop!(
+				CrosschainTransfer::prove_gateway_activity_storage(
+					RuntimeOrigin::signed(account(1)),
+					SourceChain::Ethereum,
+					2,
+					after_expiry,
+				),
+				Error::<Test>::InvalidProof
+			);
 			assert!(!TransferOutById::<Test>::contains_key(transfer_id));
 			assert_eq!(Balances::balance(&user), 6_000);
 			assert_eq!(
@@ -2127,12 +2333,14 @@ mod test {
 				H256::zero(),
 				vec![argon_activity_log(account(3), 1, 100)],
 			);
-			assert_ok!(CrosschainTransfer::prove_gateway_activity_storage(
+			let post = CrosschainTransfer::prove_gateway_activity_storage(
 				RuntimeOrigin::signed(account(1)),
 				SourceChain::Ethereum,
 				0,
-				proof
-			));
+				proof,
+			)
+			.expect("valid proof records its business pause");
+			assert!(post.actual_weight.is_none());
 			assert_eq!(Balances::balance(&account(3)), 100);
 			assert_eq!(Balances::balance(&burn), 5_900);
 			assert_eq!(Balances::balance(&user), 1_000);
@@ -2266,7 +2474,7 @@ mod test {
 				}),
 			);
 			assert_eq!(
-				TransferTotalsByAccount::<Test>::get(&recipient),
+				CrosschainTransfer::account_transfer_totals(&recipient),
 				AccountTransferTotals {
 					microgons_in: 1_250,
 					argon_transfers_in_count: 1,
@@ -2334,6 +2542,10 @@ mod test {
 				TransferTotalsByAccount::<Test>::get(&zero_amount_recipient),
 				AccountTransferTotals::default(),
 			);
+			assert_eq!(
+				ReceivedTransfers::get(),
+				vec![(recipient.clone(), AssetKind::Argon, 1_250)]
+			);
 			assert_eq!(ArgonFlowUpdates::get(), vec![(recipient, 1_250)]);
 		});
 	}
@@ -2366,9 +2578,13 @@ mod test {
 
 			assert!(matches!(result, Ok(post_info) if post_info.pays_fee == Pays::No));
 			assert_eq!(Ownership::balance(&recipient), 777);
+			assert_eq!(
+				ReceivedTransfers::get(),
+				vec![(recipient.clone(), AssetKind::Argonot, 777)]
+			);
 			assert_eq!(Ownership::balance(&burn_account), 0);
 			assert_eq!(
-				TransferTotalsByAccount::<Test>::get(&recipient),
+				CrosschainTransfer::account_transfer_totals(&recipient),
 				AccountTransferTotals {
 					micronots_in: 777,
 					argonot_transfers_in_count: 1,

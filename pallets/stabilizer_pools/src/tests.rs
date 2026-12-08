@@ -4,7 +4,7 @@ use crate::{
 	*,
 };
 use argon_primitives::{PriceIndexUpdated, MICROGONS_PER_ARGON};
-use frame_support::{assert_noop, assert_ok, dispatch::GetDispatchInfo};
+use frame_support::{assert_noop, assert_ok, assert_storage_noop, dispatch::GetDispatchInfo};
 use rstest::rstest;
 use sp_runtime::AccountId32;
 use uniswap_v3_sdk_bigint::utils::{
@@ -1511,6 +1511,15 @@ fn finalized_proof_funds_accrual_and_dormant_collect_delivers_once() {
 			DispatchError::Unavailable
 		);
 		assert_eq!(StabilizerPoolRegistrations::<Test>::get(position), enrollment);
+
+		assert_storage_noop!({
+			let unposted = StabilizerPools::uncollected_earnings(&owner).unwrap();
+			assert!(unposted > 0);
+			let earnings = TreasuryPositions::uncollected_earnings(&owner).unwrap();
+			assert_eq!(earnings.stabilizer_pool_earnings, unposted);
+			assert_eq!(TreasuryPositions::uncollected_earnings(&owner).unwrap(), earnings);
+		});
+
 		RejectClaims::set(false);
 		assert_ok!(checkpoint_nft(position.uniswap_nft_id, &checkpoint));
 
@@ -1519,6 +1528,15 @@ fn finalized_proof_funds_accrual_and_dormant_collect_delivers_once() {
 			.collect_accrued
 			.stabilizer_pool_earnings;
 		assert!(accrued > 0);
+		assert_storage_noop!({
+			assert_eq!(StabilizerPools::uncollected_earnings(&owner).unwrap(), 0);
+			assert_eq!(
+				TreasuryPositions::uncollected_earnings(&owner)
+					.unwrap()
+					.stabilizer_pool_earnings,
+				accrued
+			);
+		});
 		let custody = TreasuryPositions::account_id();
 		assert_eq!(Balances::balance(&custody), accrued + 1);
 		let issuance = Balances::total_issuance();

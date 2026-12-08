@@ -55,24 +55,22 @@ macro_rules! call_filters {
 			fn filter(&self, c: &RuntimeCall) -> bool {
 				match self {
 					ProxyType::Any => true,
-					ProxyType::MiningBidRealPaysFee => match c {
-						RuntimeCall::MiningSlot(
-							pallet_mining_slot::Call::bid { .. } |
-							pallet_mining_slot::Call::bid_max { .. },
-						) => true,
-						RuntimeCall::Utility(pallet_utility::Call::batch { calls }) |
-						RuntimeCall::Utility(pallet_utility::Call::batch_all { calls }) |
-						RuntimeCall::Utility(pallet_utility::Call::force_batch { calls }) =>
-							calls.iter().all(|sc| {
-								matches!(
-									sc,
-									RuntimeCall::MiningSlot(
-										pallet_mining_slot::Call::bid { .. } |
-											pallet_mining_slot::Call::bid_max { .. }
-									)
+					ProxyType::MiningBidRealPaysFee => {
+						let is_bid = |call: &RuntimeCall| {
+							matches!(
+								call,
+								RuntimeCall::MiningSlot(
+									pallet_mining_slot::Call::bid { .. } |
+										pallet_mining_slot::Call::bid_max { .. }
 								)
-							}),
-						_ => false,
+							)
+						};
+						if is_bid(c) {
+							return true
+						}
+						CallStructure::<Runtime>::of(c)
+							.batch_calls()
+							.is_some_and(|calls| calls.iter().all(|call| is_bid(call.into_ref())))
 					},
 				}
 			}

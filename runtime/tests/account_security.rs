@@ -1,7 +1,7 @@
 use super::mock::{
 	account, authorized_call, council_approval, enroll, enrollment, execution_call, externalities,
-	link_accounts, register_proxy, registration, registration_call, registration_minimums,
-	set_vault_delegate, sign_call, signed, yubikey_approval,
+	link_accounts, link_fee_wallets_call, register_proxy, registration, registration_call,
+	registration_minimums, set_vault_delegate, sign_call, signed, yubikey_approval,
 };
 use crate::*;
 use argon_primitives::{
@@ -107,6 +107,75 @@ fn failed_group_hook_rolls_back_relationships_and_retains_protection() {
 }
 
 #[test]
+fn commitment_rejection_rolls_back_security_reconciliation_when_linking() {
+	use pallet_account_commitments::{CommitmentTerms, CommitmentsByDefaultAccount};
+	externalities().execute_with(|| {
+		registration_minimums(account(1));
+		enroll(5, 2, 3);
+		let terms = CommitmentTerms { notice_frames: 90, exit_circulation: 1_000_000_000 * ARGON };
+
+		assert!(!LinkedAccounts::<Runtime>::contains_key(account(6)));
+		assert!(!OperationalAccountBySubAccount::<Runtime>::contains_key(account(6)));
+		assert_ok!(AccountCommitments::set_commitment(
+			RuntimeOrigin::signed(account(6)),
+			Some(terms),
+			0,
+			0
+		));
+
+		assert_ok!(AccountCommitments::set_commitment(
+			RuntimeOrigin::signed(account(1)),
+			Some(terms),
+			0,
+			0
+		));
+
+		let register = RuntimeCall::OperationalAccounts(OperationalCall::register {
+			registration: registration(5, 1, 6),
+		});
+		let call = authorized_call(5, register.clone());
+		assert_ok!(Executive::apply_extrinsic(signed(2, call)).unwrap());
+		assert!(System::events().iter().any(|record| matches!(
+			&record.event,
+			RuntimeEvent::AccountSecurity(SecurityEvent::Executed { result: Err(error), .. })
+				if *error == pallet_account_commitments::Error::<Runtime>::AccountAlreadyCommitted.into()
+		)));
+		assert!(!LinkedAccounts::<Runtime>::contains_key(account(5)));
+		assert!(Registrations::<Runtime>::contains_key(account(5)));
+		assert!(!Registrations::<Runtime>::contains_key(account(1)));
+		assert_eq!(
+			CommitmentsByDefaultAccount::<Runtime>::get(account(6))
+				.commitment
+				.unwrap()
+				.initial,
+			terms
+		);
+
+		assert_ok!(AccountCommitments::set_commitment(
+			RuntimeOrigin::signed(account(6)),
+			None,
+			0,
+			0
+		));
+		let release_frame = MiningSlot::current_frame_id() + terms.notice_frames;
+		pallet_mining_slot::NextFrameId::<Runtime>::put(release_frame + 1);
+		let call = authorized_call(5, register);
+		assert_ok!(Executive::apply_extrinsic(signed(2, call)).unwrap());
+		assert!(LinkedAccounts::<Runtime>::contains_key(account(5)));
+		assert!(Registrations::<Runtime>::contains_key(account(1)));
+		assert!(!CommitmentsByDefaultAccount::<Runtime>::contains_key(account(6)));
+		assert_eq!(
+			AccountCommitments::reward_share(&account(6)),
+			AccountCommitments::reward_share(&account(1))
+		);
+		assert_noop!(
+			AccountCommitments::set_commitment(RuntimeOrigin::signed(account(5)), None, 0, 0),
+			pallet_account_commitments::Error::<Runtime>::NotDefaultAccount
+		);
+	});
+}
+
+#[test]
 fn group_members_cannot_be_registered_as_their_own_security_factors() {
 	externalities().execute_with(|| {
 		link_accounts(account(5), account(1), account(6));
@@ -120,18 +189,18 @@ fn group_members_cannot_be_registered_as_their_own_security_factors() {
 }
 
 #[test]
-fn vault_delegate_remains_external_without_an_inherited_funding_exception() {
+fn assigning_a_vault_delegate_does_not_claim_its_wallet() {
 	externalities().execute_with(|| {
-		set_vault_delegate(1, account(1), account(4));
+		set_vault_delegate(1, account(1), account(8));
 		enroll(1, 2, 3);
-		let transfer = RuntimeCall::Balances(pallet_balances::Call::transfer_keep_alive {
-			dest: account(4).into(),
-			value: ARGON,
-		});
-		assert_eq!(
-			Executive::apply_extrinsic(signed(1, transfer)),
-			Err(Error::ApprovalRequired.into())
-		);
+		assert_ok!(Vaults::set_delegate_account(
+			RuntimeOrigin::signed(account(1)),
+			Some(account(7))
+		));
+		assert_eq!(AccountSecurity::default_account(&account(7)), account(7));
+		let consent = sign_call(link_fee_wallets_call(1, &[7]), &[2, 7]);
+		assert_ok!(consent.dispatch(RuntimeOrigin::signed(account(1))));
+		assert_eq!(AccountSecurity::default_account(&account(7)), account(1));
 	});
 }
 
@@ -164,9 +233,9 @@ fn bitcoin_funding_trusts_only_own_and_registered_sponsor_vaults() {
 		pallet_operational_accounts::OperationalAccounts::<Runtime>::mutate(account(5), |record| {
 			record.as_mut().unwrap().upstream_account = Some(account(7));
 		});
-		set_vault_delegate(1, account(1), account(4));
-		set_vault_delegate(2, account(3), account(4));
-		set_vault_delegate(3, account(4), account(2));
+		set_vault_delegate(1, account(1), account(20));
+		set_vault_delegate(2, account(3), account(21));
+		set_vault_delegate(3, account(4), account(22));
 		enroll(1, 2, 3);
 
 		for vault_id in [1, 2, 3] {
@@ -225,6 +294,7 @@ fn self_collateral_changes_and_authority_retirement_are_not_exits() {
 fn installing_and_removing_mining_authority_requires_approval() {
 	externalities().execute_with(|| {
 		enroll(1, 2, 3);
+		assert_ok!(Balances::force_set_balance(RuntimeOrigin::root(), account(4).into(), 0));
 
 		for (operation, installed) in [
 			(
@@ -269,7 +339,7 @@ fn failed_batch_consumes_nonce_and_reports_child_error_without_partial_transfers
 			value: 1000 * ARGON,
 		});
 		let batch = RuntimeCall::Utility(pallet_utility::Call::batch_all {
-			calls: vec![transfer(), failure],
+			calls: vec![transfer().into(), failure.into()],
 		});
 		let call = authorized_call(1, batch);
 		let before = Balances::free_balance(account(4));
@@ -299,8 +369,9 @@ fn one_device_signature_covers_both_mining_setup_and_external_funding() {
 					delegate: account(5).into(),
 					proxy_type: ProxyType::MiningBidRealPaysFee,
 					delay: 0,
-				}),
-				transfer(),
+				})
+				.into(),
+				transfer().into(),
 			],
 		});
 		let call = sign_call(execution_call(1, batch), &[2]);
@@ -333,12 +404,13 @@ fn routine_crosschain_collect_requires_no_exit_approval_and_keeps_fee_refund() {
 		let before = Balances::free_balance(account(1));
 		let batch = RuntimeCall::Utility(pallet_utility::Call::batch_all {
 			calls: vec![
-				approval,
-				RuntimeCall::TreasuryPositions(pallet_treasury_positions::Call::collect {}),
+				approval.into(),
+				RuntimeCall::TreasuryPositions(pallet_treasury_positions::Call::collect {}).into(),
 			],
 		});
 		assert_ok!(Executive::apply_extrinsic(signed(1, batch)).unwrap());
-		assert_eq!(Balances::free_balance(account(1)), before + 5 * ARGON);
+		let payout = AccountCommitments::base_reward_share().mul_floor(amount);
+		assert_eq!(Balances::free_balance(account(1)), before + payout);
 	});
 }
 
@@ -368,7 +440,7 @@ fn nested_pending_multisigs_record_only_the_outer_approval_without_dispatching()
 				threshold: 2,
 				other_signatories: vec![account(2)],
 				maybe_timepoint: None,
-				call: Box::new(call),
+				call: Box::new(call.into()),
 				max_weight: Weight::zero(),
 			});
 		}
@@ -402,7 +474,7 @@ fn stale_or_revoked_proxy_proposals_cannot_charge_the_main_account_through_a_rel
 		let proxied = RuntimeCall::Proxy(pallet_proxy::Call::proxy {
 			real: account(1).into(),
 			force_proxy_type: None,
-			call: Box::new(transfer()),
+			call: Box::new(transfer().into()),
 		});
 		let stale = sign_call(execution_call(6, proxied.clone()), &[6, 20]);
 		let removal = RuntimeCall::Proxy(pallet_proxy::Call::remove_proxy {
@@ -445,7 +517,8 @@ fn detached_proofs_use_the_real_native_signing_payload_and_bind_the_genesis_hash
 		let sp_runtime::generic::Preamble::Signed(_, signature, extra) = tx.preamble else {
 			unreachable!()
 		};
-		let native = SignedPayload::new(call.clone(), extra).unwrap();
+		let native =
+			SignedPayload::new(crate::TransactionalCall::from(call.clone()), extra).unwrap();
 		native.using_encoded(|bytes| {
 			assert_eq!(bytes, payload.as_slice());
 			assert!(signature.verify(bytes, &account(5)));
@@ -470,7 +543,11 @@ fn detached_proofs_use_the_real_native_signing_payload_and_bind_the_genesis_hash
 		let (_, _, spec_version, transaction_version, ..) = &mut signing_context;
 		*spec_version = 1;
 		*transaction_version = 1;
-		let vector = SignedPayload::from_raw(vector, extensions.clone(), signing_context.clone());
+		let vector = SignedPayload::from_raw(
+			crate::TransactionalCall::from(vector),
+			extensions.clone(),
+			signing_context.clone(),
+		);
 		let composite_signer = AccountId::new([
 			0xf9, 0x39, 0x80, 0x41, 0xbc, 0xb2, 0x47, 0xd3, 0xab, 0x67, 0xe2, 0x29, 0x75, 0x0b,
 			0x9c, 0x5e, 0x09, 0x6a, 0xc8, 0xc7, 0xf4, 0xc8, 0x97, 0x20, 0x21, 0x13, 0xfe, 0x28,
@@ -508,7 +585,11 @@ fn detached_proofs_use_the_real_native_signing_payload_and_bind_the_genesis_hash
 			approvals: Default::default(),
 		});
 		assert!(long_call.encode().len() > 256);
-		let long_vector = SignedPayload::from_raw(long_call, extensions, signing_context);
+		let long_vector = SignedPayload::from_raw(
+			crate::TransactionalCall::from(long_call),
+			extensions,
+			signing_context,
+		);
 		long_vector.using_encoded(|bytes| {
 			assert_eq!(bytes.len(), 32);
 			assert_eq!(
@@ -608,4 +689,264 @@ fn transfer() -> RuntimeCall {
 		dest: account(4).into(),
 		value: ARGON,
 	})
+}
+
+#[test]
+fn fee_wallet_refills_are_internal_and_external_spends_require_group_approval() {
+	use pallet_account_commitments::{
+		Call as CommitmentCall, CommitmentTerms, CommitmentsByDefaultAccount,
+	};
+
+	externalities().execute_with(|| {
+		set_vault_delegate(1, account(1), account(4));
+		enroll(1, 2, 3);
+
+		let proxy = RuntimeCall::Proxy(pallet_proxy::Call::add_proxy {
+			delegate: account(7).into(),
+			proxy_type: ProxyType::MiningBidRealPaysFee,
+			delay: 0,
+		});
+		assert_ok!(Executive::apply_extrinsic(signed(2, authorized_call(1, proxy))).unwrap());
+		assert_eq!(AccountSecurity::default_account(&account(4)), account(4));
+		assert_eq!(AccountSecurity::default_account(&account(7)), account(7));
+		let consent = sign_call(link_fee_wallets_call(1, &[4, 7]), &[2, 4, 7]);
+		assert_ok!(consent.dispatch(RuntimeOrigin::signed(account(1))));
+		assert_eq!(AccountSecurity::default_account(&account(4)), account(1));
+		assert_eq!(AccountSecurity::default_account(&account(7)), account(1));
+
+		let commitment = RuntimeCall::AccountCommitments(CommitmentCall::set_commitment {
+			terms: Some(CommitmentTerms {
+				notice_frames: 30,
+				exit_circulation: 100_000_000 * ARGON,
+			}),
+			withdrawable_argons: 0,
+			withdrawable_argonots: 0,
+		});
+		assert_ok!(Executive::apply_extrinsic(signed(2, authorized_call(1, commitment))).unwrap());
+		let before = CommitmentsByDefaultAccount::<Runtime>::get(account(1));
+
+		for (from, to) in [(1, 4), (4, 1), (1, 7), (7, 1)] {
+			let transfer = RuntimeCall::Balances(pallet_balances::Call::transfer_keep_alive {
+				dest: account(to).into(),
+				value: ARGON,
+			});
+			assert_ok!(Executive::apply_extrinsic(signed(from, transfer)).unwrap());
+		}
+		assert_eq!(CommitmentsByDefaultAccount::<Runtime>::get(account(1)), before);
+
+		let exit = RuntimeCall::Balances(pallet_balances::Call::transfer_keep_alive {
+			dest: account(9).into(),
+			value: ARGON,
+		});
+		for wallet in [4, 7] {
+			System::set_block_consumed_resources(Weight::zero(), 0);
+			assert_eq!(
+				Executive::apply_extrinsic(signed(wallet, exit.clone())),
+				Err(Error::ApprovalRequired.into())
+			);
+			assert_ok!(Executive::apply_extrinsic(signed(
+				2,
+				authorized_call(wallet, exit.clone())
+			))
+			.unwrap());
+			System::assert_has_event(
+				pallet_account_security::Event::<Runtime>::Executed {
+					account: account(wallet),
+					nonce: NextNonce::<Runtime>::get(account(1)) - 1,
+					result: Err(
+						pallet_account_commitments::Error::<Runtime>::InsufficientNotice.into()
+					),
+				}
+				.into(),
+			);
+		}
+	});
+}
+
+#[test]
+fn role_assignment_does_not_merge_investment_and_a_failed_opt_in_leaves_it_external() {
+	use pallet_account_commitments::{
+		CommitmentTerms, CommitmentsByDefaultAccount, Error as CommitmentError,
+	};
+
+	externalities().execute_with(|| {
+		enroll(1, 2, 3);
+		assert_ok!(AccountCommitments::set_commitment(
+			RuntimeOrigin::signed(account(7)),
+			Some(CommitmentTerms { notice_frames: 30, exit_circulation: 100_000_000 * ARGON }),
+			0,
+			0
+		));
+		let original = CommitmentsByDefaultAccount::<Runtime>::get(account(7));
+		let proxy = RuntimeCall::Proxy(pallet_proxy::Call::add_proxy {
+			delegate: account(7).into(),
+			proxy_type: ProxyType::MiningBidRealPaysFee,
+			delay: 0,
+		});
+		assert_ok!(TransactionalCall::from(proxy).dispatch(RuntimeOrigin::signed(account(1))));
+		set_vault_delegate(1, account(1), account(8));
+		assert_ok!(Vaults::set_delegate_account(
+			RuntimeOrigin::signed(account(1)),
+			Some(account(7))
+		));
+		assert_eq!(AccountSecurity::default_account(&account(7)), account(7));
+		assert_eq!(CommitmentsByDefaultAccount::<Runtime>::get(account(7)), original);
+
+		let nonce = NextNonce::<Runtime>::get(account(1));
+		let consent = sign_call(link_fee_wallets_call(1, &[7]), &[2, 7]);
+		assert_noop!(
+			consent.dispatch(RuntimeOrigin::signed(account(1))),
+			CommitmentError::<Runtime>::AccountAlreadyCommitted
+		);
+		assert_eq!(NextNonce::<Runtime>::get(account(1)), nonce);
+		assert_eq!(AccountSecurity::default_account(&account(7)), account(7));
+		assert_eq!(CommitmentsByDefaultAccount::<Runtime>::get(account(7)), original);
+	});
+}
+
+#[test]
+fn fee_wallets_can_leave_only_after_returning_their_funds_and_last_role_is_removed() {
+	use pallet_account_commitments::{CommitmentTerms, Error as CommitmentError};
+
+	externalities().execute_with(|| {
+		let owner = account(1);
+		let fee_wallet = account(7);
+		set_vault_delegate(1, owner.clone(), fee_wallet.clone());
+		let add = RuntimeCall::Proxy(pallet_proxy::Call::add_proxy {
+			delegate: fee_wallet.clone().into(),
+			proxy_type: ProxyType::MiningBidRealPaysFee,
+			delay: 0,
+		});
+		assert_ok!(TransactionalCall::from(add).dispatch(RuntimeOrigin::signed(owner.clone())));
+		let consent = sign_call(link_fee_wallets_call(1, &[7]), &[7]);
+		assert_ok!(consent.dispatch(RuntimeOrigin::signed(owner.clone())));
+		assert_ok!(AccountCommitments::set_commitment(
+			RuntimeOrigin::signed(owner.clone()),
+			Some(CommitmentTerms { notice_frames: 30, exit_circulation: 100_000_000 * ARGON }),
+			0,
+			0
+		));
+		assert_eq!(AccountSecurity::default_account(&fee_wallet), owner);
+		assert_ok!(Vaults::set_delegate_account(
+			RuntimeOrigin::signed(owner.clone()),
+			Some(account(8))
+		));
+		// Still a mining fee proxy after replacing the vault role.
+		assert_eq!(AccountSecurity::default_account(&fee_wallet), owner);
+		let remove = RuntimeCall::Proxy(pallet_proxy::Call::remove_proxy {
+			delegate: fee_wallet.clone().into(),
+			proxy_type: ProxyType::MiningBidRealPaysFee,
+			delay: 0,
+		});
+		assert_noop!(
+			TransactionalCall::from(remove.clone()).dispatch(RuntimeOrigin::signed(owner.clone())),
+			CommitmentError::<Runtime>::WalletNotEmpty
+		);
+		assert_ok!(TransactionalCall::from(RuntimeCall::Balances(
+			pallet_balances::Call::transfer_all { dest: owner.clone().into(), keep_alive: false }
+		))
+		.dispatch(RuntimeOrigin::signed(fee_wallet.clone())));
+		assert_ok!(TransactionalCall::from(remove).dispatch(RuntimeOrigin::signed(owner.clone())));
+		assert_eq!(AccountSecurity::default_account(&fee_wallet), fee_wallet);
+		assert!(!pallet_account_security::ManagedWalletOwnerByAccount::<Runtime>::contains_key(
+			account(7)
+		));
+	});
+}
+
+#[test]
+fn operational_linking_preserves_consented_service_wallets_of_new_primary_members() {
+	externalities().execute_with(|| {
+		registration_minimums(account(1));
+		enroll(5, 2, 3);
+		set_vault_delegate(1, account(1), account(4));
+		let consent = sign_call(link_fee_wallets_call(1, &[4]), &[4]);
+		assert_ok!(consent.dispatch(RuntimeOrigin::signed(account(1))));
+		let registration = RuntimeCall::OperationalAccounts(OperationalCall::register {
+			registration: registration(5, 1, 6),
+		});
+		let approved = authorized_call(5, registration);
+		assert_ok!(Executive::apply_extrinsic(signed(2, approved)).unwrap());
+		assert_eq!(AccountSecurity::default_account(&account(4)), account(1));
+		assert!(AccountSecurity::linked_accounts(&account(1)).contains(&account(4)));
+		let payment = RuntimeCall::Balances(pallet_balances::Call::transfer_keep_alive {
+			dest: account(9).into(),
+			value: ARGON,
+		});
+		assert_eq!(
+			Executive::apply_extrinsic(signed(4, payment)),
+			Err(Error::ApprovalRequired.into())
+		);
+	});
+}
+
+#[test]
+fn commitment_only_linking_preserves_consented_service_wallets() {
+	use pallet_account_commitments::{CommitmentTerms, Error as CommitmentError};
+	externalities().execute_with(|| {
+		registration_minimums(account(1));
+		assert_ok!(AccountCommitments::set_commitment(
+			RuntimeOrigin::signed(account(1)),
+			Some(CommitmentTerms { notice_frames: 30, exit_circulation: 100_000_000 * ARGON }),
+			0,
+			0
+		));
+		set_vault_delegate(1, account(5), account(4));
+		let consent = sign_call(link_fee_wallets_call(5, &[4]), &[4]);
+		assert_ok!(consent.dispatch(RuntimeOrigin::signed(account(5))));
+		let registration = RuntimeCall::OperationalAccounts(OperationalCall::register {
+			registration: registration(5, 1, 6),
+		});
+		assert_ok!(Executive::apply_extrinsic(signed(5, registration)).unwrap());
+		assert_eq!(AccountSecurity::default_account(&account(4)), account(1));
+		assert!(AccountSecurity::linked_accounts(&account(1)).contains(&account(4)));
+		let payment = RuntimeCall::Balances(pallet_balances::Call::transfer_keep_alive {
+			dest: account(9).into(),
+			value: ARGON,
+		});
+		assert_eq!(
+			Executive::apply_extrinsic(signed(4, payment)).unwrap(),
+			Err(CommitmentError::<Runtime>::InsufficientNotice.into())
+		);
+	});
+}
+
+#[test]
+fn account_groups_allow_fee_wallets_to_remove_unrelated_proxy_roles() {
+	externalities().execute_with(|| {
+		register_proxy(account(7), account(8), ProxyType::Any, 0);
+		register_proxy(account(1), account(7), ProxyType::MiningBidRealPaysFee, 0);
+		let consent = sign_call(link_fee_wallets_call(1, &[7]), &[7]);
+		assert_ok!(consent.dispatch(RuntimeOrigin::signed(account(1))));
+		enroll(1, 2, 3);
+		assert_eq!(AccountSecurity::default_account(&account(7)), account(1));
+
+		let remove = RuntimeCall::Proxy(pallet_proxy::Call::remove_proxies {});
+		assert_ok!(TransactionalCall::from(remove).dispatch(RuntimeOrigin::signed(account(7))));
+		assert!(pallet_proxy::Proxies::<Runtime>::get(account(7)).0.is_empty());
+		assert_eq!(AccountSecurity::default_account(&account(7)), account(1));
+	});
+}
+
+#[test]
+fn account_groups_do_not_initialize_when_unused_commitment_terms_are_cleared() {
+	externalities().execute_with(|| {
+		assert_ok!(AccountCommitments::set_commitment(
+			RuntimeOrigin::signed(account(1)),
+			None,
+			0,
+			0
+		));
+		let add = RuntimeCall::Proxy(pallet_proxy::Call::add_proxy {
+			delegate: account(7).into(),
+			proxy_type: ProxyType::MiningBidRealPaysFee,
+			delay: 0,
+		});
+		assert_ok!(TransactionalCall::from(add).dispatch(RuntimeOrigin::signed(account(1))));
+		assert_eq!(AccountSecurity::default_account(&account(7)), account(7));
+
+		let remove = RuntimeCall::Proxy(pallet_proxy::Call::remove_proxies {});
+		assert_ok!(TransactionalCall::from(remove).dispatch(RuntimeOrigin::signed(account(1))));
+		assert!(pallet_proxy::Proxies::<Runtime>::get(account(1)).0.is_empty());
+	});
 }

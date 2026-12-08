@@ -614,22 +614,13 @@ pub mod pallet {
 			ReleasedMinersByAccountId::<T>::take();
 
 			let has_vote_seal = Self::has_vote_seal_digest();
-			// Worst-case bookkeeping done directly in `on_initialize` before adding delegated
-			// benchmarked path weights below.
-			let previous = n.saturating_sub(T::BidRevealBlocks::get().into());
-			let count = BidBatches::<T>::decode_len(previous).unwrap_or(0) as u32;
-			let mut weight = T::WeightInfo::auction_bookkeeping(1).saturating_add(
-				if Self::live_auction_enabled() {
-					// Current-block disclosures and openings are unknown before dispatch.
-					T::WeightInfo::live_auction(T::MaxCohortSize::get())
-				} else {
-					T::WeightInfo::settle_bids(count, T::MaxCohortSize::get())
-				},
-			);
+			let mut weight = T::WeightInfo::auction_bookkeeping(1);
 			if has_vote_seal {
 				weight = weight.saturating_add(T::WeightInfo::on_finalize_record_block_author());
 			}
 			if let Some(frame_id) = Self::evaluate_newly_started_frame(has_vote_seal) {
+				// Activation waits for the reveal and settlement window to drain. Empty auction
+				// finalization is already included in the bookkeeping benchmark.
 				let cohort_size = NextCohortSize::<T>::get();
 				weight = weight
 					.saturating_add(T::WeightInfo::start_new_frame(cohort_size))
@@ -642,8 +633,19 @@ pub mod pallet {
 						>>::Weights::mining_seat_won()
 						.saturating_mul(cohort_size as u64),
 					);
-			} else if Self::should_rotate_grandpas(n) {
-				weight = weight.saturating_add(T::WeightInfo::on_finalize_grandpa_rotation());
+			} else {
+				let clearing = if Self::live_auction_enabled() {
+					// Current-block disclosures and openings are unknown before dispatch.
+					T::WeightInfo::live_auction(T::MaxCohortSize::get())
+				} else {
+					let previous = n.saturating_sub(T::BidRevealBlocks::get().into());
+					let count = BidBatches::<T>::decode_len(previous).unwrap_or(0) as u32;
+					T::WeightInfo::settle_bids(count, T::MaxCohortSize::get())
+				};
+				weight = weight.saturating_add(clearing);
+				if Self::should_rotate_grandpas(n) {
+					weight = weight.saturating_add(T::WeightInfo::on_finalize_grandpa_rotation());
+				}
 			}
 
 			if Self::range_auction_enabled() &&
@@ -1679,6 +1681,10 @@ impl<T: Config> BlockRewardAccountsProvider<T::AccountId> for Pallet<T> {
 		result
 	}
 
+	fn max_mint_rewards_accounts() -> u32 {
+		T::MaxCohortSize::get().saturating_mul(T::FramesPerMiningTerm::get())
+	}
+
 	fn get_mint_rewards_cohorts() -> Vec<(FrameId, u32)> {
 		let mut cohorts = vec![];
 		let activating_frame = Self::get_newly_started_frame();
@@ -1729,8 +1735,46 @@ impl<T: Config> BlockRewardAccountsProvider<T::AccountId> for Pallet<T> {
 	}
 }
 
+impl<T: Config> AccountCommitmentsProvider<T::AccountId, T::RuntimeCall> for Pallet<T> {
+	type Weights = crate::weights::ProviderWeightAdapter<T>;
+
+	fn ensure_principal_exit_allowed(
+		accounts: &[T::AccountId],
+	) -> Result<(), AccountCommitmentsError> {
+		ensure!(
+			!Self::has_outstanding_bids(accounts),
+			AccountCommitmentsError::OutstandingMiningBid
+		);
+		Ok(())
+	}
+}
+
 impl<T: Config> MiningSlotProvider<T::AccountId> for Pallet<T> {
 	type Weights = crate::weights::ProviderWeightAdapter<T>;
+
+	fn has_outstanding_bids(funding_accounts: &[T::AccountId]) -> bool {
+		for winner in BidsForNextSlotCohort::<T>::get() {
+			let funder = winner.external_funding_account.as_ref().unwrap_or(&winner.account_id);
+			if funding_accounts.contains(funder) {
+				return true;
+			}
+		}
+
+		// Both auction modes clear or expire each submission by the end of its reveal window.
+		// Include this block's submissions and the batch due to expire at finalization.
+		let now = frame_system::Pallet::<T>::block_number();
+		for age in 0..=T::BidRevealBlocks::get() {
+			let Some(block) = now.checked_sub(&age.into()) else { break };
+			for miner in BidBatches::<T>::get(block) {
+				if PendingBids::<T>::get(miner)
+					.is_some_and(|bid| funding_accounts.contains(&bid.funding))
+				{
+					return true;
+				}
+			}
+		}
+		false
+	}
 
 	fn has_active_rewards_account_seat(account_id: &T::AccountId) -> bool {
 		if T::OwnershipCurrency::balance_on_hold(&HoldReason::RegisterAsMiner.into(), account_id) ==

@@ -10,8 +10,9 @@ use crate::{
 	MinerNonceScoring, Registration, ScheduledCohortSizeChangeByFrame, SeatPriceStats,
 };
 use argon_primitives::{
-	block_seal::MiningRegistration, AuthorityProvider, BlockRewardAccountsProvider,
-	MiningFrameTransitionProvider, MICROGONS_PER_ARGON,
+	block_seal::MiningRegistration, AccountCommitmentsError, AccountCommitmentsProvider,
+	AuthorityProvider, BlockRewardAccountsProvider, MiningFrameTransitionProvider,
+	MiningSlotProvider, MICROGONS_PER_ARGON,
 };
 use frame_system::AccountInfo;
 use pallet_balances::{AccountData, Event as OwnershipEvent, ExtraFlags};
@@ -993,6 +994,13 @@ fn it_allows_bids_from_an_external_funding_account() {
 		System::set_block_number(1);
 
 		assert_ok!(settle_public_bid(RuntimeOrigin::signed(1), 1_000_000, 1.into(), Some(2)));
+		assert!(MiningSlots::has_outstanding_bids(&[1]));
+		assert!(!MiningSlots::has_outstanding_bids(&[2]));
+		assert_eq!(
+			MiningSlots::ensure_principal_exit_allowed(&[1]),
+			Err(AccountCommitmentsError::OutstandingMiningBid)
+		);
+		assert!(MiningSlots::ensure_principal_exit_allowed(&[2]).is_ok());
 		assert_eq!(Ownership::balance_on_hold(&HoldReason::RegisterAsMiner.into(), &1), 100_000);
 		assert_eq!(Balances::free_balance(bid_pool_account_id), 1_000_000);
 		assert_eq!(Balances::free_balance(1), 4_100_000);
@@ -1054,11 +1062,16 @@ fn it_allows_bids_from_an_external_funding_account() {
 
 		// now close the bids and ensure funds go back to the right wallet
 
-		CurrentTick::set(8);
+		let until_activation = MiningSlots::frame_1_begins_tick() - CurrentTick::get();
+		CurrentTick::set(CurrentTick::get() + until_activation);
+		ElapsedTicks::set(ElapsedTicks::get() + until_activation);
 		System::set_block_number(8);
 		FrameRewardTicksRemaining::<Test>::set(1);
 		MiningSlots::on_initialize(8);
+		assert_eq!(NewlyStartedFrameId::<Test>::get(), Some(1));
 		MiningSlots::on_finalize(8);
+		assert_eq!(NextFrameId::<Test>::get(), 2);
+		assert!(!MiningSlots::has_outstanding_bids(&[1]));
 		assert_eq!(Balances::free_balance(bid_pool_account_id), 4_000_000);
 		assert_eq!(Balances::free_balance(1), 1_100_000);
 		assert_eq!(Ownership::balance_on_hold(&HoldReason::RegisterAsMiner.into(), &1), 200_000);
@@ -3257,6 +3270,8 @@ fn live_hashless_replacements_use_a_shared_funding_wallet() {
 			for miner in [2, 3] {
 				commit_funded_range(1, miner, 100 * A, 200 * A);
 			}
+			assert!(MiningSlots::has_outstanding_bids(&[9, 1]));
+			assert!(!MiningSlots::has_outstanding_bids(&[2, 3]));
 		});
 		auction_block(2, || {
 			for miner in [2, 3] {
@@ -4423,6 +4438,7 @@ fn live_losing_openings_disclose_and_reprice_in_the_reveal_block() {
 			assert_eq!(paid(1), None);
 			assert_eq!(paid(2), Some(20 * A));
 			assert!(crate::PendingBids::<Test>::contains_key(1));
+			assert!(MiningSlots::has_outstanding_bids(&[1]));
 
 			auction_block(2, || {
 				if reverse {
@@ -4448,6 +4464,7 @@ fn live_losing_openings_disclose_and_reprice_in_the_reveal_block() {
 			assert_eq!(paid(2), None);
 			assert_eq!(Balances::free_balance(1), 9_900 * A - CENT);
 			assert_eq!(Balances::free_balance(2), 10_000 * A);
+			assert!(!MiningSlots::has_outstanding_bids(&[2]));
 			assert_eq!(Balances::free_balance(BidPoolAccountId::get()), 100 * A + CENT);
 			assert_eq!(Ownership::balance_on_hold(&HoldReason::RegisterAsMiner.into(), &1), 100);
 			assert_eq!(Ownership::balance_on_hold(&HoldReason::RegisterAsMiner.into(), &2), 0);
@@ -4772,6 +4789,22 @@ fn live_final_deadline_disclosure_clears_after_admission_closes_before_activatio
 		FrameRewardTicksRemaining::<Test>::put(0);
 		for block in 2..=8 {
 			auction_block(block, || {
+				if block == 8 {
+					assert_eq!(NewlyStartedFrameId::<Test>::get(), Some(2));
+					assert!(crate::RevealedBids::<Test>::get().is_empty());
+					assert!(crate::PendingBids::<Test>::iter().next().is_none());
+					assert_noop!(
+						MiningSlots::bid(
+							RuntimeOrigin::signed(2),
+							20 * A,
+							2.into(),
+							None,
+							Some(2),
+							None
+						),
+						Error::<Test>::SlotNotTakingBids
+					);
+				}
 				if block == 6 {
 					assert!(crate::AuctionAdmissionClosed::<Test>::get());
 					reveal_range(1, 10 * A, 100 * A);

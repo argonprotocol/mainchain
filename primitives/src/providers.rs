@@ -14,15 +14,23 @@ use super::{
 	VotingSchedule, MICROGONS_PER_ARGON,
 };
 use codec::{Codec, Decode, DecodeWithMemTracking, Encode, FullCodec, HasCompact, MaxEncodedLen};
-use polkadot_sdk::{frame_support::weights::Weight, sp_runtime::Permill};
+use polkadot_sdk::{
+	frame_support::{dispatch::PostDispatchInfo, traits::UnfilteredDispatchable, weights::Weight},
+	sp_runtime::Permill,
+};
 use scale_info::TypeInfo;
 use sp_application_crypto::RuntimeAppPublic;
-use sp_arithmetic::{traits::Zero, FixedI128, FixedPointNumber};
+use sp_arithmetic::{
+	traits::{EnsureAddAssign, Zero},
+	FixedI128, FixedPointNumber,
+};
 use sp_core::{H160, H256, U256};
 use sp_runtime::{
-	traits::{AtLeast32BitUnsigned, Block as BlockT, CheckedDiv, Get, NumberFor, OpaqueKeys},
+	traits::{
+		AtLeast32BitUnsigned, Block as BlockT, CheckedDiv, Dispatchable, Get, NumberFor, OpaqueKeys,
+	},
 	transaction_validity::TransactionValidityError,
-	DispatchError, DispatchResult, FixedU128, Saturating,
+	DispatchError, DispatchResult, DispatchResultWithInfo, FixedU128, Saturating,
 };
 
 use super::{
@@ -31,7 +39,7 @@ use super::{
 		EthereumExecutionBlockProof, EthereumProofBlock, EthereumReceiptLogProofBatch,
 		EthereumVerifyError, StabilizerPoolPriceSource, UniswapPurchase,
 	},
-	gateway::{GatewayState, SourceChain},
+	gateway::{AccountTransferTotals, AssetKind, GatewayState, SourceChain},
 };
 
 pub trait NotebookProviderWeightInfo {
@@ -76,15 +84,27 @@ impl ChainTransferLookupWeightInfo for () {
 
 pub trait MiningSlotProviderWeightInfo {
 	fn has_active_rewards_account_seat() -> Weight;
+	fn has_outstanding_bids(accounts: u32) -> Weight;
 }
 
 impl MiningSlotProviderWeightInfo for () {
 	fn has_active_rewards_account_seat() -> Weight {
 		Weight::zero()
 	}
+
+	fn has_outstanding_bids(_: u32) -> Weight {
+		Weight::zero()
+	}
 }
 
 pub trait OperationalAccountProviderWeightInfo {
+	fn default_account() -> Weight;
+	fn linked_accounts() -> Weight {
+		Self::default_account()
+	}
+	fn unclaimed_activation_grant() -> Weight {
+		Weight::zero()
+	}
 	fn operational_account() -> Weight {
 		Weight::zero()
 	}
@@ -95,6 +115,10 @@ pub trait OperationalAccountProviderWeightInfo {
 }
 
 impl OperationalAccountProviderWeightInfo for () {
+	fn default_account() -> Weight {
+		Weight::zero()
+	}
+
 	fn is_eligible() -> Weight {
 		Weight::zero()
 	}
@@ -208,32 +232,51 @@ impl<Balance> CrosschainGatewayProvider<Balance> for () {
 	}
 }
 
-pub trait UniswapTransferProviderWeightInfo {
+pub trait CrosschainTransferProviderWeightInfo {
+	/// Read one outstanding export with its collateral reservations.
+	fn pending_transfer_out() -> Weight {
+		Weight::zero()
+	}
+
 	fn is_crosschain_activated() -> Weight;
 
-	fn account_uniswap_argon_transfers_in_amount() -> Weight;
+	fn account_transfer_totals() -> Weight;
 }
 
-impl UniswapTransferProviderWeightInfo for () {
+impl CrosschainTransferProviderWeightInfo for () {
 	fn is_crosschain_activated() -> Weight {
 		Weight::zero()
 	}
 
-	fn account_uniswap_argon_transfers_in_amount() -> Weight {
+	fn account_transfer_totals() -> Weight {
 		Weight::zero()
 	}
 }
 
-pub trait UniswapTransferProvider<AccountId> {
-	type Weights: UniswapTransferProviderWeightInfo;
+/// Read confirmed account transfers and outstanding requests from the crosschain gateway.
+pub trait CrosschainTransferProvider<AccountId> {
+	type Weights: CrosschainTransferProviderWeightInfo;
 	type Balance: Copy + Default + Saturating;
 
 	fn is_crosschain_activated() -> bool;
 
-	fn account_uniswap_argon_transfers_in_amount(account_id: &AccountId) -> Self::Balance;
+	/// Ordinary deposits and confirmed withdrawals for both native assets, grouped by wallet.
+	fn account_transfer_totals(account_id: &AccountId) -> AccountTransferTotals<Self::Balance>;
+
+	/// IDs of all pending outbound gateway requests, including both ARGON and ARGONOT.
+	fn pending_transfer_out_ids() -> impl Iterator<Item = H256> {
+		core::iter::empty()
+	}
+
+	/// Sender, asset, principal and authority tip for a pending request, in units of its asset.
+	fn pending_transfer_out(
+		_id: H256,
+	) -> Option<(AccountId, AssetKind, Self::Balance, Self::Balance)> {
+		None
+	}
 }
 
-impl<AccountId> UniswapTransferProvider<AccountId> for () {
+impl<AccountId> CrosschainTransferProvider<AccountId> for () {
 	type Weights = ();
 	type Balance = u128;
 
@@ -241,8 +284,8 @@ impl<AccountId> UniswapTransferProvider<AccountId> for () {
 		false
 	}
 
-	fn account_uniswap_argon_transfers_in_amount(_account_id: &AccountId) -> Self::Balance {
-		0
+	fn account_transfer_totals(_account_id: &AccountId) -> AccountTransferTotals<Self::Balance> {
+		Default::default()
 	}
 }
 
@@ -362,9 +405,319 @@ pub trait MiningSlotProvider<AccountId> {
 	type Weights: MiningSlotProviderWeightInfo;
 
 	fn has_active_rewards_account_seat(account_id: &AccountId) -> bool;
+
+	/// Whether any of the group's funding wallets has a pending offer or a winning bid
+	/// in the upcoming cohort. A seat already activated has completed its auction.
+	fn has_outstanding_bids(funding_accounts: &[AccountId]) -> bool;
+}
+
+/// Native asset amounts used in account commitment valuation, reported once by their owner.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AccountCommitmentBalances {
+	/// ARGON amount across the supplied linked wallets, in microgons.
+	pub microgons: Balance,
+	/// ARGONOT amount across the supplied linked wallets, in micronots.
+	pub micronots: Balance,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum AccountCommitmentsError {
+	/// A wallet still funds a pending mining offer or a bid in the upcoming cohort.
+	OutstandingMiningBid,
+	/// Earnings must be collected, including rewards awaiting frame close.
+	UncollectedEarnings,
+	/// An owning pallet could not establish whether the account can exit.
+	Other(DispatchError),
+}
+
+impl From<DispatchError> for AccountCommitmentsError {
+	fn from(error: DispatchError) -> Self {
+		Self::Other(error)
+	}
+}
+
+/// AccountSecurity's resolved account groups. Source registrations remain owned by their pallets.
+/// Only the group registry implements this service; relationship sources are not subscribers.
+pub trait AccountSecurityProvider<AccountId: Clone> {
+	type Weights: AccountSecurityProviderWeightInfo;
+
+	/// Current group default, or the queried wallet for a standalone account.
+	fn default_account(account: &AccountId) -> AccountId;
+	/// Distinct primary wallets followed by the group's registered fee wallets.
+	fn linked_accounts(account: &AccountId) -> Vec<AccountId>;
+	/// Storage-free bound on the complete group, including its primary wallets.
+	fn max_linked_accounts() -> u32;
+	/// Initialize the reverse index from existing registrations during security or commitment
+	/// signup.
+	fn register_account_group(account: &AccountId) -> DispatchResult;
+	/// Reconcile a registered group's index after an owning pallet changes a role.
+	/// Previous wallets are checked for departure only if no current role still names them.
+	fn update_account_group(owner: &AccountId, previous: &[AccountId]) -> DispatchResult;
+}
+
+pub trait AccountSecurityProviderWeightInfo {
+	fn default_account() -> Weight;
+	fn linked_accounts() -> Weight;
+	fn register_account_group() -> Weight;
+	fn update_account_group(removed: u32) -> Weight;
+}
+
+impl<AccountId: Clone> AccountSecurityProvider<AccountId> for () {
+	type Weights = ();
+
+	fn default_account(account: &AccountId) -> AccountId {
+		account.clone()
+	}
+	fn linked_accounts(account: &AccountId) -> Vec<AccountId> {
+		alloc::vec![account.clone()]
+	}
+	fn max_linked_accounts() -> u32 {
+		1
+	}
+	fn register_account_group(_: &AccountId) -> DispatchResult {
+		Ok(())
+	}
+	fn update_account_group(_: &AccountId, _: &[AccountId]) -> DispatchResult {
+		Ok(())
+	}
+}
+
+impl AccountSecurityProviderWeightInfo for () {
+	fn default_account() -> Weight {
+		Weight::zero()
+	}
+	fn linked_accounts() -> Weight {
+		Weight::zero()
+	}
+	fn register_account_group() -> Weight {
+		Weight::zero()
+	}
+	fn update_account_group(_: u32) -> Weight {
+		Weight::zero()
+	}
+}
+
+/// Account commitment policy, referral payouts and fund reporting by participating pallets.
+pub trait AccountCommitmentsProvider<AccountId, RuntimeCall> {
+	type Weights: AccountCommitmentsProviderWeightInfo;
+
+	/// Merge these previously independent wallets' recorded investment into the group default.
+	fn merge_account_records(_default: &AccountId, _accounts: &[AccountId]) -> DispatchResult {
+		Ok(())
+	}
+
+	/// Reject departure while the group has withdrawal reservations, or these wallets still own
+	/// committed funds or unresolved activity.
+	fn ensure_wallets_can_leave(_default: &AccountId, _accounts: &[AccountId]) -> DispatchResult {
+		Ok(())
+	}
+
+	/// Recognize a transfer owned by this provider. The amount is the sender's total native-asset
+	/// debit, including any gateway tip. Unrelated calls return `None`.
+	fn get_call_transfer_asset_and_amount(_call: &RuntimeCall) -> Option<(AssetKind, Balance)> {
+		None
+	}
+
+	/// Maximum reward share allowed by this provider. Tuples apply the lowest share.
+	fn reward_share(_account: &AccountId) -> Permill {
+		Permill::one()
+	}
+
+	/// Report the referral portion paid to the claimant. An active commitment makes it
+	/// withdrawable.
+	fn on_referral_reward_paid(_claimant: &AccountId, _amount: Balance) -> DispatchResult {
+		Ok(())
+	}
+
+	/// Value owned outside wallet balances and still subject to the commitment, in native units.
+	/// The supplied accounts are one group's distinct wallets. Count each claim or position once.
+	/// Read existing state without settling earnings or moving funds.
+	fn non_wallet_balances(
+		_accounts: &[AccountId],
+	) -> Result<AccountCommitmentBalances, DispatchError> {
+		Ok(AccountCommitmentBalances::default())
+	}
+
+	/// Wallet balances already allocated outside the commitment, in native units.
+	/// Report only exemptions owned by this provider. Ordinary product holds remain committed.
+	fn exempt_wallet_balances(
+		_accounts: &[AccountId],
+	) -> Result<AccountCommitmentBalances, DispatchError> {
+		Ok(AccountCommitmentBalances::default())
+	}
+
+	/// Reject outstanding activity that prevents a principal exit without changing storage.
+	fn ensure_principal_exit_allowed(
+		_accounts: &[AccountId],
+	) -> Result<(), AccountCommitmentsError> {
+		Ok(())
+	}
+}
+
+pub trait AccountCommitmentsProviderWeightInfo {
+	fn merge_account_records(_accounts: u32) -> Weight {
+		Weight::zero()
+	}
+	fn ensure_wallets_can_leave(_accounts: u32) -> Weight {
+		Weight::zero()
+	}
+
+	fn reward_share() -> Weight {
+		Weight::zero()
+	}
+
+	fn on_referral_reward_paid() -> Weight {
+		Weight::zero()
+	}
+
+	fn non_wallet_balances(_accounts: u32) -> Weight {
+		Weight::zero()
+	}
+
+	fn exempt_wallet_balances(_accounts: u32) -> Weight {
+		Weight::zero()
+	}
+
+	fn ensure_principal_exit_allowed(_accounts: u32) -> Weight {
+		Weight::zero()
+	}
+}
+
+#[impl_trait_for_tuples::impl_for_tuples(0, 8)]
+#[tuple_types_custom_trait_bound(AccountCommitmentsProvider<AccountId, RuntimeCall>)]
+impl<AccountId, RuntimeCall> AccountCommitmentsProvider<AccountId, RuntimeCall> for Tuple {
+	for_tuples!( type Weights = ( #( Tuple::Weights ),* ); );
+
+	fn merge_account_records(default: &AccountId, accounts: &[AccountId]) -> DispatchResult {
+		for_tuples!( #( Tuple::merge_account_records(default, accounts)?; )* );
+		Ok(())
+	}
+
+	fn ensure_wallets_can_leave(default: &AccountId, accounts: &[AccountId]) -> DispatchResult {
+		for_tuples!( #( Tuple::ensure_wallets_can_leave(default, accounts)?; )* );
+		Ok(())
+	}
+
+	fn get_call_transfer_asset_and_amount(call: &RuntimeCall) -> Option<(AssetKind, Balance)> {
+		for_tuples!( #(
+			if let Some(transfer) = Tuple::get_call_transfer_asset_and_amount(call) {
+				return Some(transfer)
+			}
+		)* );
+		None
+	}
+
+	fn reward_share(account: &AccountId) -> Permill {
+		let mut share = Permill::one();
+		for_tuples!( #( share = share.min(Tuple::reward_share(account)); )* );
+		share
+	}
+
+	fn on_referral_reward_paid(claimant: &AccountId, amount: Balance) -> DispatchResult {
+		for_tuples!( #( Tuple::on_referral_reward_paid(claimant, amount)?; )* );
+		Ok(())
+	}
+
+	fn non_wallet_balances(
+		accounts: &[AccountId],
+	) -> Result<AccountCommitmentBalances, DispatchError> {
+		let mut balances = AccountCommitmentBalances::default();
+		for_tuples!( #(
+			let contribution = Tuple::non_wallet_balances(accounts)?;
+			balances.microgons.ensure_add_assign(contribution.microgons)?;
+			balances.micronots.ensure_add_assign(contribution.micronots)?;
+		)* );
+		Ok(balances)
+	}
+
+	fn exempt_wallet_balances(
+		accounts: &[AccountId],
+	) -> Result<AccountCommitmentBalances, DispatchError> {
+		let mut balances = AccountCommitmentBalances::default();
+		for_tuples!( #(
+			let contribution = Tuple::exempt_wallet_balances(accounts)?;
+			balances.microgons.ensure_add_assign(contribution.microgons)?;
+			balances.micronots.ensure_add_assign(contribution.micronots)?;
+		)* );
+		Ok(balances)
+	}
+
+	fn ensure_principal_exit_allowed(
+		accounts: &[AccountId],
+	) -> Result<(), AccountCommitmentsError> {
+		for_tuples!( #( Tuple::ensure_principal_exit_allowed(accounts)?; )* );
+		Ok(())
+	}
+}
+
+#[impl_trait_for_tuples::impl_for_tuples(0, 8)]
+impl AccountCommitmentsProviderWeightInfo for Tuple {
+	fn merge_account_records(accounts: u32) -> Weight {
+		let mut weight = Weight::zero();
+		for_tuples!( #( weight.saturating_accrue(Tuple::merge_account_records(accounts)); )* );
+		weight
+	}
+
+	fn ensure_wallets_can_leave(accounts: u32) -> Weight {
+		let mut weight = Weight::zero();
+		for_tuples!( #( weight.saturating_accrue(Tuple::ensure_wallets_can_leave(accounts)); )* );
+		weight
+	}
+
+	fn reward_share() -> Weight {
+		let mut weight = Weight::zero();
+		for_tuples!( #( weight.saturating_accrue(Tuple::reward_share()); )* );
+		weight
+	}
+
+	fn on_referral_reward_paid() -> Weight {
+		let mut weight = Weight::zero();
+		for_tuples!( #( weight.saturating_accrue(Tuple::on_referral_reward_paid()); )* );
+		weight
+	}
+
+	fn non_wallet_balances(accounts: u32) -> Weight {
+		let mut weight = Weight::zero();
+		for_tuples!( #( weight.saturating_accrue(Tuple::non_wallet_balances(accounts)); )* );
+		weight
+	}
+
+	fn exempt_wallet_balances(accounts: u32) -> Weight {
+		let mut weight = Weight::zero();
+		for_tuples!( #( weight.saturating_accrue(Tuple::exempt_wallet_balances(accounts)); )* );
+		weight
+	}
+
+	fn ensure_principal_exit_allowed(accounts: u32) -> Weight {
+		let mut weight = Weight::zero();
+		for_tuples!( #( weight.saturating_accrue(Tuple::ensure_principal_exit_allowed(accounts)); )* );
+		weight
+	}
 }
 
 pub trait OperationalAccountProvider<AccountId> {
+	/// Distinct owner, vault and mining wallets of the account's operational group.
+	/// A standalone wallet returns itself.
+	fn linked_accounts(account: &AccountId) -> Vec<AccountId>
+	where
+		AccountId: Clone,
+	{
+		alloc::vec![account.clone()]
+	}
+
+	/// Activation grant the operator can still claim, in microgons. Claiming moves it into the
+	/// wallet balance.
+	fn unclaimed_activation_grant(_account: &AccountId) -> crate::Balance {
+		0
+	}
+
+	/// Vault/default address of a linked group, or the standalone account itself.
+	fn default_account(account: &AccountId) -> AccountId
+	where
+		AccountId: Clone,
+	{
+		account.clone()
+	}
 	/// Registered operational owner of a primary or linked account.
 	fn operational_account(_account: &AccountId) -> Option<AccountId> {
 		None
@@ -787,30 +1140,54 @@ pub trait PriceProvider<
 	fn get_redemption_r_value() -> Option<FixedU128>;
 }
 
-/// Cost of reconciling security for the three accounts in an operational registration.
-pub trait AccountSecurityProviderWeightInfo {
+/// Cost of reconciling group state for the three accounts in an operational registration.
+pub trait OperationalRegistrationHookWeightInfo {
 	fn on_operational_registration() -> Weight;
 }
 
-impl AccountSecurityProviderWeightInfo for () {
+impl OperationalRegistrationHookWeightInfo for () {
 	fn on_operational_registration() -> Weight {
 		Weight::zero()
 	}
 }
 
-/// Reconciles security during operational-account registration, before publishing the links.
-pub trait AccountSecurityProvider<AccountId> {
-	type Weights: AccountSecurityProviderWeightInfo;
+/// Reconciles group state during operational-account registration, before publishing the links.
+pub trait OperationalRegistrationHook<AccountId> {
+	type Weights: OperationalRegistrationHookWeightInfo;
 	fn on_operational_registration(
 		default_account: &AccountId,
 		participants: &[AccountId],
 	) -> DispatchResult;
 }
 
-impl<AccountId> AccountSecurityProvider<AccountId> for () {
+impl<AccountId> OperationalRegistrationHook<AccountId> for () {
 	type Weights = ();
 	fn on_operational_registration(_: &AccountId, _: &[AccountId]) -> DispatchResult {
 		Ok(())
+	}
+}
+
+impl<A: OperationalRegistrationHookWeightInfo, B: OperationalRegistrationHookWeightInfo>
+	OperationalRegistrationHookWeightInfo for (A, B)
+{
+	fn on_operational_registration() -> Weight {
+		A::on_operational_registration().saturating_add(B::on_operational_registration())
+	}
+}
+
+impl<
+		AccountId,
+		A: OperationalRegistrationHook<AccountId>,
+		B: OperationalRegistrationHook<AccountId>,
+	> OperationalRegistrationHook<AccountId> for (A, B)
+{
+	type Weights = (A::Weights, B::Weights);
+	fn on_operational_registration(
+		default_account: &AccountId,
+		participants: &[AccountId],
+	) -> DispatchResult {
+		A::on_operational_registration(default_account, participants)?;
+		B::on_operational_registration(default_account, participants)
 	}
 }
 
@@ -979,6 +1356,144 @@ impl<AccountId: FullCodec, Balance: FullCodec> OperationalRewardsProvider<Accoun
 	}
 }
 
+/// Execution boundary used by native wrappers for an effective origin's call.
+pub trait CallDispatcher<Call: Dispatchable> {
+	fn dispatch(
+		call: Call,
+		origin: Call::RuntimeOrigin,
+		bypass_filter: bool,
+	) -> DispatchResultWithInfo<Call::PostInfo>;
+	fn weight(call: &Call) -> Weight;
+}
+
+impl<Call> CallDispatcher<Call> for ()
+where
+	Call: Dispatchable<PostInfo = PostDispatchInfo>
+		+ UnfilteredDispatchable<RuntimeOrigin = <Call as Dispatchable>::RuntimeOrigin>,
+{
+	fn dispatch(
+		call: Call,
+		origin: <Call as Dispatchable>::RuntimeOrigin,
+		bypass_filter: bool,
+	) -> DispatchResultWithInfo<Call::PostInfo> {
+		if bypass_filter {
+			call.dispatch_bypass_filter(origin)
+		} else {
+			call.dispatch(origin)
+		}
+	}
+
+	fn weight(_: &Call) -> Weight {
+		Weight::zero()
+	}
+}
+
+pub trait LocalchainTransferObserverWeightInfo {
+	fn on_transfer_in() -> Weight;
+	fn on_requested() -> Weight;
+	fn on_settled() -> Weight;
+}
+
+impl LocalchainTransferObserverWeightInfo for () {
+	fn on_transfer_in() -> Weight {
+		Weight::zero()
+	}
+
+	fn on_requested() -> Weight {
+		Weight::zero()
+	}
+
+	fn on_settled() -> Weight {
+		Weight::zero()
+	}
+}
+
+/// Deliveries from Localchain and the lifecycle of mainchain-to-localchain transfers.
+pub trait LocalchainTransferObserver<AccountId, Balance> {
+	type Weights: LocalchainTransferObserverWeightInfo;
+
+	/// The recipient received this many ARGON microgons from Localchain.
+	fn on_transfer_in(_recipient: &AccountId, _amount: Balance) -> DispatchResult {
+		Ok(())
+	}
+
+	fn on_requested(_id: TransferToLocalchainId) {}
+	fn on_finalized(_id: TransferToLocalchainId) {}
+	/// The request returned these ARGON microgons to its original sender.
+	fn on_refunded(
+		_id: TransferToLocalchainId,
+		_recipient: &AccountId,
+		_amount: Balance,
+	) -> DispatchResult {
+		Ok(())
+	}
+}
+
+impl<AccountId, Balance> LocalchainTransferObserver<AccountId, Balance> for () {
+	type Weights = ();
+}
+
+pub trait GatewayTransferObserverWeightInfo {
+	fn on_transfer_in() -> Weight;
+	fn on_transfer_out_requested() -> Weight;
+	/// Consumes the stored reservation after destination-chain finalization.
+	fn on_transfer_out_finalized() -> Weight;
+	/// Restores the returned funds and their withdrawal approval.
+	fn on_transfer_out_refunded() -> Weight;
+}
+
+impl GatewayTransferObserverWeightInfo for () {
+	fn on_transfer_in() -> Weight {
+		Weight::zero()
+	}
+
+	fn on_transfer_out_requested() -> Weight {
+		Weight::zero()
+	}
+
+	fn on_transfer_out_finalized() -> Weight {
+		Weight::zero()
+	}
+
+	fn on_transfer_out_refunded() -> Weight {
+		Weight::zero()
+	}
+}
+
+/// Inbound deliveries and the lifecycle of outbound requests for both gateway assets.
+pub trait GatewayTransferObserver<AccountId, Balance> {
+	type Weights: GatewayTransferObserverWeightInfo;
+
+	/// Delivered to the local recipient, in microgons for ARGON or micronots for ARGONOT.
+	/// Includes ARGON delivered from a swap.
+	fn on_transfer_in(
+		_recipient: &AccountId,
+		_asset: crate::AssetKind,
+		_amount: Balance,
+	) -> DispatchResult {
+		Ok(())
+	}
+
+	/// The gateway has stored the outbound request and its details can be read by ID.
+	fn on_transfer_out_requested(_id: H256) {}
+
+	/// The local request settled on its destination chain.
+	fn on_transfer_out_finalized(_id: H256) {}
+	/// The gateway returned the principal and tip to the local sender.
+	fn on_transfer_out_refunded(
+		_id: H256,
+		_recipient: &AccountId,
+		_asset: crate::AssetKind,
+		_amount: Balance,
+	) -> DispatchResult {
+		Ok(())
+	}
+}
+
+impl<AccountId, Balance> GatewayTransferObserver<AccountId, Balance> for () {
+	type Weights = ();
+}
+
 pub trait OperationalRewardsPayerWeightInfo {
 	fn claim_reward() -> Weight;
 }
@@ -1005,6 +1520,11 @@ pub type ArgonCPI = FixedI128;
 pub trait ChainTransferLookup<AccountId, Balance> {
 	type Weights: ChainTransferLookupWeightInfo;
 
+	/// Wallet and amount in microgons, while the transfer still awaits confirmation or refund.
+	fn pending_transfer_to_localchain(_id: TransferToLocalchainId) -> Option<(AccountId, Balance)> {
+		None
+	}
+
 	fn is_valid_transfer_to_localchain(
 		notary_id: NotaryId,
 		transfer_to_localchain_id: TransferToLocalchainId,
@@ -1012,6 +1532,20 @@ pub trait ChainTransferLookup<AccountId, Balance> {
 		microgons: Balance,
 		for_notebook_tick: Tick,
 	) -> bool;
+}
+
+impl<AccountId, Balance> ChainTransferLookup<AccountId, Balance> for () {
+	type Weights = ();
+
+	fn is_valid_transfer_to_localchain(
+		_: NotaryId,
+		_: TransferToLocalchainId,
+		_: &AccountId,
+		_: Balance,
+		_: Tick,
+	) -> bool {
+		false
+	}
 }
 
 pub trait BlockSealSpecProvider<Block: BlockT> {
@@ -1070,6 +1604,10 @@ pub trait BlockRewardAccountsProvider<AccountId: FullCodec> {
 	fn get_block_rewards_account(author: &AccountId) -> Option<(AccountId, FrameId)>;
 	/// Returns mint reward accounts
 	fn get_mint_rewards_accounts() -> Vec<(AccountId, FrameId)>;
+	/// Maximum seats returned by `get_mint_rewards_accounts`, including the retiring cohort.
+	fn max_mint_rewards_accounts() -> u32 {
+		0
+	}
 	/// Seat counts by cohort for the completed frame, excluding the newly activated cohort.
 	fn get_mint_rewards_cohorts() -> Vec<(FrameId, u32)> {
 		let mut cohorts = BTreeMap::new();
@@ -1288,7 +1826,7 @@ pub trait SlotEvents<AccountId> {
 	}
 }
 
-#[impl_trait_for_tuples::impl_for_tuples(0, 8)]
+#[impl_trait_for_tuples::impl_for_tuples(0, 9)]
 #[tuple_types_custom_trait_bound(OnNewSlot<AId>)]
 impl<AId> SlotEvents<AId> for Tuple {
 	fn on_frame_start(frame_id: FrameId) {

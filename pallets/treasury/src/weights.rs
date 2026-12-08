@@ -48,6 +48,7 @@ pub trait WeightInfo {
 	fn provider_available_reward_budget() -> Weight;
 	fn provider_reserve_reward_budget() -> Weight;
 	fn provider_return_reward_budget() -> Weight;
+	fn provider_return_withheld_rewards() -> Weight;
 }
 
 pub struct WithProviderWeights<T, Base>(PhantomData<(T, Base)>);
@@ -244,6 +245,10 @@ where
 	fn provider_return_reward_budget() -> Weight {
 		Base::provider_return_reward_budget()
 	}
+
+	fn provider_return_withheld_rewards() -> Weight {
+		Base::provider_return_withheld_rewards()
+	}
 }
 
 pub struct ProviderWeightAdapter<T>(core::marker::PhantomData<T>);
@@ -383,6 +388,10 @@ impl WeightInfo for () {
 	fn provider_return_reward_budget() -> Weight {
 		Weight::zero()
 	}
+
+	fn provider_return_withheld_rewards() -> Weight {
+		Weight::zero()
+	}
 }
 
 impl<T: Config> OperationalRewardsPayerWeightInfo for ProviderWeightAdapter<T> {
@@ -392,6 +401,10 @@ impl<T: Config> OperationalRewardsPayerWeightInfo for ProviderWeightAdapter<T> {
 }
 
 impl<T: Config> TreasuryRewardProviderWeightInfo for ProviderWeightAdapter<T> {
+	fn return_withheld_rewards() -> Weight {
+		T::WeightInfo::provider_return_withheld_rewards()
+	}
+
 	fn available_budget() -> Weight {
 		T::WeightInfo::provider_available_reward_budget()
 	}

@@ -1,20 +1,36 @@
 use argon_ethereum_contracts::minting_gateway::MAX_MINTING_AUTHORIZATIONS_PER_TRANSFER;
 use argon_primitives::{
 	vault::{BitcoinVaultProvider, BitcoinVaultProviderWeightInfo},
-	CallTxPoolKeyProviderWeightInfo, CallTxValidityProviderWeightInfo,
-	CollectBlockerProviderWeightInfo, CrosschainGatewayProviderWeightInfo, EthereumVerifyProvider,
-	EthereumVerifyProviderWeightInfo, OperationalAccountsHook, OperationalAccountsHookWeightInfo,
+	AccountCommitmentsProviderWeightInfo, CallTxPoolKeyProviderWeightInfo,
+	CallTxValidityProviderWeightInfo, CollectBlockerProviderWeightInfo,
+	CrosschainGatewayProviderWeightInfo, CrosschainTransferProviderWeightInfo,
+	EthereumVerifyProvider, EthereumVerifyProviderWeightInfo, GatewayTransferObserver,
+	GatewayTransferObserverWeightInfo, OperationalAccountsHook, OperationalAccountsHookWeightInfo,
 	PriceProvider, PriceProviderWeightInfo, TickProvider, TickProviderWeightInfo,
 	TreasuryPoolProvider, TreasuryPoolProviderWeightInfo, UniswapPurchaseProvider,
-	UniswapPurchaseProviderWeightInfo, UniswapTransferProviderWeightInfo,
+	UniswapPurchaseProviderWeightInfo,
 };
 use core::marker::PhantomData;
 use pallet_prelude::*;
 use polkadot_sdk::frame_support::traits::IsSubType;
 
-use super::Config;
+use super::{
+	Config, GatewayActivityReceiptProofBatch, GatewayActivityStorageProof, Pallet, SourceChain,
+};
+
+pub(crate) type GatewayObserverWeights<T> =
+	<<T as Config>::GatewayTransferObserver as GatewayTransferObserver<
+		<T as frame_system::Config>::AccountId,
+		<T as Config>::Balance,
+	>>::Weights;
 
 pub trait WeightInfo {
+	/// Full pending-record scans used to count expiry callbacks before dispatch.
+	fn count_expiring_transfers(scans: u32) -> Weight;
+	/// One request refund with maximum shared-authority reservation lists.
+	fn refund_transfer_with_shared_authorities() -> Weight;
+	/// One request refund with maximum distinct authority storage keys.
+	fn refund_transfer_with_distinct_authorities() -> Weight;
 	fn provider_last_state_by_chain() -> Weight;
 	fn set_chain_config() -> Weight;
 	fn force_set_global_issuance_council() -> Weight;
@@ -101,6 +117,16 @@ where
 	VaultProviderWeight: BitcoinVaultProviderWeightInfo,
 	PriceProviderWeight: PriceProviderWeightInfo,
 {
+	fn count_expiring_transfers(scans: u32) -> Weight {
+		Base::count_expiring_transfers(scans)
+	}
+	fn refund_transfer_with_shared_authorities() -> Weight {
+		Base::refund_transfer_with_shared_authorities()
+	}
+	fn refund_transfer_with_distinct_authorities() -> Weight {
+		Base::refund_transfer_with_distinct_authorities()
+	}
+
 	fn provider_last_state_by_chain() -> Weight {
 		Base::provider_last_state_by_chain()
 	}
@@ -170,6 +196,7 @@ where
 
 	fn transfer_out() -> Weight {
 		Base::transfer_out()
+			.saturating_add(GatewayObserverWeights::<T>::on_transfer_out_requested())
 			.saturating_add(PriceProviderWeight::get_lowest_microgons_per_argonot())
 			.saturating_add(EthereumVerifyWeight::latest_execution_block_number())
 			.saturating_add(EthereumVerifyWeight::latest_execution_block_timestamp())
@@ -202,6 +229,12 @@ where
 }
 
 pub struct ProviderWeightAdapter<T>(PhantomData<T>);
+
+impl<T: Config> AccountCommitmentsProviderWeightInfo for ProviderWeightAdapter<T> {
+	fn exempt_wallet_balances(accounts: u32) -> Weight {
+		T::DbWeight::get().reads(u64::from(accounts).saturating_mul(2))
+	}
+}
 impl<T: Config> CrosschainGatewayProviderWeightInfo for ProviderWeightAdapter<T> {
 	fn last_state_by_chain() -> Weight {
 		T::WeightInfo::provider_last_state_by_chain()
@@ -246,12 +279,17 @@ where
 	}
 }
 
-impl<T: Config> UniswapTransferProviderWeightInfo for ProviderWeightAdapter<T> {
+impl<T: Config> CrosschainTransferProviderWeightInfo for ProviderWeightAdapter<T> {
+	fn pending_transfer_out() -> Weight {
+		// Collateralization reads and decodes the same bounded transfer record before updating it.
+		T::WeightInfo::collateralize_transfer()
+	}
+
 	fn is_crosschain_activated() -> Weight {
 		T::WeightInfo::provider_is_crosschain_activated()
 	}
 
-	fn account_uniswap_argon_transfers_in_amount() -> Weight {
+	fn account_transfer_totals() -> Weight {
 		T::WeightInfo::provider_account_uniswap_argon_transfers_in_amount()
 	}
 }
@@ -263,6 +301,16 @@ impl<T: Config> CollectBlockerProviderWeightInfo for ProviderWeightAdapter<T> {
 }
 
 impl WeightInfo for () {
+	fn count_expiring_transfers(_: u32) -> Weight {
+		Weight::zero()
+	}
+	fn refund_transfer_with_shared_authorities() -> Weight {
+		Weight::zero()
+	}
+	fn refund_transfer_with_distinct_authorities() -> Weight {
+		Weight::zero()
+	}
+
 	fn provider_last_state_by_chain() -> Weight {
 		Weight::zero()
 	}
@@ -357,14 +405,66 @@ pub fn scheduled_council_rotation_with_price_provider<T: Config>() -> Weight {
 		.saturating_add(T::DbWeight::get().reads(1))
 }
 
+/// Declared receipt-proof weight, shared by admission and post-dispatch reclamation.
+pub(crate) fn gateway_receipt_proof_weight<T: Config>(
+	source_chain: SourceChain,
+	proof: &GatewayActivityReceiptProofBatch<T>,
+) -> Weight {
+	let proof_blocks = proof.blocks.len() as u32;
+	let activities = proof.blocks.iter().map(|block| block.receipt_logs.len() as u32).sum();
+	let application_weight = gateway_activity_application_weight::<T>(
+		proof
+			.blocks
+			.iter()
+			.flat_map(|block| block.receipt_logs.iter().map(|log| &log.event_log)),
+	);
+	let through_block = proof
+		.blocks
+		.iter()
+		.map(|block| block.target_block_number)
+		.max()
+		.unwrap_or_default();
+	let cleanup_weight = gateway_transfer_cleanup_weight::<T>(source_chain, through_block);
+	prove_gateway_activity_with_providers::<T>(
+		proof_blocks,
+		activities,
+		application_weight,
+		cleanup_weight,
+	)
+}
+
+/// Declared storage-proof weight before its authenticated activities change pending transfers.
+pub(crate) fn gateway_storage_proof_weight<T: Config>(
+	source_chain: SourceChain,
+	proof: &GatewayActivityStorageProof<T::MaxActivitiesPerGatewayProof>,
+) -> Weight {
+	let through_block = proof
+		.storage_proof
+		.slots
+		.first()
+		.map(|slot| Pallet::<T>::decode_gateway_activity_locator_range_slot(slot.value).0)
+		.unwrap_or_default();
+	let cleanup_weight = gateway_transfer_cleanup_weight::<T>(source_chain, through_block);
+	let application_weight = gateway_activity_application_weight::<T>(proof.activity_logs.iter());
+	prove_gateway_activity_storage_with_providers::<T>(
+		proof.activity_logs.len() as u32,
+		proof.storage_proof.execution_block_proof.target_to_anchor_header_chain.len() as u32,
+		application_weight,
+		cleanup_weight,
+	)
+}
+
 pub fn prove_gateway_activity_with_providers<T: Config>(
 	proof_blocks: u32,
 	activities: u32,
 	application_weight: Weight,
+	cleanup_weight: Weight,
 ) -> Weight {
 	let extra_activities = activities.saturating_sub(proof_blocks);
 
 	T::WeightInfo::prove_gateway_activity(activities)
+		.max(T::WeightInfo::prove_gateway_purchase(activities))
+		.saturating_add(cleanup_weight)
 		.saturating_add(application_weight)
 		.saturating_add(
 			<<T::EthereumVerifier as EthereumVerifyProvider>::Weights as
@@ -384,8 +484,11 @@ pub fn prove_gateway_activity_storage_with_providers<T: Config>(
 	activities: u32,
 	headers: u32,
 	application_weight: Weight,
+	cleanup_weight: Weight,
 ) -> Weight {
 	T::WeightInfo::prove_gateway_activity_storage(activities)
+		.max(T::WeightInfo::prove_gateway_purchase_storage(activities))
+		.saturating_add(cleanup_weight)
 		.saturating_add(application_weight)
 		.saturating_add(EthereumVerifyProviderWeights::<T>::verify_account_storage_proof(
 			crate::GATEWAY_ACTIVITY_STORAGE_SLOT_COUNT,
@@ -393,6 +496,34 @@ pub fn prove_gateway_activity_storage_with_providers<T: Config>(
 		))
 		// A locator can activate at most one queued council, just like a receipt batch.
 		.saturating_add(T::WeightInfo::activate_global_issuance_council_signers())
+}
+
+/// Conservative owner-work units cover completed requests, reservation removals, and
+/// authority/council settlements, and approval-queue slots read while refreshing the quote.
+/// One maximum-size request bounds each unit. At the queue limit, or above it, retain the
+/// entire owner allowance reserved before dispatch.
+pub(crate) fn pending_transfer_cleanup<T: Config>(operations: u32) -> Weight {
+	let units = operations.min(T::MaxPendingTransferOutsPerDestinationChain::get());
+	T::WeightInfo::refund_transfer_with_shared_authorities()
+		.max(T::WeightInfo::refund_transfer_with_distinct_authorities())
+		.saturating_mul(units.into())
+}
+
+/// A proof can finalize, cancel or expire pending requests. Cover the owner's maximum cleanup
+/// once per proof; event callbacks are added with their activities, and expiry callbacks here.
+/// The proof benchmark covers execution scans; this adds the separate weight lookup.
+pub(crate) fn gateway_transfer_cleanup_weight<T: Config>(
+	source_chain: SourceChain,
+	through_block: u64,
+) -> Weight {
+	let expired = Pallet::<T>::count_expiring_transfers(source_chain, through_block);
+	let lookup = T::WeightInfo::count_expiring_transfers(1);
+	// Cover both maximum authority-list decoding and maximum distinct storage writes.
+	let refunds =
+		pending_transfer_cleanup::<T>(T::MaxPendingTransferOutsPerDestinationChain::get());
+	lookup.saturating_add(refunds).saturating_add(
+		GatewayObserverWeights::<T>::on_transfer_out_refunded().saturating_mul(expired.into()),
+	)
 }
 
 /// Provider work implied by the event payload. Incoming transfers do not settle authority
@@ -404,14 +535,15 @@ pub(crate) fn gateway_activity_application_weight<'a, T: Config>(
 	use alloy_sol_types::SolEvent;
 	use argon_ethereum_contracts::minting_gateway::{
 		decode_transfer_out_of_argon_finalized, MintingAuthorityActivated,
-		MintingAuthorityDeactivated, TransferOutOfArgonFinalized, TransferToArgonFromSwapStarted,
-		TransferToArgonStarted,
+		MintingAuthorityDeactivated, TransferOutOfArgonCanceled, TransferOutOfArgonFinalized,
+		TransferToArgonFromSwapStarted, TransferToArgonStarted,
 	};
 
 	let mut weight = Weight::zero();
 	for log in logs {
 		let Some(topic) = log.topics.first() else { continue };
 		if topic.0 == TransferToArgonFromSwapStarted::SIGNATURE_HASH.0 {
+			weight.saturating_accrue(GatewayObserverWeights::<T>::on_transfer_in());
 			weight.saturating_accrue(UniswapPurchaseWeights::<T>::record_transferred_purchase());
 			weight.saturating_accrue(TickProviderWeights::<T>::ticker());
 			continue;
@@ -423,10 +555,13 @@ pub(crate) fn gateway_activity_application_weight<'a, T: Config>(
 				&log.data,
 			)
 			.map_or(0, |event| event.mintingCollateral.len() as u64);
-			weight.saturating_accrue(gateway_collateral_weight::<T>(false).saturating_mul(rows));
+			weight.saturating_accrue(gateway_collateral_weight::<T>(rows, false));
+		} else if topic.0 == TransferOutOfArgonCanceled::SIGNATURE_HASH.0 {
+			weight.saturating_accrue(GatewayObserverWeights::<T>::on_transfer_out_refunded());
 		} else if topic.0 == MintingAuthorityDeactivated::SIGNATURE_HASH.0 {
-			weight.saturating_accrue(gateway_collateral_weight::<T>(true));
+			weight.saturating_accrue(gateway_collateral_weight::<T>(1, true));
 		} else if topic.0 == TransferToArgonStarted::SIGNATURE_HASH.0 {
+			weight.saturating_accrue(GatewayObserverWeights::<T>::on_transfer_in());
 			weight.saturating_accrue(<T::OperationalAccountsHook as OperationalAccountsHook<
 				T::AccountId,
 				T::Balance,
@@ -442,19 +577,24 @@ pub(crate) fn gateway_activity_application_weight<'a, T: Config>(
 pub(crate) fn maximum_gateway_activity_application_weight<T: Config>() -> Weight {
 	let purchase = UniswapPurchaseWeights::<T>::record_transferred_purchase()
 		.saturating_add(TickProviderWeights::<T>::ticker());
-	let collateral = gateway_collateral_weight::<T>(false)
-		.saturating_mul(MAX_MINTING_AUTHORIZATIONS_PER_TRANSFER.into())
-		.max(gateway_collateral_weight::<T>(true));
+	let collateral =
+		gateway_collateral_weight::<T>(MAX_MINTING_AUTHORIZATIONS_PER_TRANSFER.into(), false)
+			.max(gateway_collateral_weight::<T>(1, true));
 	let incoming_transfer = <T::OperationalAccountsHook as OperationalAccountsHook<
 		T::AccountId,
 		T::Balance,
 	>>::Weights::account_uniswap_argon_transfers_in_updated();
 	let activation = PriceProviderWeights::<T>::get_ethereum_prices();
 
-	purchase.max(collateral).max(incoming_transfer).max(activation)
+	purchase
+		.max(incoming_transfer)
+		.saturating_add(GatewayObserverWeights::<T>::on_transfer_in())
+		.max(collateral)
+		.max(GatewayObserverWeights::<T>::on_transfer_out_refunded())
+		.max(activation)
 }
 
-fn gateway_collateral_weight<T: Config>(deactivation: bool) -> Weight {
+fn gateway_collateral_weight<T: Config>(authorities: u64, deactivation: bool) -> Weight {
 	let burn = TreasuryPoolProviderWeights::<T>::burn_encumbered_bond_microgons()
 		.saturating_add(VaultProviderWeights::<T>::burn_encumbered_argonots());
 	let release = TreasuryPoolProviderWeights::<T>::release_encumbered_bond_microgons()
@@ -463,7 +603,12 @@ fn gateway_collateral_weight<T: Config>(deactivation: bool) -> Weight {
 		// Deactivation may consume some collateral and return the rest.
 		burn.saturating_add(release)
 	} else {
-		// A finalization either releases local-transfer collateral or burns external usage.
-		burn.max(release)
+		// Only a local finalization releases collateral and notifies the withdrawal observer.
+		// External consumption burns collateral and has no local withdrawal to settle.
+		burn.saturating_mul(authorities).max(
+			release
+				.saturating_mul(authorities)
+				.saturating_add(GatewayObserverWeights::<T>::on_transfer_out_finalized()),
+		)
 	}
 }

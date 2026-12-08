@@ -220,4 +220,5 @@ hook address to `ARGON_UNISWAP_ORACLE_ADDRESSES` when enabling it as a price sou
 one-hour observation window to warm up with liquidity. Initial liquidity, NFT subscription, and
 claimant checkpoints are separate user operations. For liquidity rewards, approve the same market
 with `stabilizerBuys.setApprovedPool`. Beneficiaries checkpoint their NFTs and collect finalized
-earnings through `treasuryPositions.collect()`. See the [reward rules](../../../pallets/stabilizer_pools/README.md).
+earnings through `treasuryPositions.collect()`. See the
+[reward rules](../../../pallets/stabilizer_pools/README.md).

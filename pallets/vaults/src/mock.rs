@@ -31,6 +31,7 @@ use pallet_prelude::{
 	},
 	*,
 };
+use sp_runtime::testing::TestSignature;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) const TEN_PCT: FixedU128 = FixedU128::from_rational(110, 100);
@@ -211,6 +212,8 @@ impl OperationalAccountsHook<u64, Balance> for MockOperationalAccountsHook {
 }
 
 impl pallet_vaults::Config for Test {
+	type AccountSecurity = ();
+
 	type BurnEventHandler = TestBurnEventHandler;
 	type WeightInfo = ();
 	type Currency = Balances;
@@ -353,7 +356,7 @@ impl pallet_bitcoin_locks::Config for Test {
 	type PriceProvider = StaticPriceProvider;
 	type BitcoinSignatureVerifier = StaticBitcoinVerifier;
 	type FeeCouponSigner = polkadot_sdk::sp_runtime::testing::UintAuthorityId;
-	type FeeCouponSignature = polkadot_sdk::sp_runtime::testing::TestSignature;
+	type FeeCouponSignature = TestSignature;
 	type GetBitcoinNetwork = GetBitcoinNetwork;
 	type VaultProvider = Vaults;
 	type TicksPerFrame = TicksPerFrame;
@@ -466,6 +469,8 @@ impl UnixTime for StaticTickProvider {
 
 parameter_types! { pub const TreasuryPositionsPalletId: PalletId = PalletId(*b"arg/colt"); }
 impl pallet_treasury_positions::Config for Test {
+	type AccountCommitments = ();
+	type RewardReserves = ();
 	type BurnEventHandler = TestBurnEventHandler;
 	type OwnershipCurrency = Balances;
 	type BlockRewardAccountsProvider = ();
@@ -476,6 +481,7 @@ impl pallet_treasury_positions::Config for Test {
 	type EarningsSettlementProvider = ();
 	type VaultEarningsProvider = Vaults;
 	type PalletId = TreasuryPositionsPalletId;
+	type FramesPerMiningTerm = ConstU32<10>;
 	type MaxEarningChangesPerCall = ConstU32<32>;
 	type MiningFrameTransitionProvider = StaticMiningFrameProvider;
 	type Currency = Balances;

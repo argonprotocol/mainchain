@@ -13,25 +13,34 @@ publish = false
 [dependencies]
 codec = { workspace = true }
 scale-info = { workspace = true }
-polkadot-sdk = { workspace = true, features = ["frame-support", "frame-system", "sp-runtime", "sp-arithmetic", "sp-core", "pallet-balances", "pallet-proxy", "pallet-transaction-payment", "pallet-utility"] }
+polkadot-sdk = { workspace = true, features = ["frame-support", "frame-system", "sp-runtime", "sp-arithmetic", "sp-core", "pallet-balances", "pallet-transaction-payment"] }
 pallet-prelude = { workspace = true }
 impl-trait-for-tuples = { workspace = true }
+argon-call-access = { workspace = true, optional = true }
 
 [dev-dependencies]
-polkadot-sdk = { workspace = true, features = ["sp-io"], default-features = true }
+# multisig_wrappers_keep_child_pool_keys_and_sponsors_private verifies the native wrapper boundary.
+argon-call-access = { workspace = true, default-features = true }
+polkadot-sdk = { workspace = true, features = ["sp-io", "pallet-proxy", "pallet-utility", "pallet-multisig"], default-features = true }
 pallet-prelude = { workspace = true, features = ["test"], default-features = true }
 
 [features]
 default = [ "std" ]
 std = [
+	"argon-call-access?/std",
 	"codec/std",
 	"pallet-prelude/std",
 	"polkadot-sdk/std",
 	"scale-info/std",
 ]
 runtime-benchmarks = [
+	"argon-call-access",
+	"argon-call-access?/runtime-benchmarks",
 	"pallet-prelude/runtime-benchmarks",
 	"polkadot-sdk/frame-benchmarking",
+	"polkadot-sdk/pallet-multisig",
+	"polkadot-sdk/pallet-proxy",
+	"polkadot-sdk/pallet-utility",
 	"polkadot-sdk/runtime-benchmarks",
 ]
-try-runtime = [ "polkadot-sdk/try-runtime" ]
+try-runtime = [ "argon-call-access?/try-runtime", "polkadot-sdk/try-runtime" ]

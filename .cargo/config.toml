@@ -1,0 +1,3 @@
+[env]
+# The Wasm builder needs the workspace lockfile when build output lives outside the checkout.
+WASM_BUILD_WORKSPACE_HINT = { value = ".", relative = true }

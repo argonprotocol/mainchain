@@ -8,6 +8,7 @@ members = [
 	"pallets/bitcoin_locks",
 	"pallets/bitcoin_fissions",
     "pallets/bitcoin_utxos",
+    "pallets/account_commitments",
     "pallets/account_security",
     "pallets/bootstrap",
     "pallets/block_rewards",
@@ -38,6 +39,7 @@ members = [
     "localchain/uniffi-bindgen",
     "primitives",
     "fuzz",
+    "runtime/call_access",
     "runtime/argon",
     "runtime/canary",
     'runtime/common',
@@ -134,11 +136,12 @@ wasmi = { opt-level = 3, debug = false }
 x25519-dalek = { opt-level = 3 }
 yamux = { opt-level = 3 }
 zeroize = { opt-level = 3 }
-sqlx-macros = { opt-level = 3, debug = false }
+sqlx-macros = { opt-level = 3 }
 
 [workspace.lints.clippy]
 
 [workspace.dependencies]
+ref-cast = { version = "1.0.25" }
 futures = { version = "0.3" }
 futures-timer = "3.0.1"
 parking_lot = { version = "0.12" }
@@ -284,6 +287,7 @@ argon-bitcoin-utxo-tracker = { path = "node/bitcoin_utxo_tracker" }
 argon-node = { path = "node" }
 argon-runtime = { path = "runtime/argon", default-features = false }
 argon-canary-runtime = { path = "runtime/canary", default-features = false }
+argon-call-access = { path = "runtime/call_access", default-features = false }
 argon-runtime-common = { path = "runtime/common", default-features = false }
 argon-randomx = { path = "node/randomx" }
 argon-notary = { path = "notary" }
@@ -295,6 +299,7 @@ pallet-block-seal-spec = { path = "pallets/block_seal_spec", default-features = 
 pallet-bitcoin-locks = { path = "pallets/bitcoin_locks", default-features = false }
 pallet-bitcoin-fissions = { path = "pallets/bitcoin_fissions", default-features = false }
 pallet-bitcoin-utxos = { path = "pallets/bitcoin_utxos", default-features = false }
+pallet-account-commitments = { path = "pallets/account_commitments", default-features = false }
 pallet-account-security = { path = "pallets/account_security", default-features = false }
 pallet-block-rewards = { path = "pallets/block_rewards", default-features = false }
 pallet-localchain-transfer = { path = "pallets/localchain_transfer", default-features = false }

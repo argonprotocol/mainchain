@@ -3,9 +3,12 @@
 #![recursion_limit = "256"]
 extern crate alloc;
 
+pub use argon_call_access;
+
 pub mod apis;
 #[cfg(feature = "runtime-benchmarks")]
 pub mod benchmarking;
+mod call_access;
 pub mod call_authorization;
 mod call_filters;
 pub mod config;
@@ -15,7 +18,10 @@ mod fee_control;
 pub mod try_state;
 
 pub mod prelude {
-	pub use crate::config::*;
+	pub use crate::{
+		argon_call_access::{CallStructure, CallTraversal, InspectionError},
+		config::*,
+	};
 	pub use alloc::{borrow::Cow, boxed::Box, collections::BTreeMap, vec, vec::Vec};
 	pub use argon_primitives::{
 		account_security::ApprovalSignature,
@@ -65,8 +71,13 @@ pub mod prelude {
 		PalletId, StorageValue,
 	};
 	pub use frame_system::{limits::BlockWeights as BlockWeightsT, pallet_prelude::*, EnsureRoot};
+	pub use pallet_account_security::{
+		AccountCallFilter, AuthorizationContext, AuthorizationInspection, CallRequirement,
+		Error as AccountSecurityError, WeightInfo as AccountSecurityWeightInfo,
+	};
 	pub use pallet_bitcoin_locks::BitcoinVerifier;
 	pub use pallet_block_rewards::GrowthPath;
+	pub use pallet_fee_control::WeightInfo as FeeControlWeightInfo;
 	pub use pallet_notebook::NotebookVerifyError;
 	pub use pallet_tx_pause::RuntimeCallNameOf;
 
@@ -106,14 +117,23 @@ macro_rules! use_unless_benchmark {
 macro_rules! inject_runtime_vars {
 	() => {
 		use frame_metadata_hash_extension::CheckMetadataHash;
+		use frame_support::traits::InstanceFilter;
 		use frame_system::{
-			AuthorizeCall, CheckGenesis, CheckMortality, CheckNonZeroSender, CheckNonce,
+			AuthorizeCall, Call as SystemCall, CheckGenesis, CheckMortality, CheckNonZeroSender, CheckNonce,
 			CheckSpecVersion, CheckTxVersion, CheckWeight, WeightReclaim,
 		};
+		use pallet_account_commitments::{tx_extension::CheckAccountCommitments, transactional_call};
 		use pallet_account_security::{ApprovalPayloadProvider, CheckAccountSecurity};
+		use pallet_bitcoin_utxos::Call as BitcoinUtxosCall;
+		use pallet_block_seal::Call as BlockSealCall;
 		use pallet_fee_control::CheckFeeWrapper;
+		use pallet_notebook::Call as NotebookCall;
+		use pallet_timestamp::Call as TimestampCall;
 		use pallet_transaction_payment::ChargeTransactionPayment;
-		use sp_runtime::transaction_validity::TransactionValidityError;
+		use sp_runtime::{
+			traits::ValidateUnsigned,
+			transaction_validity::{TransactionSource, TransactionValidity, TransactionValidityError},
+		};
 
 		// To learn more about runtime versioning, see:
 		// https://docs.substrate.io/main-docs/build/upgrade#runtime-versioning
@@ -150,7 +170,7 @@ macro_rules! inject_runtime_vars {
 		/// Block type as expected by this runtime.
 		pub type Block = generic::Block<Header, UncheckedExtrinsic>;
 		/// The `TransactionExtension` to the basic transaction logic.
-		pub type TxExtension = (
+		pub type NativeTxExtension = (
 			AuthorizeCall<Runtime>,
 			CheckNonZeroSender<Runtime>,
 			CheckSpecVersion<Runtime>,
@@ -164,6 +184,75 @@ macro_rules! inject_runtime_vars {
 			CheckMetadataHash<Runtime>,
 			WeightReclaim<Runtime>,
 		);
+
+		transactional_call!(TransactionalCall, RuntimeCall, call_authorization::AccountCallDispatcher);
+		pub type TxExtension = CheckAccountCommitments<RuntimeCall, NativeTxExtension>;
+
+		pallet_account_commitments::forward_commitment_extension!(
+			[Extension, Origin], RuntimeCall, TransactionalCall, |call| &call.0
+		);
+
+		// Utility requires a direct System-call conversion for its RuntimeCall type.
+		impl From<SystemCall<Runtime>> for TransactionalCall {
+			fn from(call: SystemCall<Runtime>) -> Self {
+				RuntimeCall::from(call).into()
+			}
+		}
+
+		// These four pallets implement ProvideInherent. FRAME constructs their block calls
+		// directly from pallet calls, so they need conversions into the extrinsic call type.
+		// Ordinary transactions enter through RuntimeCall and use its general conversion.
+		impl From<TimestampCall<Runtime>> for TransactionalCall {
+			fn from(call: TimestampCall<Runtime>) -> Self {
+				RuntimeCall::from(call).into()
+			}
+		}
+
+		impl From<BitcoinUtxosCall<Runtime>> for TransactionalCall {
+			fn from(call: BitcoinUtxosCall<Runtime>) -> Self {
+				RuntimeCall::from(call).into()
+			}
+		}
+
+		impl From<BlockSealCall<Runtime>> for TransactionalCall {
+			fn from(call: BlockSealCall<Runtime>) -> Self {
+				RuntimeCall::from(call).into()
+			}
+		}
+
+		impl From<NotebookCall<Runtime>> for TransactionalCall {
+			fn from(call: NotebookCall<Runtime>) -> Self {
+				RuntimeCall::from(call).into()
+			}
+		}
+
+		impl InstanceFilter<TransactionalCall> for ProxyType {
+			fn filter(&self, call: &TransactionalCall) -> bool {
+				<Self as InstanceFilter<RuntimeCall>>::filter(self, &call.0)
+			}
+
+			fn is_superset(&self, other: &Self) -> bool {
+				<Self as InstanceFilter<RuntimeCall>>::is_superset(self, other)
+			}
+		}
+
+		pub struct TransactionalUnsignedValidator;
+		impl ValidateUnsigned for TransactionalUnsignedValidator {
+			type Call = TransactionalCall;
+			fn validate_unsigned(
+				source: TransactionSource,
+				call: &Self::Call,
+			) -> TransactionValidity {
+				<Runtime as ValidateUnsigned>::validate_unsigned(source, &call.0)
+			}
+
+			fn pre_dispatch(
+				call: &Self::Call,
+			) -> Result<(), TransactionValidityError> {
+				<Runtime as ValidateUnsigned>::pre_dispatch(&call.0)
+			}
+		}
+
 		/// All migrations of the runtime.
 		///
 		/// This can be a tuple of types, each implementing `OnRuntimeUpgrade`.
@@ -174,9 +263,9 @@ macro_rules! inject_runtime_vars {
 
 		/// Unchecked extrinsic type as expected by this runtime.
 		pub type UncheckedExtrinsic =
-			generic::UncheckedExtrinsic<Address, RuntimeCall, Signature, TxExtension>;
+			generic::UncheckedExtrinsic<Address, TransactionalCall, Signature, TxExtension>;
 		/// The payload being signed in transactions.
-		pub type SignedPayload = generic::SignedPayload<RuntimeCall, TxExtension>;
+		pub type SignedPayload = generic::SignedPayload<TransactionalCall, TxExtension>;
 
 		/// Detached security proofs use the same native signing format as wallet transactions.
 		/// Their replay bounds live in the call, not the submitter's nonce, era or fee fields.
@@ -187,7 +276,7 @@ macro_rules! inject_runtime_vars {
 				call: RuntimeCall,
 				with_metadata_hash: bool,
 			) -> Result<Vec<u8>, TransactionValidityError> {
-				let extra: TxExtension = (
+				let extra: NativeTxExtension = (
 					AuthorizeCall::<Runtime>::new(),
 					CheckNonZeroSender::<Runtime>::new(),
 					CheckSpecVersion::<Runtime>::new(),
@@ -201,7 +290,7 @@ macro_rules! inject_runtime_vars {
 					CheckMetadataHash::<Runtime>::new(with_metadata_hash),
 					WeightReclaim::<Runtime>::new(),
 				);
-				SignedPayload::new(call, extra)
+				SignedPayload::new(TransactionalCall::from(call), extra.into())
 					.map(|payload| payload.using_encoded(|bytes| bytes.to_vec()))
 			}
 		}
@@ -210,7 +299,7 @@ macro_rules! inject_runtime_vars {
 			Runtime,
 			Block,
 			frame_system::ChainContext<Runtime>,
-			Runtime,
+			TransactionalUnsignedValidator,
 			AllPalletsWithSystem,
 			Migrations,
 		>;
@@ -220,12 +309,19 @@ macro_rules! inject_runtime_vars {
 		#[cfg(test)]
 		#[test]
 		fn mining_batch_and_activation_fit_initialization_budget() {
-			type MiningWeights = <Runtime as pallet_mining_slot::Config>::WeightInfo;
+			use argon_primitives::SlotEvents;
+			use frame_support::traits::Hooks;
+			use pallet_mining_slot::{
+				Config as MiningSlotConfig, FrameRewardTicksRemaining, NextCohortSize, NextFrameId,
+			};
+			use sp_runtime::BuildStorage;
+
+			type MiningWeights = <Runtime as MiningSlotConfig>::WeightInfo;
 			type OperationalAccountWeights =
-				<<Runtime as pallet_mining_slot::Config>::OperationalAccountsHook as
+				<<Runtime as MiningSlotConfig>::OperationalAccountsHook as
 					OperationalAccountsHook<AccountId, Balance>>::Weights;
-			let bids = <<Runtime as pallet_mining_slot::Config>::MaxBidsPerBlock as Get<u32>>::get();
-			let seats = <Runtime as pallet_mining_slot::Config>::MaxCohortSize::get();
+			let bids = <<Runtime as MiningSlotConfig>::MaxBidsPerBlock as Get<u32>>::get();
+			let seats = <Runtime as MiningSlotConfig>::MaxCohortSize::get();
 			assert!(MiningWeights::provider_get_mint_rewards_cohorts().ref_time() > 0);
 			assert!(MiningWeights::provider_get_mining_seat_changes().ref_time() > 0);
 			let live = MiningWeights::live_auction(seats);
@@ -234,8 +330,8 @@ macro_rules! inject_runtime_vars {
 			assert!(settlement.ref_time() > 0, "settlement must have measured weights");
 			let nonactivating =
 				settlement.saturating_add(MiningWeights::on_finalize_grandpa_rotation());
-			// Delayed settlement finishes before activation. Live finalization is reserved
-			// conservatively even on activation blocks, whose queues are normally empty.
+			// Activation waits for all reveals and delayed settlement. Empty finalization
+			// is covered by bookkeeping, so it does not also reserve heavy auction clearing.
 			assert!(MiningWeights::settle_bids(0, seats).is_zero());
 			let activation = MiningWeights::start_new_frame(seats)
 				.saturating_add(MiningWeights::on_finalize_frame_adjustments())
@@ -246,11 +342,31 @@ macro_rules! inject_runtime_vars {
 			// Other pallets' frame callbacks reserve their own weights separately.
 			let mining = MiningWeights::auction_bookkeeping(1)
 				.saturating_add(MiningWeights::on_finalize_record_block_author())
-				.saturating_add(nonactivating.max(activation.saturating_add(live)));
+				.saturating_add(nonactivating.max(activation));
 			assert!(
 				mining.all_lte($crate::config::AVERAGE_ON_INITIALIZE_RATIO * $crate::config::MAXIMUM_BLOCK_WEIGHT),
 				"maximum mining batch and activation exceed the initialization allowance: {mining:?}"
 			);
+
+			let mut ext = sp_io::TestExternalities::new(
+				RuntimeGenesisConfig::default().build_storage().unwrap(),
+			);
+			ext.execute_with(|| {
+				System::set_block_number(10);
+				NextFrameId::<Runtime>::put(2);
+				NextCohortSize::<Runtime>::put(seats);
+				FrameRewardTicksRemaining::<Runtime>::put(0);
+
+				let reserved = MiningSlot::on_initialize(10);
+				assert_eq!(MiningSlot::get_newly_started_frame(), Some(2));
+				let callbacks = <Runtime as MiningSlotConfig>::SlotEvents::on_frame_start_weight(2);
+				assert!(
+					reserved.saturating_sub(callbacks).all_lte(
+						$crate::config::AVERAGE_ON_INITIALIZE_RATIO * $crate::config::MAXIMUM_BLOCK_WEIGHT
+					),
+					"activation hook reserves concurrent auction clearing: {reserved:?}"
+				);
+			});
 		}
 	};
 }

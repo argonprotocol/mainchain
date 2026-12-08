@@ -48,9 +48,15 @@ fn full_authority_proxy_types_allow_calls_and_delegate_management() {
 	assert_eq!(ProxyType::default(), ProxyType::Any);
 
 	for proxy_type in [ProxyType::Any, ProxyType::MiningBidRealPaysFee] {
-		assert!(ProxyType::Any.is_superset(&proxy_type));
+		assert!(<ProxyType as InstanceFilter<RuntimeCall>>::is_superset(
+			&ProxyType::Any,
+			&proxy_type
+		));
 		assert_eq!(
-			ProxyType::MiningBidRealPaysFee.is_superset(&proxy_type),
+			<ProxyType as InstanceFilter<RuntimeCall>>::is_superset(
+				&ProxyType::MiningBidRealPaysFee,
+				&proxy_type
+			),
 			proxy_type == ProxyType::MiningBidRealPaysFee
 		);
 	}
@@ -82,7 +88,7 @@ fn mining_bid_proxy_only_allows_bids_and_simple_bid_batches() {
 	});
 	let remark = RuntimeCall::System(frame_system::Call::remark { remark: vec![] });
 	let nested_batch =
-		RuntimeCall::Utility(pallet_utility::Call::batch { calls: vec![bid.clone()] });
+		RuntimeCall::Utility(pallet_utility::Call::batch { calls: vec![bid.clone().into()] });
 	assert!(ProxyType::MiningBidRealPaysFee.filter(&bid));
 	assert!(!ProxyType::MiningBidRealPaysFee.filter(&remark));
 
@@ -91,6 +97,7 @@ fn mining_bid_proxy_only_allows_bids_and_simple_bid_batches() {
 		(vec![bid, remark], false),
 		(vec![nested_batch], false),
 	] {
+		let calls = calls.into_iter().map(crate::TransactionalCall::from).collect::<Vec<_>>();
 		for batch in [
 			pallet_utility::Call::batch { calls: calls.clone() },
 			pallet_utility::Call::batch_all { calls: calls.clone() },

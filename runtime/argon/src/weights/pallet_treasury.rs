@@ -8,6 +8,7 @@
 //! WASM-EXECUTION: `Compiled`, CHAIN: `None`, DB CACHE: 1024
 
 // Reproduce with scripts/benchmark.sh for the matching runtime.
+// Refreshed provider_return_withheld_rewards, distribute_bid_pool: 2026-12-07, 50 steps, 20 repeats.
 
 #![cfg_attr(rustfmt, rustfmt_skip)]
 #![allow(unused_parens)]
@@ -21,6 +22,24 @@ use core::marker::PhantomData;
 /// Weight functions for `pallet_treasury`.
 pub struct WeightInfo<T>(PhantomData<T>);
 impl<T: frame_system::Config> pallet_treasury::WeightInfo for WeightInfo<T> {
+	/// Storage: `Treasury::RewardReserves` (r:1 w:1)
+	/// Proof: `Treasury::RewardReserves` (`max_values`: Some(1), `max_size`: Some(96), added: 591, mode: `MaxEncodedLen`)
+	/// Storage: `System::Account` (r:1 w:1)
+	/// Proof: `System::Account` (`max_values`: None, `max_size`: Some(128), added: 2603, mode: `MaxEncodedLen`)
+	/// Storage: `Mint::BlockMintAction` (r:1 w:1)
+	/// Proof: `Mint::BlockMintAction` (`max_values`: Some(1), `max_size`: Some(52), added: 547, mode: `MaxEncodedLen`)
+	/// Storage: `Mint::MintedBitcoinMicrogons` (r:1 w:1)
+	/// Proof: `Mint::MintedBitcoinMicrogons` (`max_values`: Some(1), `max_size`: Some(16), added: 511, mode: `MaxEncodedLen`)
+	fn provider_return_withheld_rewards() -> Weight {
+		// Proof Size summary in bytes:
+		//  Measured:  `52`
+		//  Estimated: `3593`
+		// Minimum execution time: 21_000_000 picoseconds.
+		Weight::from_parts(22_000_000, 3593)
+			.saturating_add(T::DbWeight::get().reads(4))
+			.saturating_add(T::DbWeight::get().writes(4))
+		}
+
 	/// Storage: `Treasury::StabilizerPoolRewardFrames` (r:1 w:1)
 	/// Proof: `Treasury::StabilizerPoolRewardFrames` (`max_values`: None, `max_size`: Some(49), added: 2524, mode: `MaxEncodedLen`)
 	fn finalize_stabilizer_frame_rewards() -> Weight {
@@ -487,16 +506,20 @@ impl<T: frame_system::Config> pallet_treasury::WeightInfo for WeightInfo<T> {
 	/// Proof: `Treasury::CurrentFrameRewardTaperingPolicy` (`max_values`: Some(1), `max_size`: Some(183), added: 678, mode: `MaxEncodedLen`)
 	/// Storage: `Treasury::RewardReserves` (r:1 w:1)
 	/// Proof: `Treasury::RewardReserves` (`max_values`: Some(1), `max_size`: Some(96), added: 591, mode: `MaxEncodedLen`)
+	/// Storage: `Mint::BlockMintAction` (r:1 w:1)
+	/// Proof: `Mint::BlockMintAction` (`max_values`: Some(1), `max_size`: Some(52), added: 547, mode: `MaxEncodedLen`)
+	/// Storage: `Mint::MintedBitcoinMicrogons` (r:1 w:1)
+	/// Proof: `Mint::MintedBitcoinMicrogons` (`max_values`: Some(1), `max_size`: Some(16), added: 511, mode: `MaxEncodedLen`)
 	/// Storage: `Treasury::StabilizerPoolRewardFrames` (r:1 w:1)
 	/// Proof: `Treasury::StabilizerPoolRewardFrames` (`max_values`: None, `max_size`: Some(49), added: 2524, mode: `MaxEncodedLen`)
 	fn distribute_bid_pool() -> Weight {
 		// Proof Size summary in bytes:
 		//  Measured:  `8938`
 		//  Estimated: `14791`
-		// Minimum execution time: 8_543_000_000 picoseconds.
-		Weight::from_parts(8_660_000_000, 14791)
-			.saturating_add(T::DbWeight::get().reads(8))
-			.saturating_add(T::DbWeight::get().writes(8))
+		// Minimum execution time: 8_101_000_000 picoseconds.
+		Weight::from_parts(8_396_000_000, 14791)
+			.saturating_add(T::DbWeight::get().reads(10))
+			.saturating_add(T::DbWeight::get().writes(10))
 		}
 	/// Storage: `Treasury::RewardTaperingPolicy` (r:1 w:0)
 	/// Proof: `Treasury::RewardTaperingPolicy` (`max_values`: Some(1), `max_size`: Some(175), added: 670, mode: `MaxEncodedLen`)

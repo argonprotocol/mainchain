@@ -5,18 +5,21 @@
 
 extern crate alloc;
 
+use alloc::collections::BTreeMap;
+
 pub use argon_primitives::treasury::CollectAmounts;
 use argon_primitives::{
 	treasury::{
-		BitcoinLockPosition, BitcoinLockPositionProvider, CollectSource, EarningsIndexValues,
-		EarningsSettlementProvider, IndexedEarningsPosition, NetworkPositionQuantities,
-		PositionQuantities, PositionQuantity, TreasuryPositionProvider, UpstreamPosition,
-		VaultEarningsProvider,
+		BitcoinLockPosition, BitcoinLockPositionProvider, CollectPayout, CollectSource,
+		EarningsIndexValues, EarningsSettlementProvider, IndexedEarningsPosition,
+		NetworkPositionQuantities, PositionQuantities, PositionQuantity, TreasuryPositionProvider,
+		TreasuryRewardProvider, UpstreamPosition, VaultEarningsProvider,
 	},
+	AccountCommitmentBalances, AccountCommitmentsError, AccountCommitmentsProvider,
 	BlockRewardAccountsProvider, BurnEventHandler, MiningFrameTransitionProvider,
 	MiningFrameTransitionProviderWeightInfo, OperationalAccountProvider,
-	OperationalAccountProviderWeightInfo, PriceProvider, PriceProviderWeightInfo,
-	TreasuryPoolProvider, VaultId, MICROGONS_PER_ARGON,
+	OperationalAccountProviderWeightInfo, PriceProvider, TreasuryPoolProvider, VaultId,
+	MICROGONS_PER_ARGON,
 };
 use frame_support::{
 	traits::{
@@ -28,7 +31,10 @@ use frame_support::{
 };
 pub use pallet::*;
 use pallet_prelude::*;
-use polkadot_sdk::sp_runtime::{traits::AccountIdConversion, ArithmeticError};
+use polkadot_sdk::{
+	sp_arithmetic::{helpers_128bit::multiply_by_rational_with_rounding, Rounding},
+	sp_runtime::{traits::AccountIdConversion, ArithmeticError},
+};
 pub use weights::{ProviderWeightAdapter, WeightInfo};
 #[cfg(feature = "runtime-benchmarks")]
 mod benchmarking;
@@ -78,6 +84,10 @@ pub mod pallet {
 		type TreasuryPoolProvider: TreasuryPoolProvider<Self::AccountId, Balance = Self::Balance>;
 		/// Source for registered stabilizer pool positions and their claim cursors.
 		type EarningsSettlementProvider: EarningsSettlementProvider<Self::AccountId>;
+		/// Current commitment share, resolved for the owner of the earnings.
+		type AccountCommitments: AccountCommitmentsProvider<Self::AccountId, Self::RuntimeCall>;
+		/// Burns withheld ARGON and assigns its unissued value to Treasury reserves.
+		type RewardReserves: TreasuryRewardProvider<Balance = Self::Balance>;
 		/// Vault-owned collection checks and source revenue bookkeeping.
 		type VaultEarningsProvider: VaultEarningsProvider<Self::AccountId, Self::Balance>;
 		/// Account that holds issued backing for committed collections.
@@ -86,6 +96,8 @@ pub mod pallet {
 		/// Maximum ready quantity changes settled by one Collect.
 		#[pallet::constant]
 		type MaxEarningChangesPerCall: Get<u32>;
+		/// Number of earning frames covered by an accepted mining bid.
+		type FramesPerMiningTerm: Get<u32>;
 		/// Financial day used for next-frame quantity activation.
 		type MiningFrameTransitionProvider: MiningFrameTransitionProvider;
 		/// Completed-frame ARGNOT prices in microgons per whole ARGNOT.
@@ -140,19 +152,25 @@ pub mod pallet {
 		/// Cumulative ARGON microgons per seat already assigned to this account.
 		#[codec(compact)]
 		pub mining_mint_checkpoint: Balance,
-		/// Funded block rewards and fees for one earning frame. Collectable only after that frame
-		/// closes; moved to accrued earnings on the next mining reward or collection.
-		pub pending_mining_rewards: Option<PendingMiningRewards<Balance>>,
+		/// Block rewards and fees awaiting settlement, indexed by earning frame modulo two.
+		/// The block that rotates seats belongs to the closing frame.
+		pub pending_mining_rewards: [Option<PendingMiningRewards<Balance>>; 2],
 		/// Aggregate accepted ARGON bid cost of this rewards account's active mining seats, in
 		/// microgons. Activation adds the full bid; retirement removes it. Principal and return
 		/// thresholds remain owned by Account Commitments.
 		#[codec(compact)]
 		pub mining_cost_basis_microgons: Balance,
 		/// Lifetime ARGON value of settled ARGNOT mining rewards, in microgons. Each earning
-		/// frame's quantity is valued once at its frozen average; collection leaves this
-		/// unchanged. None preserves an unavailable valuation when a required price is absent or
-		/// totals overflow.
+		/// frame uses its frozen average, falling back to the current quote at settlement. None
+		/// records that a frame could not be valued or that the lifetime total overflowed.
 		pub mining_micronot_value_in_microgons: Option<Balance>,
+		/// Closed-frame mining profit awaiting Collect, in each source's native units.
+		/// Any excess in the accrued mining buckets is an unpaid bid recovery, retried on
+		/// settlement.
+		pub uncollected_mining_profit: MiningProfit<Balance>,
+		/// Lifetime rewards withheld from this position. Mining burns are recorded in their
+		/// native units, including the ARGONOT burn counter in `mining_micronots`.
+		pub withheld: CollectAmounts<Balance>,
 	}
 
 	#[derive(
@@ -185,6 +203,51 @@ pub mod pallet {
 		/// Completed earning frame whose allocation and seat changes committed together.
 		pub last_processed_frame: Option<FrameId>,
 	}
+
+	#[derive(
+		Encode,
+		Decode,
+		DecodeWithMemTracking,
+		Clone,
+		Debug,
+		Default,
+		PartialEq,
+		Eq,
+		TypeInfo,
+		MaxEncodedLen,
+	)]
+	pub struct MiningProfit<Balance: Codec + MaxEncodedLen> {
+		/// ARGON block rewards and fees above the daily bid cost.
+		#[codec(compact)]
+		pub block_reward_microgons: Balance,
+		/// ARGONOT block rewards above the daily bid cost.
+		#[codec(compact)]
+		pub block_reward_micronots: Balance,
+		/// ARGON expansion mints above the daily bid cost.
+		#[codec(compact)]
+		pub expansion_mint_microgons: Balance,
+	}
+
+	#[derive(
+		Encode, Decode, DecodeWithMemTracking, Clone, Debug, PartialEq, Eq, TypeInfo, MaxEncodedLen,
+	)]
+	pub struct FrameMiningMint<Balance: Codec + MaxEncodedLen> {
+		/// Completed mining frame in which the seats earned this mint.
+		#[codec(compact)]
+		pub frame_id: FrameId,
+		/// ARGON minted for one eligible seat in this frame.
+		#[codec(compact)]
+		pub microgons_per_seat: Balance,
+	}
+
+	/// Per-frame increments of the mining mint index, oldest first. One mining term covers
+	/// every active seat through retirement so its bid cost can be applied frame by frame.
+	#[pallet::storage]
+	pub type MiningMintPerSeatByFrame<T: Config> = StorageValue<
+		_,
+		BoundedVec<FrameMiningMint<T::Balance>, T::FramesPerMiningTerm>,
+		ValueQuery,
+	>;
 
 	/// Expansion mint progress is independent of Treasury's financial indexes.
 	#[pallet::storage]
@@ -318,7 +381,7 @@ pub mod pallet {
 		/// Accounts whose pending ARGNOT rewards still reference this frame. The last settlement
 		/// removes the frame record, including its price.
 		pub pending_accounts: u32,
-		/// Immutable frame average in microgons per whole ARGNOT, captured after frame closure.
+		/// Quote in microgons per ARGONOT, frozen when the earning frame closes.
 		pub microgons_per_argonot: Option<Balance>,
 	}
 
@@ -331,6 +394,9 @@ pub mod pallet {
 	pub enum Error<T> {
 		/// An account quantity transition still refers to a missing retained boundary.
 		MissingEarningsBoundary,
+		/// More ready indexed changes remain than one call can settle. Collect again before
+		/// approving an early withdrawal so its valuation cannot omit earned funds.
+		EarningsSettlementIncomplete,
 		/// Indexed frames must commit once and in their allocation order.
 		EarningsFrameOutOfOrder,
 		/// A nonzero indexed allocation requires eligible quantity.
@@ -339,10 +405,16 @@ pub mod pallet {
 		InsufficientVaultEarnings,
 		/// The caller and beneficiary do not share a registered operational account.
 		NotLinkedAccount,
+		/// Expansion mints must be allocated across eligible seats through the mining mint index.
+		MiningMintRequiresSeatAllocation,
 	}
 
 	#[pallet::hooks]
 	impl<T: Config> Hooks<BlockNumberFor<T>> for Pallet<T> {
+		fn integrity_test() {
+			assert!(T::FramesPerMiningTerm::get() > 0, "mining bids must cover at least one frame");
+		}
+
 		fn on_initialize(_: BlockNumberFor<T>) -> Weight {
 			let transition_weight = <T::MiningFrameTransitionProvider as MiningFrameTransitionProvider>::Weights::is_new_frame_started();
 			let Some(frame) = T::MiningFrameTransitionProvider::is_new_frame_started() else {
@@ -351,16 +423,15 @@ pub mod pallet {
 			let completed_frame = frame.saturating_sub(1);
 			// Price Index runs before Treasury Positions and finalizes the completed frame first.
 			MiningArgonotPriceByFrame::<T>::mutate_exists(completed_frame, |record| {
-				if let Some(record) = record &&
-					record.microgons_per_argonot.is_none()
-				{
-					record.microgons_per_argonot =
-						T::PriceProvider::get_average_microgons_per_argonot(completed_frame);
+				if let Some(record) = record {
+					if record.microgons_per_argonot.is_none() {
+						record.microgons_per_argonot = Self::mining_argonot_price(completed_frame);
+					}
 				}
 			});
-			transition_weight.saturating_add(T::WeightInfo::on_initialize()).saturating_add(
-				<T::PriceProvider as PriceProvider<T::Balance>>::Weights::get_average_microgons_per_argonot()
-			)
+			transition_weight
+				.saturating_add(T::WeightInfo::on_initialize())
+				.saturating_add(weights::mining_argonot_price::<T>())
 		}
 		#[cfg(feature = "try-runtime")]
 		fn try_state(_: BlockNumberFor<T>) -> Result<(), sp_runtime::TryRuntimeError> {
@@ -380,12 +451,16 @@ pub mod pallet {
 			/// Paid amounts by earnings source, in microgons or mining micronots.
 			amounts: CollectAmounts<T::Balance>,
 		},
+		/// Rewards withheld at collection, in the native units of each source.
+		RewardsWithheld { account: T::AccountId, amounts: CollectAmounts<T::Balance> },
 		/// Source earnings backed in custody, before assignment to individual owners.
 		CollectFunded { amounts: CollectAmounts<T::Balance> },
 		/// Already backed earnings assigned to the beneficiary.
 		CollectAccrued { account: T::AccountId, source: CollectSource, amount: T::Balance },
 		/// Funded allocations added to the cumulative bond/stake indexes, once per frame.
 		FrameEarningsIndexed { frame_id: FrameId, amounts: CollectAmounts<T::Balance> },
+		/// Recovered mining bid cost paid directly to the rewards account at frame settlement.
+		MiningInvestmentRecovered { account: T::AccountId, amounts: CollectAmounts<T::Balance> },
 	}
 
 	#[pallet::call]
@@ -418,7 +493,7 @@ pub mod pallet {
 	}
 
 	impl<T: Config> Pallet<T> {
-		fn collect_account_earnings(
+		pub(crate) fn collect_account_earnings(
 			account: &T::AccountId,
 			recipient: &T::AccountId,
 		) -> DispatchResult {
@@ -426,16 +501,55 @@ pub mod pallet {
 			Self::settle_account_indexes(account)?;
 
 			let Some(mut position) = PositionsByAccount::<T>::get(account) else { return Ok(()) };
-			let settled_frame = if position.pending_mining_rewards.is_some() {
-				let current_frame = T::MiningFrameTransitionProvider::get_current_frame_id();
-				Self::settle_pending_mining_rewards(&mut position, current_frame)
-			} else {
-				None
-			};
+			let settled_frames = Self::settle_pending_mining_rewards(&mut position);
 			Self::settle_mining_mints(&mut position)?;
-			let mut amounts = position.collect_accrued;
-			if !T::VaultEarningsProvider::collect_earnings(account, amounts.vault_earnings)? {
-				amounts.vault_earnings = T::Balance::zero();
+			Self::pay_back_mining_basis(account, &mut position);
+			let mut payout = Self::collection_payout(account, &position);
+			let mut gross = payout.payable;
+			gross.saturating_accrue(&payout.withheld);
+			if !T::VaultEarningsProvider::collect_earnings(
+				account,
+				gross.vault_earnings,
+				payout.payable.vault_earnings,
+			)? {
+				// Leave blocked vault revenue in custody for a later Collect.
+				gross.vault_earnings = T::Balance::zero();
+				payout.payable.vault_earnings = T::Balance::zero();
+				payout.withheld.vault_earnings = T::Balance::zero();
+			}
+
+			let amounts = payout.payable;
+			let mining_burn = payout
+				.withheld
+				.mining_earnings
+				.checked_add(&payout.withheld.mining_mints)
+				.ok_or(ArithmeticError::Overflow)?;
+			// These rewards came from mining. Burning custody reduces issuance directly.
+			if !mining_burn.is_zero() {
+				T::Currency::burn_from(
+					&Self::account_id(),
+					mining_burn,
+					Preservation::Preserve,
+					Precision::Exact,
+					Fortitude::Force,
+				)?;
+			}
+			if !payout.withheld.mining_micronots.is_zero() {
+				T::OwnershipCurrency::burn_from(
+					&Self::account_id(),
+					payout.withheld.mining_micronots,
+					Preservation::Preserve,
+					Precision::Exact,
+					Fortitude::Force,
+				)?;
+			}
+
+			let mut reserve_rewards = payout.withheld;
+			reserve_rewards.mining_earnings = T::Balance::zero();
+			reserve_rewards.mining_mints = T::Balance::zero();
+			reserve_rewards.mining_micronots = T::Balance::zero();
+			if !reserve_rewards.is_zero() {
+				T::RewardReserves::return_withheld_rewards(&reserve_rewards)?;
 			}
 
 			let argons = amounts.total_argons();
@@ -455,12 +569,24 @@ pub mod pallet {
 					Preservation::Preserve,
 				)?;
 			}
-			CollectTotals::<T>::mutate(|totals| totals.collected.saturating_accrue(&amounts));
+			CollectTotals::<T>::mutate(|totals| {
+				totals.collected.saturating_accrue(&amounts);
+				totals.withheld.saturating_accrue(&payout.withheld);
+			});
 			position.collected.saturating_accrue(&amounts);
-			position.collect_accrued.saturating_reduce(&amounts);
+			position.withheld.saturating_accrue(&payout.withheld);
+			position.collect_accrued.saturating_reduce(&gross);
+			position.uncollected_mining_profit = MiningProfit::default();
 			PositionsByAccount::<T>::insert(account, position);
-			if let Some(frame) = settled_frame {
+			for frame in settled_frames.into_iter().flatten() {
 				Self::release_mining_argonot_frame(frame);
+			}
+
+			if !payout.withheld.is_zero() {
+				Self::deposit_event(Event::RewardsWithheld {
+					account: account.clone(),
+					amounts: payout.withheld,
+				});
 			}
 
 			if !amounts.is_zero() {
@@ -474,8 +600,58 @@ pub mod pallet {
 		}
 	}
 
+	impl<T: Config> AccountCommitmentsProvider<T::AccountId, T::RuntimeCall> for Pallet<T> {
+		type Weights = ProviderWeightAdapter<T>;
+
+		fn non_wallet_balances(
+			accounts: &[T::AccountId],
+		) -> Result<AccountCommitmentBalances, DispatchError> {
+			let mut balances = AccountCommitmentBalances::default();
+			for account in accounts {
+				balances.microgons.ensure_add_assign(Self::mining_cost_basis(account).into())?;
+			}
+			Ok(balances)
+		}
+
+		fn ensure_principal_exit_allowed(
+			accounts: &[T::AccountId],
+		) -> Result<(), AccountCommitmentsError> {
+			for account in accounts {
+				ensure!(
+					Self::uncollected_earnings(account)?.is_zero(),
+					AccountCommitmentsError::UncollectedEarnings
+				);
+			}
+			Ok(())
+		}
+	}
+
 	impl<T: Config> TreasuryPositionProvider<T::AccountId, T::Balance> for Pallet<T> {
 		type Weights = ProviderWeightAdapter<T>;
+
+		fn uncollected_earnings(
+			account: &T::AccountId,
+		) -> Result<CollectAmounts<T::Balance>, DispatchError> {
+			let position = Self::earnings_snapshot(account)?;
+			let mut amounts = position.collect_accrued;
+			let (mints, _) = Self::calculate_mining_mints(&position)?;
+			amounts.mining_mints.ensure_add_assign(mints)?;
+
+			for pending in position.pending_mining_rewards.into_iter().flatten() {
+				amounts.mining_earnings.ensure_add_assign(pending.microgons)?;
+				amounts.mining_micronots.ensure_add_assign(pending.micronots)?;
+			}
+			Ok(amounts)
+		}
+
+		fn collection_preview(
+			account: &T::AccountId,
+		) -> Result<CollectPayout<T::Balance>, DispatchError> {
+			let mut position = Self::earnings_snapshot(account)?;
+			Self::settle_pending_mining_rewards(&mut position);
+			Self::settle_mining_mints(&mut position)?;
+			Ok(Self::collection_payout(account, &position))
+		}
 
 		fn deposit_mining_earnings<C>(
 			account: &T::AccountId,
@@ -508,6 +684,22 @@ pub mod pallet {
 				state.last_processed_frame.is_none_or(|previous| frame > previous),
 				Error::<T>::EarningsFrameOutOfOrder
 			);
+			let mut accounts = BTreeMap::<T::AccountId, (u32, u32, T::Balance, T::Balance)>::new();
+			for (account, _) in T::BlockRewardAccountsProvider::get_mint_rewards_accounts() {
+				accounts.entry(account).or_default();
+			}
+			let (retired, activated) = T::BlockRewardAccountsProvider::get_mining_seat_changes();
+			for (account, bid) in retired {
+				let (removed, _, cost, _) = accounts.entry(account).or_default();
+				*removed += 1;
+				cost.ensure_add_assign(bid.into())?;
+			}
+			for (account, bid) in activated {
+				let (_, added, _, cost) = accounts.entry(account).or_default();
+				*added += 1;
+				cost.ensure_add_assign(bid.into())?;
+			}
+
 			let result = (|| {
 				let amount = per_seat
 					.checked_mul(&u128::from(seats).into())
@@ -517,6 +709,10 @@ pub mod pallet {
 					.checked_add(&per_seat)
 					.ok_or(ArithmeticError::Overflow)?;
 				Self::fund(CollectSource::MiningMints, amount)?;
+				MiningMintPerSeatByFrame::<T>::mutate(|history| {
+					let mint = FrameMiningMint { frame_id: frame, microgons_per_seat: per_seat };
+					let _ = history.force_insert_keep_right(history.len(), mint);
+				});
 				state.microgons_per_seat = index;
 				Ok(true)
 			})();
@@ -524,22 +720,16 @@ pub mod pallet {
 			state.last_processed_frame = Some(frame);
 			MiningMintIndex::<T>::put(state);
 
-			// Settle the completed frame before replacing its seats and accepted bid costs.
-			let (retired, activated) = T::BlockRewardAccountsProvider::get_mining_seat_changes();
-			for (account, bid) in retired {
+			// Each rewards account is settled once with its closing-frame seats and bid cost,
+			// then receives the combined retirement/activation change.
+			for (account, (removed, added, removed_cost, added_cost)) in accounts {
 				if let Err(error) =
-					Self::mining_seats_changed(&account, 1, 0, bid.into(), T::Balance::zero())
+					Self::mining_seats_changed(&account, removed, added, removed_cost, added_cost)
 				{
-					log::error!("Failed to retire mining seat for {account:?}: {error:?}");
+					log::error!("Failed to settle mining frame for {account:?}: {error:?}");
 				}
 			}
-			for (account, bid) in activated {
-				if let Err(error) =
-					Self::mining_seats_changed(&account, 0, 1, T::Balance::zero(), bid.into())
-				{
-					log::error!("Failed to activate mining seat for {account:?}: {error:?}");
-				}
-			}
+
 			result
 		}
 
@@ -555,13 +745,7 @@ pub mod pallet {
 					ensure!(removed == 0, ArithmeticError::Underflow);
 					ensure!(removed_cost.is_zero(), ArithmeticError::Underflow);
 				}
-				let position = match record {
-					Some(position) => {
-						Self::settle_mining_mints(position)?;
-						position
-					},
-					None => record.insert(Self::new_position(account)),
-				};
+				let position = record.get_or_insert_with(|| Self::new_position(account));
 				let mining_seats = position
 					.mining_seats
 					.checked_sub(removed)
@@ -574,6 +758,12 @@ pub mod pallet {
 					.ok_or(ArithmeticError::Underflow)?
 					.checked_add(&added_cost)
 					.ok_or(ArithmeticError::Overflow)?;
+				let settled_frames = Self::settle_pending_mining_rewards(position);
+				Self::settle_mining_mints(position)?;
+				Self::pay_back_mining_basis(account, position);
+				for frame in settled_frames.into_iter().flatten() {
+					Self::release_mining_argonot_frame(frame);
+				}
 				position.mining_seats = mining_seats;
 				position.mining_cost_basis_microgons = cost_basis;
 				Ok(())
@@ -590,12 +780,7 @@ pub mod pallet {
 			let Some(mut position) = PositionsByAccount::<T>::get(account) else {
 				return Some(T::Balance::zero())
 			};
-			if position.pending_mining_rewards.is_some() {
-				let _ = Self::settle_pending_mining_rewards(
-					&mut position,
-					T::MiningFrameTransitionProvider::get_current_frame_id(),
-				);
-			}
+			Self::settle_pending_mining_rewards(&mut position);
 			position.mining_micronot_value_in_microgons
 		}
 
@@ -604,6 +789,10 @@ pub mod pallet {
 			source: CollectSource,
 			amount: T::Balance,
 		) -> DispatchResult {
+			ensure!(
+				source != CollectSource::MiningMints,
+				Error::<T>::MiningMintRequiresSeatAllocation
+			);
 			Self::fund(source, amount)?;
 			Self::accrue(account, source, amount)
 		}
@@ -679,29 +868,52 @@ pub mod pallet {
 				return Ok(())
 			}
 
+			ensure!(
+				source != CollectSource::MiningMints,
+				Error::<T>::MiningMintRequiresSeatAllocation
+			);
 			PositionsByAccount::<T>::mutate(account, |record| {
 				let position = record.get_or_insert_with(|| Self::new_position(account));
 				match source {
 					CollectSource::MiningEarnings | CollectSource::MiningArgonots => {
-						let frame_id = T::MiningFrameTransitionProvider::get_current_frame_id();
-						if let Some(frame) = Self::settle_pending_mining_rewards(position, frame_id)
+						// Fees arrive before MiningSlot rotates the seats and the block subsidy
+						// arrives afterwards. Both belong to the frame that produced the block.
+						let starting_frame =
+							T::MiningFrameTransitionProvider::is_new_frame_started();
+						let frame_id = match starting_frame {
+							Some(frame) => frame.saturating_sub(1),
+							None => T::MiningFrameTransitionProvider::get_current_frame_id(),
+						};
+						let slot = (frame_id % 2) as usize;
+						if position.pending_mining_rewards[slot].as_ref().map(|r| r.frame_id) !=
+							Some(frame_id)
 						{
-							Self::release_mining_argonot_frame(frame);
-						}
-						let pending = position.pending_mining_rewards.get_or_insert_with(|| {
-							PendingMiningRewards {
-								frame_id,
-								microgons: T::Balance::zero(),
-								micronots: T::Balance::zero(),
+							for frame in
+								Self::settle_pending_mining_rewards(position).into_iter().flatten()
+							{
+								Self::release_mining_argonot_frame(frame);
 							}
-						});
+						}
+						let pending =
+							position.pending_mining_rewards[slot].get_or_insert_with(|| {
+								PendingMiningRewards {
+									frame_id,
+									microgons: T::Balance::zero(),
+									micronots: T::Balance::zero(),
+								}
+							});
 						if source == CollectSource::MiningEarnings {
 							pending.microgons.saturating_accrue(amount);
 						} else {
 							if pending.micronots.is_zero() {
 								MiningArgonotPriceByFrame::<T>::mutate(frame_id, |record| {
-									let record =
-										record.get_or_insert_with(MiningArgonotFrame::default);
+									let record = record.get_or_insert_with(|| MiningArgonotFrame {
+										// The closing block can earn the frame's first ARGONOT
+										// after on_initialize has already sampled pending frames.
+										microgons_per_argonot: starting_frame
+											.and_then(|_| Self::mining_argonot_price(frame_id)),
+										pending_accounts: 0,
+									});
 									record.pending_accounts.saturating_accrue(1);
 								});
 							}
@@ -971,7 +1183,23 @@ pub mod pallet {
 			position: &mut Position<T::Balance>,
 			max_changes: u32,
 		) -> DispatchResult {
+			let settled_frames = Self::calculate_indexed_earnings(account, position, max_changes)?;
+			for frame in settled_frames {
+				EarningPositionChanges::<T>::remove(account, frame);
+				Self::release_earnings_boundary(frame)?;
+			}
+			Ok(())
+		}
+
+		/// Apply retained index boundaries to a local snapshot. Mutating callers consume the
+		/// returned frames only after calculation succeeds; reads leave every boundary intact.
+		fn calculate_indexed_earnings(
+			account: &T::AccountId,
+			position: &mut Position<T::Balance>,
+			max_changes: u32,
+		) -> Result<Vec<FrameId>, DispatchError> {
 			let state = EarningsIndexes::<T>::get();
+			let mut settled_frames = Vec::new();
 
 			for _ in 0..max_changes {
 				let Some(frame) = position.earning_positions.next_change_frame else { break };
@@ -987,7 +1215,7 @@ pub mod pallet {
 					.ok_or(Error::<T>::MissingEarningsBoundary)?;
 				Self::settle_to(position, boundary);
 
-				let change = EarningPositionChanges::<T>::take(account, frame)
+				let change = EarningPositionChanges::<T>::get(account, frame)
 					.ok_or(Error::<T>::MissingEarningsBoundary)?;
 				position.earning_positions.bonds.quantity = change.quantities.bonds;
 				position.earning_positions.stakes.quantity = change.quantities.stakes;
@@ -997,7 +1225,7 @@ pub mod pallet {
 				if change.next_frame.is_none() {
 					position.earning_positions.last_change_frame = None;
 				}
-				Self::release_earnings_boundary(frame)?;
+				settled_frames.push(frame);
 			}
 
 			let has_ready_change =
@@ -1009,7 +1237,7 @@ pub mod pallet {
 			if !has_ready_change {
 				Self::settle_to(position, state.values);
 			}
-			Ok(())
+			Ok(settled_frames)
 		}
 
 		fn settle_to(position: &mut Position<T::Balance>, values: EarningsIndexValues) {
@@ -1110,36 +1338,169 @@ pub mod pallet {
 			Ok(())
 		}
 
-		/// Projects settlement without storage writes; release the returned price reference only
-		/// after saving the position. Provider getters discard it and remain read-only.
-		fn settle_pending_mining_rewards(
-			position: &mut Position<T::Balance>,
-			current_frame: FrameId,
-		) -> Option<FrameId> {
-			let pending = position.pending_mining_rewards.as_ref()?;
-			if pending.frame_id >= current_frame {
-				return None
+		/// Pay mining bid-cost basis back to the rewards account. A failed payment stays backed in
+		/// the position and is retried at its next settlement, without blocking seat rotation.
+		fn pay_back_mining_basis(account: &T::AccountId, position: &mut Position<T::Balance>) {
+			let profit = &position.uncollected_mining_profit;
+			let accrued = &position.collect_accrued;
+			let mut recovered = CollectAmounts {
+				mining_earnings: accrued
+					.mining_earnings
+					.saturating_sub(profit.block_reward_microgons),
+				mining_mints: accrued.mining_mints.saturating_sub(profit.expansion_mint_microgons),
+				mining_micronots: accrued
+					.mining_micronots
+					.saturating_sub(profit.block_reward_micronots),
+				..Default::default()
+			};
+			let microgons = recovered.total_argons();
+			if !microgons.is_zero() {
+				if let Err(error) = T::Currency::transfer(
+					&Self::account_id(),
+					account,
+					microgons,
+					Preservation::Preserve,
+				) {
+					log::warn!("Mining ARGON recovery for {account:?} remains unpaid: {error:?}");
+					recovered.mining_earnings = T::Balance::zero();
+					recovered.mining_mints = T::Balance::zero();
+				}
 			}
-			let mut value = position.mining_micronot_value_in_microgons;
-			let mut settled_frame = None;
-			if !pending.micronots.is_zero() {
-				settled_frame = Some(pending.frame_id);
-				let price = MiningArgonotPriceByFrame::<T>::get(pending.frame_id)
-					.and_then(|record| record.microgons_per_argonot)
-					.or_else(|| {
-						T::PriceProvider::get_average_microgons_per_argonot(pending.frame_id)
-					});
-				value = value.and_then(|total| {
-					let amount = Self::micronot_value(pending.micronots, price?)?;
-					total.checked_add(&amount)
-				});
+			if !recovered.mining_micronots.is_zero() {
+				if let Err(error) = T::OwnershipCurrency::transfer(
+					&Self::account_id(),
+					account,
+					recovered.mining_micronots,
+					Preservation::Preserve,
+				) {
+					log::warn!("Mining ARGONOT recovery for {account:?} remains unpaid: {error:?}");
+					recovered.mining_micronots = T::Balance::zero();
+				}
+			}
+			if recovered.is_zero() {
+				return
 			}
 
-			position.collect_accrued.mining_earnings.saturating_accrue(pending.microgons);
-			position.collect_accrued.mining_micronots.saturating_accrue(pending.micronots);
-			position.mining_micronot_value_in_microgons = value;
-			position.pending_mining_rewards = None;
-			settled_frame
+			position.collect_accrued.saturating_reduce(&recovered);
+			CollectTotals::<T>::mutate(|totals| {
+				// Only the earnings retained in custody remain funded for Collect.
+				totals.funded.saturating_reduce(&recovered);
+			});
+			Self::deposit_event(Event::MiningInvestmentRecovered {
+				account: account.clone(),
+				amounts: recovered,
+			});
+		}
+
+		/// Project closed frames on the position. Only a caller saving the result releases the
+		/// returned frame-price references. A zero or failed mint also closes its earning frame.
+		fn settle_pending_mining_rewards(
+			position: &mut Position<T::Balance>,
+		) -> [Option<FrameId>; 2] {
+			let mut price_refs = [None; 2];
+			if position.pending_mining_rewards.iter().all(Option::is_none) {
+				return price_refs
+			}
+
+			let current = T::MiningFrameTransitionProvider::get_current_frame_id();
+			let mint = MiningMintIndex::<T>::get();
+			// Only the immediately preceding frame can still be awaiting on_finalize. Older
+			// frames have passed their sole mint opportunity, including frames with no allocation.
+			let closed = mint.last_processed_frame.max(current.checked_sub(2));
+			let Some(closed) = closed else { return price_refs };
+			let Some(last_frame) = current.checked_sub(1) else { return price_refs };
+			let closed_through = closed.min(last_frame);
+			let frame_cost = Self::mining_frame_cost(position);
+			let mut mint_history = None;
+			for (index, price_ref) in price_refs.iter_mut().enumerate() {
+				let Some(pending) = position.pending_mining_rewards[index]
+					.take_if(|pending| pending.frame_id <= closed_through)
+				else {
+					continue
+				};
+
+				// Indexed mints have their own checkpoint. They cover the first part of this
+				// frame's bid before direct rewards can use the rest.
+				let mut cost = frame_cost;
+				if !cost.is_zero() && position.mining_seats > 0 {
+					let history =
+						mint_history.get_or_insert_with(MiningMintPerSeatByFrame::<T>::get);
+					if let Some(mint) =
+						history.iter().find(|mint| mint.frame_id == pending.frame_id)
+					{
+						let seats = u128::from(position.mining_seats).into();
+						cost.saturating_reduce(mint.microgons_per_seat.saturating_mul(seats));
+					}
+				}
+
+				if !pending.micronots.is_zero() {
+					Self::settle_frame_argonots(
+						position,
+						pending.frame_id,
+						pending.micronots,
+						&mut cost,
+					);
+					*price_ref = Some(pending.frame_id);
+				}
+				position
+					.uncollected_mining_profit
+					.block_reward_microgons
+					.saturating_accrue(pending.microgons.saturating_sub(cost));
+				position.collect_accrued.mining_earnings.saturating_accrue(pending.microgons);
+			}
+			price_refs
+		}
+
+		/// Use whole micronots to cover the remaining daily bid, rounding the last micronot up.
+		fn settle_frame_argonots(
+			position: &mut Position<T::Balance>,
+			frame: FrameId,
+			micronots: T::Balance,
+			cost: &mut T::Balance,
+		) {
+			let price = MiningArgonotPriceByFrame::<T>::get(frame)
+				.and_then(|record| record.microgons_per_argonot)
+				.filter(|price| !price.is_zero())
+				.or_else(|| Self::mining_argonot_price(frame));
+			let value = price.and_then(|price| Self::micronot_value(micronots, price));
+			position.mining_micronot_value_in_microgons = position
+				.mining_micronot_value_in_microgons
+				.and_then(|total| total.checked_add(&value?));
+			position.collect_accrued.mining_micronots.saturating_accrue(micronots);
+
+			let covered = if cost.is_zero() {
+				T::Balance::zero()
+			} else if let Some(price) = price {
+				let units = multiply_by_rational_with_rounding(
+					(*cost).into(),
+					MICROGONS_PER_ARGON,
+					price.into(),
+					Rounding::Up,
+				);
+				// A valuation above the balance range covers the entire bid.
+				cost.saturating_reduce(value.unwrap_or(*cost));
+				micronots.min(units.unwrap_or(u128::MAX).into())
+			} else {
+				// Pay the unpriced micronots in full. The bid can still be covered by ARGON.
+				micronots
+			};
+			position
+				.uncollected_mining_profit
+				.block_reward_micronots
+				.saturating_accrue(micronots.saturating_sub(covered));
+		}
+
+		fn mining_argonot_price(frame: FrameId) -> Option<T::Balance> {
+			T::PriceProvider::get_average_microgons_per_argonot(frame)
+				.filter(|price| !price.is_zero())
+				.or_else(|| {
+					T::PriceProvider::get_microgons_per_argonot().filter(|price| !price.is_zero())
+				})
+		}
+
+		fn mining_frame_cost(position: &Position<T::Balance>) -> T::Balance {
+			let bid_in_microgons: u128 = position.mining_cost_basis_microgons.into();
+			(bid_in_microgons / u128::from(T::FramesPerMiningTerm::get().max(1))).into()
 		}
 
 		fn release_mining_argonot_frame(frame: FrameId) {
@@ -1157,27 +1518,119 @@ pub mod pallet {
 			micronots: T::Balance,
 			microgons_per_argonot: T::Balance,
 		) -> Option<T::Balance> {
-			let price = FixedU128::checked_from_rational::<u128, u128>(
+			multiply_by_rational_with_rounding(
+				micronots.into(),
 				microgons_per_argonot.into(),
 				MICROGONS_PER_ARGON,
-			)?;
-			price.checked_mul_int::<u128>(micronots.into()).map(Into::into)
+				Rounding::Down,
+			)
+			.map(Into::into)
 		}
 
 		fn settle_mining_mints(position: &mut Position<T::Balance>) -> DispatchResult {
+			let (amount, index) = Self::calculate_mining_mints(position)?;
+			position.collect_accrued.mining_mints.ensure_add_assign(amount)?;
+
+			if !amount.is_zero() {
+				let cost = Self::mining_frame_cost(position);
+				let seats = u128::from(position.mining_seats).into();
+
+				// Walk the cumulative index back to the account's last settled mint.
+				let mut frame_end_index = index;
+				for mint in MiningMintPerSeatByFrame::<T>::get().iter().rev() {
+					if frame_end_index <= position.mining_mint_checkpoint {
+						break
+					}
+
+					let frame_mint = mint.microgons_per_seat.saturating_mul(seats);
+					position
+						.uncollected_mining_profit
+						.expansion_mint_microgons
+						.saturating_accrue(frame_mint.saturating_sub(cost));
+					frame_end_index.saturating_reduce(mint.microgons_per_seat);
+				}
+			}
+
+			position.mining_mint_checkpoint = index;
+			Ok(())
+		}
+
+		/// Read the unassigned mining mint amount and its index without advancing the checkpoint.
+		fn calculate_mining_mints(
+			position: &Position<T::Balance>,
+		) -> Result<(T::Balance, T::Balance), DispatchError> {
 			let index = MiningMintIndex::<T>::get().microgons_per_seat;
 			let amount = index
 				.checked_sub(&position.mining_mint_checkpoint)
 				.ok_or(ArithmeticError::Underflow)?
 				.checked_mul(&u128::from(position.mining_seats).into())
 				.ok_or(ArithmeticError::Overflow)?;
-			position.collect_accrued.mining_mints = position
-				.collect_accrued
-				.mining_mints
-				.checked_add(&amount)
+			Ok((amount, index))
+		}
+
+		/// Calculate the same gross earnings for read-only value and collection previews.
+		fn earnings_snapshot(
+			account: &T::AccountId,
+		) -> Result<Position<T::Balance>, DispatchError> {
+			let mut position = PositionsByAccount::<T>::get(account).unwrap_or_default();
+			Self::calculate_indexed_earnings(
+				account,
+				&mut position,
+				T::MaxEarningChangesPerCall::get(),
+			)?;
+
+			if let Some(next) = position.earning_positions.next_change_frame {
+				if let Some(processed) = EarningsIndexes::<T>::get().last_processed_frame {
+					ensure!(
+						next > processed.saturating_add(1),
+						Error::<T>::EarningsSettlementIncomplete
+					);
+				}
+			}
+			let mut amounts = position.collect_accrued;
+
+			let pool_earnings = T::EarningsSettlementProvider::uncollected_earnings(account)?;
+			amounts.stabilizer_pool_earnings = amounts
+				.stabilizer_pool_earnings
+				.checked_add(&pool_earnings.into())
 				.ok_or(ArithmeticError::Overflow)?;
-			position.mining_mint_checkpoint = index;
-			Ok(())
+
+			position.collect_accrued = amounts;
+			Ok(position)
+		}
+
+		/// Apply the current commitment share only to earnings. Unpaid bid recovery is never
+		/// collected or withheld; frame settlement pays it directly to the mining account.
+		fn collection_payout(
+			account: &T::AccountId,
+			position: &Position<T::Balance>,
+		) -> CollectPayout<T::Balance> {
+			let mut gross = position.collect_accrued;
+			let profit = &position.uncollected_mining_profit;
+			gross.mining_earnings = profit.block_reward_microgons;
+			gross.mining_micronots = profit.block_reward_micronots;
+			gross.mining_mints = profit.expansion_mint_microgons;
+
+			let share = T::AccountCommitments::reward_share(account);
+			let mut payable = gross;
+			for amount in [
+				&mut payable.bond_earnings,
+				&mut payable.stake_earnings,
+				&mut payable.bitcoin_earnings,
+				&mut payable.stabilizer_pool_earnings,
+				&mut payable.stabilizer_buy_earnings,
+				&mut payable.liquid_repayment_earnings,
+				&mut payable.vault_earnings,
+				&mut payable.mining_earnings,
+				&mut payable.mining_micronots,
+				&mut payable.mining_mints,
+			] {
+				*amount = share.mul_floor((*amount).into()).into();
+			}
+
+			let mut withheld = gross;
+			withheld.saturating_reduce(&payable);
+			CollectPayout { payable, withheld }
 		}
 
 		fn new_position(account: &T::AccountId) -> Position<T::Balance> {

@@ -149,6 +149,42 @@ mod benchmarks {
 	}
 
 	#[benchmark]
+	fn provider_return_withheld_rewards() -> Result<(), BenchmarkError> {
+		reset_benchmark_state();
+		let amount = T::Currency::minimum_balance().max(10_000u128.into());
+		let amounts = CollectAmounts {
+			bond_earnings: amount,
+			stake_earnings: amount,
+			bitcoin_earnings: amount,
+			stabilizer_pool_earnings: amount,
+			stabilizer_buy_earnings: amount,
+			liquid_repayment_earnings: amount,
+			vault_earnings: amount,
+			..Default::default()
+		};
+		let custody = T::PositionProvider::collect_account()
+			.ok_or(BenchmarkError::Stop("Missing Collect custody account"))?;
+		let minimum = T::Currency::minimum_balance();
+		let custody_balance = T::Currency::balance(&custody);
+		T::Currency::mint_into(&custody, minimum + amounts.total_argons())?;
+		let reserves = RewardReserves::<T>::get();
+
+		#[block]
+		{
+			Pallet::<T>::return_withheld_rewards(&amounts)?;
+		}
+
+		assert_eq!(T::Currency::balance(&custody), custody_balance + minimum);
+		let returned = RewardReserves::<T>::get();
+		assert_eq!(returned.argon_bonds, reserves.argon_bonds + amount);
+		assert_eq!(returned.argonot_stakes, reserves.argonot_stakes + amount);
+		assert_eq!(returned.bitcoin_liquids, reserves.bitcoin_liquids + amount);
+		assert_eq!(returned.stabilizer_pools, reserves.stabilizer_pools + amount);
+		assert_eq!(returned.liquidity_buys, reserves.liquidity_buys + amount + amount + amount);
+		Ok(())
+	}
+
+	#[benchmark]
 	fn upstream_participation() -> Result<(), BenchmarkError> {
 		reset_benchmark_state();
 		// Nominal targets apply even without upstream admission capacity state.

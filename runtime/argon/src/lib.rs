@@ -15,7 +15,7 @@ mod tests;
 mod runtime_tests;
 pub mod weights;
 
-use call_authorization::CallAuthorizationPolicy;
+use call_access::RuntimeCallAccess;
 use frame_support::weights::ConstantMultiplier;
 pub use pallet_notebook::NotebookVerifyError;
 use pallet_transaction_payment::{ConstFeeMultiplier, FungibleAdapter};
@@ -148,11 +148,14 @@ mod runtime {
 	pub type StabilizerPools = pallet_stabilizer_pools;
 	#[runtime::pallet_index(41)]
 	pub type AccountSecurity = pallet_account_security;
+	#[runtime::pallet_index(42)]
+	pub type AccountCommitments = pallet_account_commitments;
 }
 
 argon_runtime_common::call_filters!();
 argon_runtime_common::account_security_policy!();
-argon_runtime_common::vault_admin_fee_refund_policy!();
+argon_runtime_common::runtime_call_access!();
+argon_runtime_common::fee_call_filter!();
 argon_runtime_common::deal_with_fees!();
 argon_runtime_common::inject_runtime_vars!();
 argon_runtime_common::inject_common_apis!();
@@ -303,6 +306,8 @@ impl Get<FrameId> for GetCurrentFrameId {
 }
 
 impl pallet_vaults::Config for Runtime {
+	type AccountSecurity = use_unless_benchmark!(AccountSecurity, ());
+
 	type BurnEventHandler = use_unless_benchmark!(Mint, ());
 	type WeightInfo = pallet_vaults::weights::WithProviderWeights<
 		Runtime,
@@ -444,7 +449,8 @@ parameter_types! {
 }
 
 impl pallet_treasury::Config for Runtime {
-	type BurnEventHandler = use_unless_benchmark!(Mint, ());
+	// Include issuance bookkeeping in Treasury's burn measurements.
+	type BurnEventHandler = Mint;
 	type WeightInfo = pallet_treasury::weights::WithProviderWeights<
 		Runtime,
 		weights::pallet_treasury::WeightInfo<Runtime>,
@@ -532,7 +538,9 @@ impl pallet_mining_slot::Config for Runtime {
 			StabilizerBuys,
 			Vaults,
 			CrosschainTransfer,
-			OperationalAccounts
+			OperationalAccounts,
+			// Sample issuance after the other frame callbacks settle.
+			AccountCommitments
 		),
 		(GrandpaSlotRotation,)
 	);
@@ -574,6 +582,7 @@ impl pallet_grandpa::Config for Runtime {
 }
 
 impl pallet_localchain_transfer::Config for Runtime {
+	type TransferObserver = use_unless_benchmark!(AccountCommitments, ());
 	type WeightInfo = pallet_localchain_transfer::weights::WithProviderWeights<
 		Runtime,
 		weights::pallet_localchain_transfer::WeightInfo<Runtime>,
@@ -638,7 +647,7 @@ impl pallet_balances::Config<ArgonToken> for Runtime {
 
 impl pallet_multisig::Config for Runtime {
 	type RuntimeEvent = RuntimeEvent;
-	type RuntimeCall = RuntimeCall;
+	type RuntimeCall = TransactionalCall;
 	type Currency = Balances;
 	type DepositBase = DepositBase;
 	type DepositFactor = DepositFactor;
@@ -648,7 +657,7 @@ impl pallet_multisig::Config for Runtime {
 }
 impl pallet_proxy::Config for Runtime {
 	type RuntimeEvent = RuntimeEvent;
-	type RuntimeCall = RuntimeCall;
+	type RuntimeCall = TransactionalCall;
 	type Currency = Balances;
 	type ProxyType = ProxyType;
 	type ProxyDepositBase = ProxyDepositBase;
@@ -819,13 +828,13 @@ impl pallet_balances::Config<OwnershipToken> for Runtime {
 
 impl pallet_sudo::Config for Runtime {
 	type RuntimeEvent = RuntimeEvent;
-	type RuntimeCall = RuntimeCall;
+	type RuntimeCall = TransactionalCall;
 	type WeightInfo = weights::pallet_sudo::WeightInfo<Runtime>;
 }
 
 impl pallet_utility::Config for Runtime {
 	type RuntimeEvent = RuntimeEvent;
-	type RuntimeCall = RuntimeCall;
+	type RuntimeCall = TransactionalCall;
 	type PalletsOrigin = OriginCaller;
 	type WeightInfo = weights::pallet_utility::WeightInfo<Runtime>;
 }
@@ -852,6 +861,7 @@ impl pallet_crosschain_transfer::Config for Runtime {
 		EthereumVerifier,
 		benchmarking::BenchmarkCrosschainTransferEthereumVerifier
 	);
+	type GatewayTransferObserver = use_unless_benchmark!(AccountCommitments, ());
 	type OperationalAccountsHook = use_unless_benchmark!(OperationalAccounts, ());
 	type VaultProvider = use_unless_benchmark!(Vaults, benchmarking::BenchmarkBitcoinVaultProvider<Balances, AccountId, Balance>);
 	type TreasuryPoolProvider = use_unless_benchmark!(Treasury, benchmarking::BenchmarkOperationalAccountsTreasuryPoolProvider<AccountId, Balance>);
@@ -880,7 +890,9 @@ impl pallet_crosschain_transfer::Config for Runtime {
 	>;
 }
 impl pallet_operational_accounts::Config for Runtime {
-	type AccountSecurityProvider = AccountSecurity;
+	type OperationalRegistrationHook =
+		use_unless_benchmark!((AccountSecurity, AccountCommitments), ());
+	type AccountCommitments = use_unless_benchmark!(AccountCommitments, ());
 	type Balance = Balance;
 	type MaxAvailableAccessCodes = MaxAvailableOperationalAccessCodes;
 	type MaxAccessCodeAwardsPerFrame = MaxOperationalAccessCodeAwardsPerFrame;
@@ -913,9 +925,9 @@ impl pallet_operational_accounts::Config for Runtime {
 		Treasury,
 		benchmarking::BenchmarkOperationalAccountsTreasuryPoolProvider<AccountId, Balance>
 	);
-	type UniswapTransferProvider = use_unless_benchmark!(
+	type CrosschainTransferProvider = use_unless_benchmark!(
 		CrosschainTransfer,
-		benchmarking::BenchmarkOperationalAccountsUniswapTransferProvider
+		benchmarking::BenchmarkOperationalAccountsCrosschainTransferProvider
 	);
 	type Currency = Balances;
 	type OperationalRewardsPayer =
@@ -927,13 +939,43 @@ impl pallet_operational_accounts::Config for Runtime {
 	>;
 }
 
+impl pallet_account_commitments::Config for Runtime {
+	type AccountCommitments = use_unless_benchmark!(
+		(
+			MiningSlot,
+			TreasuryPositions,
+			CrosschainTransfer,
+			LocalchainTransfer,
+			OperationalAccounts,
+		),
+		()
+	);
+	// Burn accounting has no separate provider weight; measure it with the principal exit.
+	type BurnEventHandler = Mint;
+	type PriceProvider =
+		use_unless_benchmark!(PriceIndex, benchmarking::BenchmarkPriceProvider<Balance>);
+	type MaxInvestmentImports = ConstU32<100>;
+	type MaxWithdrawalNotices = ConstU32<1024>;
+	type MaxNoticeFrames = CommitmentMaxNoticeFrames;
+	type ProgramExitCirculation = CommitmentProgramExitCirculation;
+	type Argon = Balances;
+	type Argonot = Ownership;
+	type RuntimeHoldReason = RuntimeHoldReason;
+	type CurrentFrame = GetCurrentFrameId;
+	type AccountSecurity = use_unless_benchmark!(
+		AccountSecurity,
+		benchmarking::BenchmarkAccountSecurityProvider<Runtime>
+	);
+	type WeightInfo = weights::pallet_account_commitments::WeightInfo<Runtime>;
+}
+
 impl pallet_account_security::Config for Runtime {
+	type AccountCommitments = use_unless_benchmark!(AccountCommitments, ());
+	type CallDispatcher = call_authorization::AccountCallDispatcher;
 	type CurrentTick = Ticks;
-	type CallAuthorizationPolicy = CallAuthorizationPolicy;
+	type CallFilter = RuntimeCallAccess;
 	type SigningPayload = AccountSecuritySigningPayload;
 	type Signature = ApprovalSignature;
-	type MaxCallDepth = MaxAccountSecurityCallDepth;
-	type MaxCalls = MaxAccountSecurityCalls;
 	type MaxSigners = MaxAccountSecuritySigners;
 	type MaxApprovals = MaxAccountSecurityApprovals;
 	type MaxApprovalLifetime = AccountSecurityApprovalLifetime;
@@ -963,8 +1005,7 @@ impl pallet_fee_control::Config for Runtime {
 	type FeelessCallTxPoolKeyProviders = ();
 	type CallTxPoolKeyProviders = (EthereumVerifier, CrosschainTransfer, StabilizerPools);
 	type CallTxValidityProviders = (EthereumVerifier, CrosschainTransfer, StabilizerPools);
-	type TransactionSponsorProviders = MiningBidProxyFeeSponsor<Runtime>;
-	type CallFeeRefundProviders = VaultAdminFeeRefundPolicy;
+	type CallFilter = RuntimeCallAccess;
 }
 
 parameter_types! {
@@ -972,6 +1013,8 @@ parameter_types! {
 }
 
 impl pallet_treasury_positions::Config for Runtime {
+	type AccountCommitments = use_unless_benchmark!(AccountCommitments, ());
+	type RewardReserves = use_unless_benchmark!(Treasury, ());
 	type BurnEventHandler = use_unless_benchmark!(Mint, ());
 	type OwnershipCurrency = Ownership;
 	type BlockRewardAccountsProvider = use_unless_benchmark!(
@@ -985,6 +1028,7 @@ impl pallet_treasury_positions::Config for Runtime {
 		use_unless_benchmark!(Vaults, benchmarking::BenchmarkVaultEarningsProvider);
 	type MiningFrameTransitionProvider =
 		use_unless_benchmark!(MiningSlot, benchmarking::BenchmarkCurrentFrameId);
+	type FramesPerMiningTerm = FramesPerMiningTerm;
 	type MaxEarningChangesPerCall = ConstU32<32>;
 	type Currency = Balances;
 	type PalletId = TreasuryPositionsPalletId;

@@ -1226,6 +1226,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "argon-call-access"
+version = "1.7.0"
+dependencies = [
+ "parity-scale-codec",
+ "polkadot-sdk",
+]
+
+[[package]]
 name = "argon-canary-runtime"
 version = "1.7.0"
 dependencies = [
@@ -1234,6 +1242,7 @@ dependencies = [
  "frame-benchmarking",
  "log",
  "p256",
+ "pallet-account-commitments",
  "pallet-account-security",
  "pallet-bitcoin-fissions",
  "pallet-bitcoin-locks",
@@ -1262,6 +1271,7 @@ dependencies = [
  "pallet-vaults",
  "parity-scale-codec",
  "polkadot-sdk",
+ "ref-cast",
  "scale-info",
  "serde_json",
  "smallvec",
@@ -1599,6 +1609,7 @@ dependencies = [
  "frame-benchmarking",
  "log",
  "p256",
+ "pallet-account-commitments",
  "pallet-account-security",
  "pallet-bitcoin-fissions",
  "pallet-bitcoin-locks",
@@ -1628,6 +1639,7 @@ dependencies = [
  "pallet-vaults",
  "parity-scale-codec",
  "polkadot-sdk",
+ "ref-cast",
  "scale-info",
  "serde_json",
  "smallvec",
@@ -1640,6 +1652,7 @@ name = "argon-runtime-common"
 version = "1.7.0"
 dependencies = [
  "argon-bitcoin",
+ "argon-call-access",
  "argon-primitives",
  "argon-runtime",
  "frame-benchmarking",
@@ -11065,9 +11078,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "pallet-account-commitments"
+version = "1.7.0"
+dependencies = [
+ "pallet-prelude",
+ "parity-scale-codec",
+ "polkadot-sdk",
+ "ref-cast",
+ "scale-info",
+]
+
+[[package]]
 name = "pallet-account-security"
 version = "1.7.0"
 dependencies = [
+ "argon-call-access",
  "argon-primitives",
  "fips205",
  "hex",
@@ -12123,6 +12148,7 @@ dependencies = [
 name = "pallet-fee-control"
 version = "1.7.0"
 dependencies = [
+ "argon-call-access",
  "impl-trait-for-tuples",
  "pallet-prelude",
  "parity-scale-codec",
@@ -12354,7 +12380,6 @@ name = "pallet-mint"
 version = "1.7.0"
 dependencies = [
  "pallet-prelude",
- "pallet-treasury-positions",
  "parity-scale-codec",
  "polkadot-sdk",
  "scale-info",

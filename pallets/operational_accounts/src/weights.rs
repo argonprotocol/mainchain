@@ -2,18 +2,25 @@ use crate::Config;
 use argon_primitives::{
 	treasury::{TreasuryPositionProvider, TreasuryPositionProviderWeightInfo},
 	vault::{BitcoinVaultProvider, BitcoinVaultProviderWeightInfo},
-	AccountSecurityProvider, AccountSecurityProviderWeightInfo, BitcoinFissionsProvider,
-	BitcoinFissionsProviderWeightInfo, MiningSlotProvider, MiningSlotProviderWeightInfo,
+	AccountCommitmentsProvider, AccountCommitmentsProviderWeightInfo, BitcoinFissionsProvider,
+	BitcoinFissionsProviderWeightInfo, CrosschainTransferProvider,
+	CrosschainTransferProviderWeightInfo, MiningSlotProvider, MiningSlotProviderWeightInfo,
 	OperationalAccountProviderWeightInfo, OperationalAccountsHookWeightInfo,
-	OperationalRewardsPayer, OperationalRewardsPayerWeightInfo, TickProvider,
-	TickProviderWeightInfo, TreasuryPoolProvider, TreasuryPoolProviderWeightInfo,
-	UniswapTransferProvider, UniswapTransferProviderWeightInfo,
+	OperationalRegistrationHook, OperationalRegistrationHookWeightInfo, OperationalRewardsPayer,
+	OperationalRewardsPayerWeightInfo, TickProvider, TickProviderWeightInfo, TreasuryPoolProvider,
+	TreasuryPoolProviderWeightInfo,
 };
 use core::marker::PhantomData;
 use pallet_prelude::*;
 
 /// Weight functions needed for this pallet.
 pub trait WeightInfo {
+	fn provider_default_account() -> Weight {
+		Weight::zero()
+	}
+
+	fn provider_unclaimed_activation_grant() -> Weight;
+
 	fn provider_upstream_vault() -> Weight {
 		Weight::zero()
 	}
@@ -33,15 +40,15 @@ pub trait WeightInfo {
 }
 
 type VaultProviderWeights<T> = <<T as Config>::VaultProvider as BitcoinVaultProvider>::Weights;
-type SecurityProviderWeights<T> =
-	<<T as Config>::AccountSecurityProvider as AccountSecurityProvider<
+type RegistrationHookWeights<T> =
+	<<T as Config>::OperationalRegistrationHook as OperationalRegistrationHook<
 		<T as frame_system::Config>::AccountId,
 	>>::Weights;
 type MiningSlotProviderWeights<T> = <<T as Config>::MiningSlotProvider as MiningSlotProvider<
 	<T as frame_system::Config>::AccountId,
 >>::Weights;
-type UniswapTransferProviderWeights<T> =
-	<<T as Config>::UniswapTransferProvider as UniswapTransferProvider<
+type CrosschainTransferProviderWeights<T> =
+	<<T as Config>::CrosschainTransferProvider as CrosschainTransferProvider<
 		<T as frame_system::Config>::AccountId,
 	>>::Weights;
 type TreasuryPoolProviderWeights<T> =
@@ -62,7 +69,7 @@ pub struct WithProviderWeights<
 	Base,
 	VaultProviderWeight = VaultProviderWeights<T>,
 	MiningSlotProviderWeight = MiningSlotProviderWeights<T>,
-	UniswapTransferWeight = UniswapTransferProviderWeights<T>,
+	CrosschainTransferWeight = CrosschainTransferProviderWeights<T>,
 	TreasuryPoolProviderWeight = TreasuryPoolProviderWeights<T>,
 	BitcoinFissionsProviderWeight = BitcoinFissionsProviderWeights<T>,
 	TickProviderWeight = TickProviderWeights<T>,
@@ -72,7 +79,7 @@ pub struct WithProviderWeights<
 		Base,
 		VaultProviderWeight,
 		MiningSlotProviderWeight,
-		UniswapTransferWeight,
+		CrosschainTransferWeight,
 		TreasuryPoolProviderWeight,
 		BitcoinFissionsProviderWeight,
 		TickProviderWeight,
@@ -83,7 +90,7 @@ impl<
 		Base,
 		VaultProviderWeight,
 		MiningSlotProviderWeight,
-		UniswapTransferWeight,
+		CrosschainTransferWeight,
 		TreasuryPoolProviderWeight,
 		BitcoinFissionsProviderWeight,
 		TickProviderWeight,
@@ -93,7 +100,7 @@ impl<
 		Base,
 		VaultProviderWeight,
 		MiningSlotProviderWeight,
-		UniswapTransferWeight,
+		CrosschainTransferWeight,
 		TreasuryPoolProviderWeight,
 		BitcoinFissionsProviderWeight,
 		TickProviderWeight,
@@ -103,11 +110,19 @@ where
 	Base: WeightInfo,
 	VaultProviderWeight: BitcoinVaultProviderWeightInfo,
 	MiningSlotProviderWeight: MiningSlotProviderWeightInfo,
-	UniswapTransferWeight: UniswapTransferProviderWeightInfo,
+	CrosschainTransferWeight: CrosschainTransferProviderWeightInfo,
 	TreasuryPoolProviderWeight: TreasuryPoolProviderWeightInfo,
 	BitcoinFissionsProviderWeight: BitcoinFissionsProviderWeightInfo,
 	TickProviderWeight: TickProviderWeightInfo,
 {
+	fn provider_default_account() -> Weight {
+		Base::provider_default_account()
+	}
+
+	fn provider_unclaimed_activation_grant() -> Weight {
+		Base::provider_unclaimed_activation_grant()
+	}
+
 	fn provider_upstream_vault() -> Weight {
 		Base::provider_upstream_vault()
 			.saturating_add(VaultProviderWeight::get_registration_vault_data())
@@ -115,7 +130,7 @@ where
 
 	fn register() -> Weight {
 		Base::register()
-			.saturating_add(SecurityProviderWeights::<T>::on_operational_registration())
+			.saturating_add(RegistrationHookWeights::<T>::on_operational_registration())
 			.saturating_add(<T::PositionProvider as TreasuryPositionProvider<
 				T::AccountId,
 				T::Balance,
@@ -124,11 +139,8 @@ where
 			.saturating_add(BitcoinFissionsProviderWeight::get_account_fission_liquidity())
 			.saturating_add(MiningSlotProviderWeight::has_active_rewards_account_seat())
 			.saturating_add(TreasuryPoolProviderWeight::active_account_vault_bond_amount())
-			.saturating_add(UniswapTransferWeight::is_crosschain_activated().saturating_mul(2))
-			.saturating_add(
-				UniswapTransferWeight::account_uniswap_argon_transfers_in_amount()
-					.saturating_mul(3),
-			)
+			.saturating_add(CrosschainTransferWeight::is_crosschain_activated().saturating_mul(2))
+			.saturating_add(CrosschainTransferWeight::account_transfer_totals().saturating_mul(3))
 	}
 
 	fn set_reward_config() -> Weight {
@@ -147,15 +159,19 @@ where
 		Base::activate()
 			.saturating_add(VaultProviderWeight::get_registration_vault_data())
 			.saturating_add(VaultProviderWeight::account_became_operational())
-			.saturating_add(UniswapTransferWeight::is_crosschain_activated().saturating_mul(3))
+			.saturating_add(CrosschainTransferWeight::is_crosschain_activated().saturating_mul(3))
 	}
 
 	fn claim_rewards() -> Weight {
 		Base::claim_rewards()
+			.saturating_add(<T::AccountCommitments as AccountCommitmentsProvider<
+				T::AccountId,
+				T::RuntimeCall,
+			>>::Weights::on_referral_reward_paid())
 			.saturating_add(<T::OperationalRewardsPayer as OperationalRewardsPayer<
-			T::AccountId,
-			T::Balance,
-		>>::Weights::claim_reward())
+				T::AccountId,
+				T::Balance,
+			>>::Weights::claim_reward())
 	}
 
 	fn on_vault_created() -> Weight {
@@ -176,26 +192,38 @@ where
 
 	fn on_account_bitcoin_amount_updated() -> Weight {
 		Base::on_account_bitcoin_amount_updated()
-			.saturating_add(UniswapTransferWeight::is_crosschain_activated().saturating_mul(2))
+			.saturating_add(CrosschainTransferWeight::is_crosschain_activated().saturating_mul(2))
 	}
 
 	fn on_account_vault_bond_total_updated() -> Weight {
 		Base::on_account_vault_bond_total_updated()
-			.saturating_add(UniswapTransferWeight::is_crosschain_activated().saturating_mul(2))
+			.saturating_add(CrosschainTransferWeight::is_crosschain_activated().saturating_mul(2))
 	}
 
 	fn on_account_uniswap_argon_transfers_in_updated() -> Weight {
 		Base::on_account_uniswap_argon_transfers_in_updated()
-			.saturating_add(UniswapTransferWeight::is_crosschain_activated().saturating_mul(2))
-			.saturating_add(
-				UniswapTransferWeight::account_uniswap_argon_transfers_in_amount()
-					.saturating_mul(3),
-			)
+			.saturating_add(CrosschainTransferWeight::is_crosschain_activated().saturating_mul(2))
+			.saturating_add(CrosschainTransferWeight::account_transfer_totals().saturating_mul(3))
 	}
 }
 
 pub struct ProviderWeightAdapter<T>(PhantomData<T>);
+
+impl<T: Config> AccountCommitmentsProviderWeightInfo for ProviderWeightAdapter<T> {
+	fn non_wallet_balances(_: u32) -> Weight {
+		T::WeightInfo::provider_unclaimed_activation_grant()
+	}
+}
+
 impl<T: Config> OperationalAccountProviderWeightInfo for ProviderWeightAdapter<T> {
+	fn default_account() -> Weight {
+		T::WeightInfo::provider_default_account()
+	}
+
+	fn unclaimed_activation_grant() -> Weight {
+		T::WeightInfo::provider_unclaimed_activation_grant()
+	}
+
 	fn operational_account() -> Weight {
 		T::WeightInfo::provider_upstream_vault()
 	}
@@ -209,6 +237,10 @@ impl<T: Config> OperationalAccountProviderWeightInfo for ProviderWeightAdapter<T
 
 // For backwards compatibility and tests.
 impl WeightInfo for () {
+	fn provider_unclaimed_activation_grant() -> Weight {
+		Weight::zero()
+	}
+
 	fn register() -> Weight {
 		Weight::zero()
 	}

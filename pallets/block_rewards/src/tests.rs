@@ -5,6 +5,7 @@ use crate::{
 };
 use argon_primitives::{
 	block_seal::{BlockPayout, BlockRewardType},
+	treasury::TreasuryPositionProvider,
 	BlockSealAuthorityId, BlockSealerInfo, OnNewSlot,
 };
 use pallet_prelude::*;
@@ -59,6 +60,7 @@ fn mining_rewards_are_backed_immediately_and_collectable_only_after_the_frame_cl
 		assert_eq!(Ownership::balance(&1), 0);
 
 		CurrentFrame::set(2);
+		assert_ok!(TreasuryPositions::allocate_mining_mint(1, 0, 0));
 		assert_ok!(TreasuryPositions::collect(RuntimeOrigin::signed(1)));
 		assert_eq!(
 			Balances::reducible_balance(&1, Preservation::Expendable, Fortitude::Force),
@@ -127,6 +129,7 @@ fn it_should_unlock_rewards() {
 		);
 		assert_eq!(Balances::balance(&1), 0);
 		CurrentFrame::set(2);
+		assert_ok!(TreasuryPositions::allocate_mining_mint(1, 0, 0));
 		assert_ok!(TreasuryPositions::collect(RuntimeOrigin::signed(1)));
 		assert_eq!(Balances::balance(&1), 3750);
 		assert_eq!(Ownership::balance(&1), 3750);

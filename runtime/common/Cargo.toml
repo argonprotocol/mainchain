@@ -84,6 +84,7 @@ pallet-mint = { workspace = true }
 pallet-vaults = { workspace = true }
 pallet-prelude = { workspace = true }
 argon-primitives = { workspace = true }
+argon-call-access = { workspace = true }
 argon-bitcoin = { workspace = true }
 
 frame-benchmarking = { workspace = true, optional = true }
@@ -97,6 +98,7 @@ default = [ "std" ]
 canary = []
 std = [
 	"argon-bitcoin/std",
+	"argon-call-access/std",
 	"argon-primitives/std",
 	"codec/std",
 	"frame-benchmarking/std",
@@ -134,6 +136,7 @@ std = [
 	"serde_json/std",
 ]
 runtime-benchmarks = [
+	"argon-call-access/runtime-benchmarks",
 	"argon-primitives/runtime-benchmarks",
 	"frame-benchmarking/runtime-benchmarks",
 	"pallet-account-security/runtime-benchmarks",
@@ -168,6 +171,7 @@ runtime-benchmarks = [
 	"polkadot-sdk/sp-io",
 ]
 try-runtime = [
+	"argon-call-access/try-runtime",
 	"pallet-account-security/try-runtime",
 	"pallet-bitcoin-fissions/try-runtime",
 	"pallet-bitcoin-locks/try-runtime",

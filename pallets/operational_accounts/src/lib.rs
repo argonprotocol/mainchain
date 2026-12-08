@@ -15,19 +15,20 @@ mod mock;
 mod tests;
 
 #[cfg(feature = "runtime-benchmarks")]
-mod benchmarking;
+pub mod benchmarking;
 pub mod migrations;
 mod weights;
 
 #[frame_support::pallet]
 pub mod pallet {
 	use super::*;
-	use alloc::vec::Vec;
+	use alloc::{collections::BTreeSet, vec::Vec};
 	use argon_primitives::{
-		block_seal::BlockSealAuthorityId, vault::BitcoinVaultProvider, AccountSecurityProvider,
-		BitcoinFissionsProvider, MiningSlotProvider, OnNewSlot, OperationalAccountProvider,
-		OperationalAccountsHook, OperationalRewardKind, OperationalRewardsPayer, Signature,
-		TickProvider, TreasuryPoolProvider, UniswapTransferProvider, MICROGONS_PER_ARGON,
+		block_seal::BlockSealAuthorityId, vault::BitcoinVaultProvider, AccountCommitmentBalances,
+		AccountCommitmentsProvider, BitcoinFissionsProvider, CrosschainTransferProvider,
+		MiningSlotProvider, OnNewSlot, OperationalAccountProvider, OperationalAccountsHook,
+		OperationalRegistrationHook, OperationalRewardKind, OperationalRewardsPayer, Signature,
+		TickProvider, TreasuryPoolProvider, MICROGONS_PER_ARGON,
 	};
 	use codec::{Decode, Encode, EncodeLike};
 	use core::{fmt::Debug, marker::PhantomData};
@@ -53,8 +54,10 @@ pub mod pallet {
 	#[pallet::config]
 	#[pallet::disable_frame_system_supertrait_check]
 	pub trait Config: polkadot_sdk::frame_system::Config {
-		/// Reconciles account-group security atomically when standalone accounts are linked.
-		type AccountSecurityProvider: AccountSecurityProvider<Self::AccountId>;
+		/// Reconciles group state atomically when standalone accounts are linked.
+		type OperationalRegistrationHook: OperationalRegistrationHook<Self::AccountId>;
+		/// Holds referral payouts on the claiming wallet while its group has an active commitment.
+		type AccountCommitments: AccountCommitmentsProvider<Self::AccountId, Self::RuntimeCall>;
 		/// The balance of an account.
 		type Balance: AtLeast32BitUnsigned
 			+ Member
@@ -73,7 +76,9 @@ pub mod pallet {
 		/// becomes operational.
 		#[pallet::constant]
 		type BitcoinLockSizeForAccessCode: Get<Self::Balance>;
-		/// Default reward paid when an account becomes operationally certified.
+		/// Historical activation grant in microgons and the starting certification reward.
+		/// Change future awards through the reward configuration so earlier grants keep their
+		/// value.
 		#[pallet::constant]
 		type OperationalCertificationReward: Get<Self::Balance>;
 		/// Default bonus reward paid every operational certification threshold.
@@ -128,7 +133,7 @@ pub mod pallet {
 		type TreasuryPoolProvider: TreasuryPoolProvider<Self::AccountId, Balance = Self::Balance>;
 		/// Provider for whether crosschain transfer tracking is active and whether linked accounts
 		/// already satisfy it.
-		type UniswapTransferProvider: UniswapTransferProvider<
+		type CrosschainTransferProvider: CrosschainTransferProvider<
 			Self::AccountId,
 			Balance = Self::Balance,
 		>;
@@ -386,9 +391,9 @@ pub mod pallet {
 		/// Number of rewards earned.
 		#[codec(compact)]
 		pub rewards_earned_count: u32,
-		/// Aggregate amount of rewards earned.
+		/// Lifetime certification and referral rewards earned by the group, in microgons.
 		pub rewards_earned_amount: T::Balance,
-		/// Aggregate amount of rewards collected.
+		/// Portion of earned rewards already paid to any of the group's wallets, in microgons.
 		pub rewards_collected_amount: T::Balance,
 		/// Whether the account is operationally certified.
 		pub is_operationally_certified: bool,
@@ -435,6 +440,18 @@ pub mod pallet {
 	/// Registered operational accounts keyed by the primary account id.
 	pub type OperationalAccounts<T: Config> =
 		StorageMap<_, Blake2_128Concat, T::AccountId, OperationalAccount<T>, OptionQuery>;
+
+	/// The owner's activation grant in microgons. Only awards differing from the network's
+	/// historical grant need an entry, including a zero award.
+	#[pallet::storage]
+	pub type ActivationRewardByAccount<T: Config> = StorageMap<
+		_,
+		Blake2_128Concat,
+		T::AccountId,
+		T::Balance,
+		ValueQuery,
+		T::OperationalCertificationReward,
+	>;
 
 	#[pallet::storage]
 	/// Set of operational accounts that have met both follow-on access-code thresholds.
@@ -755,7 +772,7 @@ pub mod pallet {
 			ensure!(Self::meets_minimums(&account), Error::<T>::MinimumsNotMet);
 			Self::emit_meets_minimums_event_if_newly_met(&operational_account, false, &account);
 
-			T::AccountSecurityProvider::on_operational_registration(
+			T::OperationalRegistrationHook::on_operational_registration(
 				&vault_account,
 				&[operational_account.clone(), vault_account.clone(), mining_account.clone()],
 			)?;
@@ -928,11 +945,16 @@ pub mod pallet {
 				Self::deposit_event(Event::AccountOperationallyCertified {
 					account: owner.clone(),
 				});
+
+				let activation_reward = reward_config.operational_certification_reward;
+				if activation_reward != T::OperationalCertificationReward::get() {
+					ActivationRewardByAccount::<T>::insert(&owner, activation_reward);
+				}
 				Self::record_reward(
 					account,
 					&owner,
 					OperationalRewardKind::Certification,
-					reward_config.operational_certification_reward,
+					activation_reward,
 				);
 
 				if let Some(upstream_account) = account.upstream_account.as_ref() {
@@ -1003,12 +1025,20 @@ pub mod pallet {
 				ensure!(!pending_rewards.is_zero(), Error::<T>::NoPendingRewards);
 				ensure!(amount <= pending_rewards, Error::<T>::RewardClaimExceedsPending);
 
+				let unpaid_activation = Self::unpaid_activation_grant(&owner, account);
+				let paid_referrals = amount.saturating_sub(unpaid_activation);
+
 				T::OperationalRewardsPayer::claim_reward(&claimant, amount)
 					.map_err(|_| Error::<T>::TreasuryInsufficientFunds)?;
+				if !paid_referrals.is_zero() {
+					T::AccountCommitments::on_referral_reward_paid(
+						&claimant,
+						paid_referrals.into(),
+					)?;
+				}
 
 				account.rewards_collected_amount.saturating_accrue(amount);
-				let remaining_pending =
-					account.rewards_earned_amount.saturating_sub(account.rewards_collected_amount);
+				let remaining_pending = pending_rewards.saturating_sub(amount);
 
 				Self::deposit_event(Event::OperationalRewardsClaimed {
 					operational_account: owner.clone(),
@@ -1060,6 +1090,15 @@ pub mod pallet {
 			OperationalAccountBySubAccount::<T>::get(account_id)
 		}
 
+		fn unpaid_activation_grant(
+			owner: &T::AccountId,
+			account: &OperationalAccount<T>,
+		) -> T::Balance {
+			let grant =
+				ActivationRewardByAccount::<T>::get(owner).min(account.rewards_earned_amount);
+			grant.saturating_sub(account.rewards_collected_amount)
+		}
+
 		fn record_reward(
 			operational_account: &mut OperationalAccount<T>,
 			owner: &T::AccountId,
@@ -1083,7 +1122,7 @@ pub mod pallet {
 			operational_account: &OperationalAccount<T>,
 			minimum: T::Balance,
 		) -> bool {
-			!T::UniswapTransferProvider::is_crosschain_activated() ||
+			!T::CrosschainTransferProvider::is_crosschain_activated() ||
 				operational_account.uniswap_argon_transfers_in_amount >= minimum
 		}
 
@@ -1176,22 +1215,11 @@ pub mod pallet {
 			owner: &T::AccountId,
 			account: &OperationalAccount<T>,
 		) -> T::Balance {
-			let linked_accounts =
-				[owner.clone(), account.vault_account.clone(), account.mining_account.clone()];
+			let wallets = BTreeSet::from([owner, &account.vault_account, &account.mining_account]);
 			let mut amount = T::Balance::zero();
-
-			for (index, account_id) in linked_accounts.iter().enumerate() {
-				if linked_accounts[..index]
-					.iter()
-					.any(|prior_account_id| prior_account_id == account_id)
-				{
-					continue;
-				}
-
+			for account_id in wallets {
 				amount.saturating_accrue(
-					T::UniswapTransferProvider::account_uniswap_argon_transfers_in_amount(
-						account_id,
-					),
+					T::CrosschainTransferProvider::account_transfer_totals(account_id).microgons_in,
 				);
 			}
 
@@ -1371,8 +1399,56 @@ pub mod pallet {
 		}
 	}
 
+	impl<T: Config> AccountCommitmentsProvider<T::AccountId, T::RuntimeCall> for Pallet<T> {
+		type Weights = weights::ProviderWeightAdapter<T>;
+
+		fn non_wallet_balances(
+			accounts: &[T::AccountId],
+		) -> Result<AccountCommitmentBalances, DispatchError> {
+			let Some(account) = accounts.first() else {
+				return Ok(AccountCommitmentBalances::default())
+			};
+			Ok(AccountCommitmentBalances {
+				microgons: Self::unclaimed_activation_grant(account),
+				..Default::default()
+			})
+		}
+	}
+
 	impl<T: Config> OperationalAccountProvider<T::AccountId> for Pallet<T> {
 		type Weights = weights::ProviderWeightAdapter<T>;
+
+		fn linked_accounts(account: &T::AccountId) -> Vec<T::AccountId> {
+			let Some(owner) = Self::operational_owner_for(account) else {
+				return vec![account.clone()]
+			};
+			let Some(group) = OperationalAccounts::<T>::get(&owner) else {
+				return vec![account.clone()]
+			};
+			let mut wallets = vec![owner, group.vault_account, group.mining_account];
+			wallets.sort_unstable();
+			wallets.dedup();
+			wallets
+		}
+
+		fn unclaimed_activation_grant(account: &T::AccountId) -> Balance {
+			let Some(owner) = Self::operational_owner_for(account) else { return 0 };
+			let Some(group) = OperationalAccounts::<T>::get(&owner) else { return 0 };
+			Self::unpaid_activation_grant(&owner, &group).into()
+		}
+
+		fn default_account(account: &T::AccountId) -> T::AccountId {
+			if let Some(record) = OperationalAccounts::<T>::get(account) {
+				return record.vault_account
+			}
+
+			let Some(owner) = OperationalAccountBySubAccount::<T>::get(account) else {
+				return account.clone()
+			};
+			let Some(record) = OperationalAccounts::<T>::get(owner) else { return account.clone() };
+			record.vault_account
+		}
+
 		fn operational_account(account: &T::AccountId) -> Option<T::AccountId> {
 			Self::operational_owner_for(account)
 		}

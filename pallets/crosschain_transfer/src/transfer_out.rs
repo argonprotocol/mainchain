@@ -2,7 +2,8 @@ use alloc::vec::Vec;
 use alloy_primitives::{Address as AlloyAddress, B256};
 use argon_ethereum_contracts::minting_gateway as ethereum_contracts;
 use argon_primitives::{
-	EthereumBlockNumber, EthereumVerifyProvider, PriceProvider, TickProvider, MICROGONS_PER_ARGON,
+	EthereumBlockNumber, EthereumVerifyProvider, GatewayTransferObserver, PriceProvider,
+	TickProvider, MICROGONS_PER_ARGON,
 };
 use frame_support::{ensure, storage::with_storage_layer, traits::fungible::MutateHold};
 use pallet_prelude::*;
@@ -138,6 +139,15 @@ pub struct PendingCollateralizationRequest<T: Config> {
 }
 
 impl<T: Config> Pallet<T> {
+	/// Authority tip held on top of the principal, in units of the bridged asset.
+	pub fn transfer_out_tip(amount: T::Balance) -> T::Balance {
+		amount
+			.into()
+			.saturating_mul(T::TransferOutMintingAuthorityTipBasisPoints::get() as u128)
+			.saturating_div(10_000)
+			.into()
+	}
+
 	pub(crate) fn do_transfer_out(
 		account_id: T::AccountId,
 		destination_chain: SourceChain,
@@ -170,11 +180,7 @@ impl<T: Config> Pallet<T> {
 		);
 		let valid_until_ethereum_block = latest_execution_block_number
 			.saturating_add(T::TransferOutValidityEthereumBlocks::get());
-		let minting_authority_tip: T::Balance = amount
-			.into()
-			.saturating_mul(T::TransferOutMintingAuthorityTipBasisPoints::get() as u128)
-			.saturating_div(10_000)
-			.into();
+		let minting_authority_tip = Self::transfer_out_tip(amount);
 		ensure!(
 			NonTerminalTransferOutCountByDestinationChain::<T>::get(destination_chain) <
 				T::MaxPendingTransferOutsPerDestinationChain::get(),
@@ -235,6 +241,7 @@ impl<T: Config> Pallet<T> {
 		Self::track_transfer_out_quote(&transfer)?;
 		TransferOutById::<T>::insert(transfer_id, transfer.clone());
 		Self::sync_pending_collateralization_request(transfer_id, &transfer)?;
+		T::GatewayTransferObserver::on_transfer_out_requested(transfer_id);
 		Self::deposit_event(Event::TransferOutStarted {
 			destination_chain,
 			transfer_id,
@@ -421,7 +428,7 @@ impl<T: Config> Pallet<T> {
 		asset: AssetKind,
 		amount: T::Balance,
 		finalized_collateral_rows: Vec<GatewayMintingAuthorityCollateral<T>>,
-	) -> Result<(), GatewaySyncPauseReason> {
+	) -> Result<u32, GatewaySyncPauseReason> {
 		let finalized_collateral_rows = finalized_collateral_rows
 			.into_iter()
 			.filter(|collateral_row| {
@@ -431,6 +438,7 @@ impl<T: Config> Pallet<T> {
 			.collect::<Vec<_>>();
 		let local_transfer = TransferOutById::<T>::take(transfer_id);
 		let has_local_transfer = local_transfer.is_some();
+		let mut cleanup_operations = u32::from(has_local_transfer);
 		let mut finalized_authority_collateral =
 			Vec::with_capacity(finalized_collateral_rows.len());
 		if let Some(transfer) = local_transfer.as_ref() {
@@ -450,6 +458,7 @@ impl<T: Config> Pallet<T> {
 		}
 
 		for collateral_row in &finalized_collateral_rows {
+			cleanup_operations = cleanup_operations.saturating_add(1);
 			MintingAuthoritiesBySigner::<T>::try_mutate_exists(
 				collateral_row.signing_key,
 				|maybe_authority| -> Result<(), GatewaySyncPauseReason> {
@@ -512,7 +521,9 @@ impl<T: Config> Pallet<T> {
 		}
 
 		for collateral_row in &finalized_collateral_rows {
-			Self::invalidate_excess_transfer_reservations(collateral_row.signing_key)?;
+			cleanup_operations = cleanup_operations.saturating_add(
+				Self::invalidate_excess_transfer_reservations(collateral_row.signing_key)?,
+			);
 			// Proven finalization should still land even if opportunistic local deactivation
 			// queueing cannot be scheduled right now.
 			let _ = Self::maybe_auto_deactivate_minting_authority(collateral_row.signing_key);
@@ -521,18 +532,19 @@ impl<T: Config> Pallet<T> {
 		if let Some(transfer) = local_transfer.as_ref() {
 			Self::pay_transfer_out_minting_authority_tip(transfer, &finalized_collateral_rows)?;
 			Self::record_transfer_out(&transfer.argon_account_id, asset, amount);
+			T::GatewayTransferObserver::on_transfer_out_finalized(transfer_id);
 		}
 		Self::deposit_event(Event::TransferOutFinalized { source_chain, transfer_id });
-		Ok(())
+		Ok(cleanup_operations)
 	}
 
 	pub(crate) fn cancel_transfer_out_from_gateway(
 		source_chain: SourceChain,
 		transfer_id: H256,
-	) -> Result<(), GatewaySyncPauseReason> {
+	) -> Result<u32, GatewaySyncPauseReason> {
 		let Some(transfer) = TransferOutById::<T>::take(transfer_id) else {
 			Self::deposit_event(Event::TransferOutCanceled { source_chain, transfer_id });
-			return Ok(());
+			return Ok(0);
 		};
 		Self::untrack_transfer_out_quote(&transfer);
 		Self::remove_pending_collateralization_request(transfer.destination_chain, transfer_id);
@@ -567,14 +579,25 @@ impl<T: Config> Pallet<T> {
 			transfer.minting_authority_tip,
 		)
 		.map_err(|_| GatewaySyncPauseReason::GatewayStateDrift)?;
+		let returned = transfer
+			.amount
+			.checked_add(&transfer.minting_authority_tip)
+			.ok_or(GatewaySyncPauseReason::GatewayStateDrift)?;
+		T::GatewayTransferObserver::on_transfer_out_refunded(
+			transfer_id,
+			&transfer.argon_account_id,
+			transfer.asset,
+			returned,
+		)
+		.map_err(|_| GatewaySyncPauseReason::GatewayStateDrift)?;
 		Self::deposit_event(Event::TransferOutCanceled { source_chain, transfer_id });
-		Ok(())
+		Ok(1)
 	}
 
 	pub(crate) fn expire_transfer_outs_through_block(
 		source_chain: SourceChain,
 		synced_ethereum_block: EthereumBlockNumber,
-	) -> Result<(), GatewaySyncPauseReason> {
+	) -> Result<u32, GatewaySyncPauseReason> {
 		let expired_transfer_ids = TransferOutById::<T>::iter()
 			.filter_map(|(transfer_id, transfer)| {
 				(transfer.destination_chain == source_chain &&
@@ -583,13 +606,26 @@ impl<T: Config> Pallet<T> {
 			})
 			.collect::<Vec<_>>();
 
+		let mut cleanup_operations = 0u32;
 		for transfer_id in expired_transfer_ids {
-			with_storage_layer(|| {
+			let refunded = with_storage_layer(|| {
 				Self::cancel_transfer_out_from_gateway(source_chain, transfer_id)
 			})?;
+			cleanup_operations = cleanup_operations.saturating_add(refunded);
 		}
 
-		Ok(())
+		Ok(cleanup_operations)
+	}
+
+	/// Count expiry callbacks using the same deadline as proof application.
+	pub(crate) fn count_expiring_transfers(
+		source_chain: SourceChain,
+		synced_ethereum_block: EthereumBlockNumber,
+	) -> u32 {
+		TransferOutById::<T>::iter_values()
+			.filter(|transfer| transfer.destination_chain == source_chain)
+			.filter(|transfer| transfer.valid_until_ethereum_block < synced_ethereum_block)
+			.count() as u32
 	}
 
 	fn sync_pending_collateralization_request(
@@ -675,7 +711,8 @@ impl<T: Config> Pallet<T> {
 
 	fn invalidate_excess_transfer_reservations(
 		destination_signing_key: H160,
-	) -> Result<(), GatewaySyncPauseReason> {
+	) -> Result<u32, GatewaySyncPauseReason> {
+		let mut cleanup_operations = 0u32;
 		loop {
 			let Some(authority) = MintingAuthoritiesBySigner::<T>::get(destination_signing_key)
 			else {
@@ -686,19 +723,21 @@ impl<T: Config> Pallet<T> {
 			let micronot_over_reserved = authority.pending_reserved_micronot_collateral >
 				authority.gateway_remaining_micronot_collateral;
 			if !microgon_over_reserved && !micronot_over_reserved {
-				return Ok(());
+				return Ok(cleanup_operations);
 			}
 
 			let Some(transfer_id) = authority.active_pending_transfer_ids.last().copied() else {
 				return Err(GatewaySyncPauseReason::MintingAuthorityMismatch);
 			};
 			Self::invalidate_transfer_reservation(destination_signing_key, transfer_id)?;
+			cleanup_operations = cleanup_operations.saturating_add(1);
 		}
 	}
 
 	pub(crate) fn invalidate_all_transfer_reservations(
 		destination_signing_key: H160,
-	) -> Result<(), GatewaySyncPauseReason> {
+	) -> Result<u32, GatewaySyncPauseReason> {
+		let mut cleanup_operations = 0u32;
 		loop {
 			let Some(authority) = MintingAuthoritiesBySigner::<T>::get(destination_signing_key)
 			else {
@@ -709,12 +748,13 @@ impl<T: Config> Pallet<T> {
 				if authority.pending_reserved_microgon_collateral == T::Balance::default() &&
 					authority.pending_reserved_micronot_collateral == T::Balance::default()
 				{
-					return Ok(());
+					return Ok(cleanup_operations);
 				}
 				return Err(GatewaySyncPauseReason::MintingAuthorityMismatch);
 			};
 
 			Self::invalidate_transfer_reservation(destination_signing_key, transfer_id)?;
+			cleanup_operations = cleanup_operations.saturating_add(1);
 		}
 	}
 
@@ -1134,6 +1174,7 @@ impl<T: Config> Pallet<T> {
 mod test {
 	use super::*;
 	use crate::{gateway_activity::GatewayMintingAuthorityCollateral, tests::*};
+	use argon_primitives::CrosschainTransferProvider;
 
 	#[test]
 	fn transfer_out_enforces_each_currency_minimum_before_creating_a_request() {
@@ -1176,6 +1217,17 @@ mod test {
 				assert_eq!(request.asset, asset);
 				assert_eq!(request.amount, 10_000);
 			}
+			let argon_id = transfer_out_id(&user, 1);
+			let argonot_id = transfer_out_id(&user, 2);
+			assert_eq!(RequestedTransfers::get(), vec![argon_id, argonot_id]);
+			assert_eq!(
+				CrosschainTransfer::pending_transfer_out(argon_id),
+				Some((user.clone(), AssetKind::Argon, 10_000, 150))
+			);
+			assert_eq!(
+				CrosschainTransfer::pending_transfer_out(argonot_id),
+				Some((user, AssetKind::Argonot, 10_000, 150))
+			);
 		});
 	}
 
@@ -1660,6 +1712,7 @@ mod test {
 			let second_transfer = TransferOutById::<Test>::get(second_transfer_id)
 				.expect("second transfer should remain");
 			assert!(TransferOutById::<Test>::get(first_transfer_id).is_none());
+			assert_eq!(FinalizedTransfers::get(), vec![first_transfer_id]);
 			assert_eq!(authority.gateway_remaining_microgon_collateral, 5_000);
 			assert_eq!(authority.pending_reserved_microgon_collateral, 0);
 			assert_eq!(encumbered_bond_microgons(&account(66)), 5_000);
@@ -1681,7 +1734,7 @@ mod test {
 				1,
 			);
 			assert_eq!(
-				TransferTotalsByAccount::<Test>::get(&first_user),
+				CrosschainTransfer::account_transfer_totals(&first_user),
 				AccountTransferTotals {
 					microgons_out: 5_000,
 					argon_transfers_out_count: 1,
@@ -1689,7 +1742,7 @@ mod test {
 				},
 			);
 			assert_eq!(
-				TransferTotalsByAccount::<Test>::get(&second_user),
+				CrosschainTransfer::account_transfer_totals(&second_user),
 				AccountTransferTotals::default(),
 			);
 		});
@@ -1806,6 +1859,7 @@ mod test {
 			let authority = MintingAuthoritiesBySigner::<Test>::get(signing_key)
 				.expect("authority should remain registered");
 			assert!(TransferOutById::<Test>::get(transfer_id).is_none());
+			assert!(FinalizedTransfers::get().is_empty());
 			assert_eq!(authority.gateway_remaining_microgon_collateral, 6_000);
 			assert_eq!(authority.gateway_remaining_micronot_collateral, 150);
 			assert_eq!(encumbered_bond_microgons(&authority_account), 6_000);
@@ -1848,6 +1902,14 @@ mod test {
 				transfer_id,
 			));
 
+			// Replaying the cancellation must not notify a second refund.
+			assert_ok!(CrosschainTransfer::cancel_transfer_out_from_gateway(
+				SourceChain::Ethereum,
+				transfer_id,
+			));
+			assert_eq!(RefundedTransfers::get(), vec![transfer_id]);
+			assert!(ReceivedTransfers::get().is_empty());
+
 			let burn_account = CrosschainTransfer::burn_account(SourceChain::Ethereum);
 			assert!(TransferOutById::<Test>::get(transfer_id).is_none());
 			assert_eq!(Balances::balance(&burn_account), 5_000);
@@ -1861,7 +1923,7 @@ mod test {
 				AccountTransferTotals::default(),
 			);
 			assert_eq!(
-				TransferTotalsByAccount::<Test>::get(&second_user),
+				CrosschainTransfer::account_transfer_totals(&second_user),
 				AccountTransferTotals::default(),
 			);
 			assert_eq!(

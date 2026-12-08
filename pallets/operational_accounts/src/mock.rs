@@ -17,8 +17,9 @@ use argon_primitives::{
 		BitcoinLockFunding, BitcoinVaultProvider, CosignRequest, CosignerGuarantee,
 		LostBitcoinCompensation, RegistrationVaultData, ReserveSecuritizationRequest,
 	},
-	BitcoinFissionsProvider, MiningSlotProvider, OperationalRewardsPayer, TickProvider,
-	TreasuryPoolProvider, UniswapTransferProvider, VotingSchedule, MICROGONS_PER_ARGON,
+	AccountCommitmentsProvider, BitcoinFissionsProvider, CrosschainTransferProvider,
+	MiningSlotProvider, OperationalRewardsPayer, TickProvider, TreasuryPoolProvider,
+	VotingSchedule, MICROGONS_PER_ARGON,
 };
 use frame_support::traits::{
 	fungible::{Inspect, Mutate},
@@ -28,7 +29,7 @@ use pallet_balances::AccountData;
 use pallet_prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
-use argon_primitives::{vault::VaultError, AccountId, VaultId};
+use argon_primitives::{vault::VaultError, AccountId, AccountTransferTotals, VaultId};
 
 pub type TestAccountId = AccountId;
 
@@ -131,6 +132,7 @@ parameter_types! {
 	pub static ActiveMiningRewardsAccounts: BTreeSet<TestAccountId> = BTreeSet::new();
 	pub static OperationalVaultsMarkedOperational: BTreeSet<TestAccountId> = BTreeSet::new();
 	pub static ClaimableTreasuryBalance: Balance = 0;
+	pub static ReferralRewards: Vec<(TestAccountId, Balance)> = Vec::new();
 	pub static ClaimedOperationalRewards: Vec<(TestAccountId, Balance)> = Vec::new();
 }
 
@@ -282,6 +284,10 @@ pub struct MockMiningSlotProvider;
 impl MiningSlotProvider<TestAccountId> for MockMiningSlotProvider {
 	type Weights = ();
 
+	fn has_outstanding_bids(_: &[TestAccountId]) -> bool {
+		false
+	}
+
 	fn has_active_rewards_account_seat(account_id: &TestAccountId) -> bool {
 		ActiveMiningRewardsAccounts::get().contains(account_id)
 	}
@@ -353,8 +359,8 @@ impl TreasuryPoolProvider<TestAccountId> for MockTreasuryPoolProvider {
 	}
 }
 
-pub struct MockUniswapTransferProvider;
-impl UniswapTransferProvider<TestAccountId> for MockUniswapTransferProvider {
+pub struct MockCrosschainTransferProvider;
+impl CrosschainTransferProvider<TestAccountId> for MockCrosschainTransferProvider {
 	type Weights = ();
 	type Balance = Balance;
 
@@ -362,8 +368,28 @@ impl UniswapTransferProvider<TestAccountId> for MockUniswapTransferProvider {
 		IsCrosschainActivated::get()
 	}
 
-	fn account_uniswap_argon_transfers_in_amount(account_id: &TestAccountId) -> Self::Balance {
-		MicrogonsInByAccount::get().get(account_id).copied().unwrap_or_default()
+	fn account_transfer_totals(account_id: &TestAccountId) -> AccountTransferTotals<Self::Balance> {
+		AccountTransferTotals {
+			microgons_in: MicrogonsInByAccount::get().get(account_id).copied().unwrap_or_default(),
+			microgons_out: MicrogonsOutByAccount::get()
+				.get(account_id)
+				.copied()
+				.unwrap_or_default(),
+			..Default::default()
+		}
+	}
+}
+
+impl AccountCommitmentsProvider<TestAccountId, RuntimeCall> for ReferralRewards {
+	type Weights = ();
+
+	fn reward_share(_: &TestAccountId) -> Permill {
+		Permill::one()
+	}
+
+	fn on_referral_reward_paid(claimant: &TestAccountId, amount: Balance) -> DispatchResult {
+		Self::mutate(|rewards| rewards.push((claimant.clone(), amount)));
+		Ok(())
 	}
 }
 
@@ -383,7 +409,8 @@ impl OperationalRewardsPayer<TestAccountId, Balance> for MockOperationalRewardsP
 }
 
 impl pallet_operational_accounts::Config for Test {
-	type AccountSecurityProvider = ();
+	type OperationalRegistrationHook = ();
+	type AccountCommitments = ReferralRewards;
 	type PositionProvider = ();
 	type Balance = Balance;
 	type MaxAvailableAccessCodes = MaxAvailableAccessCodes;
@@ -404,7 +431,7 @@ impl pallet_operational_accounts::Config for Test {
 	type MiningSlotProvider = MockMiningSlotProvider;
 	type BitcoinFissionsProvider = MockBitcoinFissionsProvider;
 	type TreasuryPoolProvider = MockTreasuryPoolProvider;
-	type UniswapTransferProvider = MockUniswapTransferProvider;
+	type CrosschainTransferProvider = MockCrosschainTransferProvider;
 	type Currency = Balances;
 	type OperationalRewardsPayer = MockOperationalRewardsPayer;
 	type TickProvider = MockTickProvider;
@@ -432,6 +459,7 @@ pub fn new_test_ext() -> TestState {
 		OperationalVaultsMarkedOperational::set(BTreeSet::new());
 		ClaimableTreasuryBalance::set(0);
 		ClaimedOperationalRewards::set(Vec::new());
+		ReferralRewards::set(Vec::new());
 	});
 	ext
 }

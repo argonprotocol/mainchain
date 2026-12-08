@@ -18,7 +18,9 @@ export function createAccountSecuritySigningPayload(
 ) {
   if (
     call.section !== 'accountSecurity' ||
-    !['register', 'updatePolicy', 'execute', 'cancelPolicyUpdate'].includes(call.method)
+    !['register', 'linkFeeWallets', 'updatePolicy', 'execute', 'cancelPolicyUpdate'].includes(
+      call.method,
+    )
   ) {
     throw new Error('Expected an AccountSecurity call that accepts detached approvals');
   }

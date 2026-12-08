@@ -233,7 +233,7 @@ impl<AccountId, Balance> VaultEarningsProvider<AccountId, Balance>
 	for BenchmarkVaultEarningsProvider
 {
 	type Weights = ();
-	fn collect_earnings(_: &AccountId, _: Balance) -> Result<bool, DispatchError> {
+	fn collect_earnings(_: &AccountId, _: Balance, _: Balance) -> Result<bool, DispatchError> {
 		Ok(true)
 	}
 }

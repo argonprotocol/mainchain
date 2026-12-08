@@ -1,7 +1,7 @@
 //! Fixtures use the real runtime that includes this shared test suite.
 
 use crate::{
-	AccountId, Balances, CallAuthorizationPolicy, MinimumUniswapTransfer,
+	AccountId, AccountSecurity, Balances, MinimumUniswapTransfer,
 	OperationalMinimumBitcoinLiquidity, OperationalMinimumVaultBondPrincipal, Proxy, ProxyType,
 	Runtime, RuntimeCall, RuntimeOrigin, SignedPayload, System, TreasuryPositions,
 	UncheckedExtrinsic, Vaults, ARGON,
@@ -14,9 +14,7 @@ use argon_primitives::{
 use codec::Encode;
 use frame_support::{assert_ok, traits::OnGenesis};
 use p256::ecdsa::Signature as DeviceSignature;
-use pallet_account_security::{
-	AccountSecurityPolicy, Approval, Authorization, NextNonce, Policy, Registrations,
-};
+use pallet_account_security::{Approval, Authorization, NextNonce, Policy, Registrations};
 use pallet_operational_accounts::{
 	AccountOwnershipProof, OperationalAccount, OperationalAccountBySubAccount, OperationalAccounts,
 	Registration, RegistrationV1, MINING_ACCOUNT_PROOF_MESSAGE_KEY,
@@ -52,9 +50,11 @@ pub(super) fn signed(seed: u8, call: RuntimeCall) -> UncheckedExtrinsic {
 		frame_metadata_hash_extension::CheckMetadataHash::<Runtime>::new(false),
 		frame_system::WeightReclaim::<Runtime>::new(),
 	);
-	let payload = SignedPayload::new(call.clone(), extra.clone()).unwrap();
+	let payload =
+		SignedPayload::new(crate::TransactionalCall::from(call.clone()), extra.clone().into())
+			.unwrap();
 	let signature = payload.using_encoded(|bytes| pair.sign(bytes));
-	UncheckedExtrinsic::new_signed(call, signer.into(), signature.into(), extra)
+	UncheckedExtrinsic::new_signed(call.into(), signer.into(), signature.into(), extra.into())
 }
 
 pub(super) fn account(seed: u8) -> AccountId {
@@ -62,7 +62,7 @@ pub(super) fn account(seed: u8) -> AccountId {
 }
 
 pub(super) fn authorization(account: &AccountId) -> Authorization<Runtime> {
-	let group = CallAuthorizationPolicy::default_account(account);
+	let group = AccountSecurity::default_account(account);
 	let policy = Registrations::<Runtime>::get(&group).map(|registration| registration.policy);
 	Authorization {
 		nonce: NextNonce::<Runtime>::get(&group),
@@ -88,6 +88,7 @@ pub(super) fn registration_call(main: u8, policy: Policy<Runtime>) -> RuntimeCal
 		quorum: policy.quorum,
 		recovery_account: policy.recovery_account,
 		recovery_delay: policy.recovery_delay,
+		fee_wallets: Default::default(),
 		authorization: authorization(&account(main)),
 		approvals: Default::default(),
 	})
@@ -97,6 +98,20 @@ pub(super) fn execution_call(main: u8, call: RuntimeCall) -> RuntimeCall {
 	RuntimeCall::AccountSecurity(pallet_account_security::Call::execute {
 		account: account(main),
 		call: Box::new(call),
+		authorization: authorization(&account(main)),
+		approvals: Default::default(),
+	})
+}
+
+pub(super) fn link_fee_wallets_call(main: u8, wallets: &[u8]) -> RuntimeCall {
+	RuntimeCall::AccountSecurity(pallet_account_security::Call::link_fee_wallets {
+		account: account(main),
+		fee_wallets: wallets
+			.iter()
+			.map(|wallet| account(*wallet))
+			.collect::<Vec<_>>()
+			.try_into()
+			.unwrap(),
 		authorization: authorization(&account(main)),
 		approvals: Default::default(),
 	})
@@ -122,6 +137,7 @@ pub(super) fn sign_call(mut call: RuntimeCall, seeds: &[u8]) -> RuntimeCall {
 	};
 	match security {
 		pallet_account_security::Call::register { approvals, .. } |
+		pallet_account_security::Call::link_fee_wallets { approvals, .. } |
 		pallet_account_security::Call::update_policy { approvals, .. } |
 		pallet_account_security::Call::execute { approvals, .. } => *approvals = signatures,
 		_ => panic!("expected security entrypoint"),
@@ -167,6 +183,7 @@ pub(super) fn yubikey_approval(
 	};
 	match security {
 		pallet_account_security::Call::register { approvals, .. } |
+		pallet_account_security::Call::link_fee_wallets { approvals, .. } |
 		pallet_account_security::Call::execute { approvals, .. } => approvals.try_push(approval).unwrap(),
 		_ => panic!("expected enrollment or execution"),
 	}
@@ -192,7 +209,10 @@ pub(super) fn register_proxy(
 }
 
 pub(super) fn externalities() -> sp_io::TestExternalities {
-	let storage = frame_system::GenesisConfig::<Runtime>::default().build_storage().unwrap();
+	let mut storage = frame_system::GenesisConfig::<Runtime>::default().build_storage().unwrap();
+	pallet_account_commitments::GenesisConfig::<Runtime>::default()
+		.assimilate_storage(&mut storage)
+		.unwrap();
 	let mut externalities = sp_io::TestExternalities::new(storage);
 	externalities.execute_with(|| {
 		Vaults::on_genesis();

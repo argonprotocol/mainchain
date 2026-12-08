@@ -15,6 +15,7 @@ export default tseslint.config(
   },
   {
     rules: {
+      'prefer-template': 'error',
       '@typescript-eslint/prefer-promise-reject-errors': 'off',
       '@typescript-eslint/no-non-null-assertion': 'off',
       '@typescript-eslint/no-explicit-any': 'off',

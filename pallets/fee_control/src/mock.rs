@@ -1,3 +1,8 @@
+use argon_call_access::{CallStructure, CallTraversal};
+use argon_primitives::{
+	CallFeeRefundProvider, CallTxPoolKeyProvider, CallTxValidityProvider,
+	TransactionSponsorProvider,
+};
 use pallet_prelude::*;
 
 use super::*;
@@ -27,6 +32,7 @@ frame_support::construct_runtime!(
 		Balances: pallet_balances::<Instance1>::{Pallet, Call, Storage, Config<T>, Event<T>},
 		TransactionPayment: pallet_transaction_payment,
 		Proxy: pallet_proxy,
+		Multisig: pallet_multisig,
 		Utility: pallet_utility,
 		FeeControl: pallet_fee_control,
 		DummyPallet: pallet_dummy,
@@ -43,13 +49,81 @@ impl frame_system::Config for Test {
 impl pallet_fee_control::Config for Test {
 	type WeightInfo = ();
 	type FeelessCallWeights = ();
-	type TransactionSponsorProviders = DummyPallet;
 	type Balance = Balance;
 	type FeelessCallTxPoolKeyProviders = DummyPallet;
 	type CallTxPoolKeyProviders = DummyPallet;
 	type CallTxValidityProviders = DummyPallet;
-	type CallFeeRefundProviders = DummyPallet;
+	type CallFilter = RuntimeCallAccess;
 }
+// The runtime adapter supplies whole-transaction queries; DummyPallet owns leaf policy/state.
+pub struct RuntimeCallAccess;
+
+impl FeeCallFilter<Test> for RuntimeCallAccess {
+	fn ensure_fresh(
+		call: &RuntimeCall,
+		signer: Option<&u64>,
+	) -> Result<(), TransactionValidityError> {
+		type Providers = <Test as Config>::CallTxValidityProviders;
+		CallTraversal::validate_proxy_batches::<Test>(call, signer, &mut Providers::validate)
+	}
+	fn pool_key(call: &RuntimeCall, signer: Option<&u64>) -> Option<Vec<u8>> {
+		let (call, signer) = CallStructure::<Test>::validated_proxy_context(call, signer.copied());
+		type Providers = <Test as Config>::CallTxPoolKeyProviders;
+		Providers::key_for(call, signer.as_ref())
+	}
+	fn sponsor(
+		signer: &u64,
+		call: &RuntimeCall,
+	) -> Option<argon_primitives::TxSponsor<u64, Balance>> {
+		if let Some(sponsor) = DummyPallet::get_transaction_sponsor(signer, call) {
+			return Some(sponsor)
+		}
+		let inner = CallStructure::<Test>::unwrapped_proxy_call(call)?;
+		DummyPallet::get_transaction_sponsor(signer, inner)
+	}
+	fn refund_fee_on_success(call: &RuntimeCall) -> bool {
+		let inner = CallStructure::<Test>::unwrapped_proxy_call(call).unwrap_or(call);
+		DummyPallet::refund_fee_on_success(inner)
+	}
+	fn weight(_call: &RuntimeCall) -> Weight {
+		Weight::zero()
+	}
+
+	#[cfg(feature = "runtime-benchmarks")]
+	fn benchmark_sponsor_call(signer: &u64, real: &u64, calls: u32) -> Option<RuntimeCall> {
+		pallet_proxy::Proxies::<Test>::mutate(real, |(proxies, _)| {
+			proxies.iter_mut().find(|proxy| &proxy.delegate == signer).unwrap().proxy_type =
+				ProxyType::DummyWrapper;
+		});
+		Some(
+			pallet_proxy::Call::<Test>::proxy {
+				real: *real,
+				force_proxy_type: Some(ProxyType::DummyWrapper),
+				call: Box::new(
+					pallet_utility::Call::<Test>::batch_all {
+						calls: (0..calls)
+							.map(|key| pallet_dummy::Call::<Test>::pooled { key }.into())
+							.collect(),
+					}
+					.into(),
+				),
+			}
+			.into(),
+		)
+	}
+}
+
+impl pallet_multisig::Config for Test {
+	type RuntimeEvent = RuntimeEvent;
+	type RuntimeCall = RuntimeCall;
+	type Currency = Balances;
+	type DepositBase = ProxyDepositBase;
+	type DepositFactor = ProxyDepositFactor;
+	type MaxSignatories = ConstU32<16>;
+	type WeightInfo = ();
+	type BlockNumberProvider = System;
+}
+
 parameter_types! {
 	pub(crate) static TipUnbalancedAmount: Balance = 0;
 	pub(crate) static FeeUnbalancedAmount: Balance = 0;

@@ -95,7 +95,8 @@ pub struct Authorization<T: Config> {
 	pub nonce: u64,
 	/// Inclusive last block at which these signatures may authorize the operation.
 	pub expires_at: BlockNumberFor<T>,
-	/// Blake2-256 of SCALE Option<Policy>; None is used only for initial enrollment.
+	/// Blake2-256 of SCALE Option<Policy>; None covers initial enrollment and linking without a
+	/// security policy.
 	pub policy_hash: [u8; 32],
 }
 
@@ -145,6 +146,8 @@ pub enum CallRequirement<AccountId> {
 	/// Internal movement still participates in the mixed-authority batch guard.
 	CheckProtectionForBatch(AccountId),
 	ChangesAuthorization,
+	/// Native voting can make a later child executable, including a hash-only vote.
+	ChangesMultisigApprovals(AccountId),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -154,10 +157,11 @@ pub(super) enum ApprovalStatus {
 	Missing,
 }
 
+/// Account-consent findings accumulated across a complete call. Traversal limits and native
+/// dispatch structure belong to the injected runtime filter.
 #[derive(Default)]
-pub(super) struct AuthorizationInspection {
+pub struct AuthorizationInspection {
 	pub(super) missing_approval: bool,
-	pub(super) visited_calls: u32,
 	pub(super) leaf_calls: u32,
 	pub(super) changes_authority: bool,
 	pub(super) touches_protection: bool,

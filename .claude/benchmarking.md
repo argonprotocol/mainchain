@@ -142,8 +142,8 @@ benchmarked verifier's weight can use a provider mock for its result.
 
 ### Pallet feature flags
 
-Keep benchmark-only dependencies behind `runtime-benchmarks` and forward their required features
-in both runtimes. Reuse workspace dependency declarations.
+Keep benchmark-only dependencies behind `runtime-benchmarks` and forward their required features in
+both runtimes. Reuse workspace dependency declarations.
 
 ## 🔧 KEY SOLUTIONS TO COMMON ISSUES
 

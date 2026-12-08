@@ -1494,6 +1494,37 @@ mod benchmarks {
 	}
 
 	#[benchmark]
+	fn provider_has_outstanding_bids(
+		b: Linear<0, 192>,
+		a: Linear<1, 102>,
+	) -> Result<(), BenchmarkError> {
+		let funder: T::AccountId = account("bid_funder", 0, 0);
+		let keys = prepare_bid::<T>(&funder);
+		fill_cohort::<T>();
+		for i in 0..b {
+			let block = 1 + i / T::MaxBidsPerBlock::get();
+			frame_system::Pallet::<T>::set_block_number(block.into());
+			let miner = account("pending_miner", i, 0);
+			Pallet::<T>::queue_bid(
+				funder.clone(),
+				miner,
+				T::BidIncrements::get(),
+				keys.clone(),
+				Some([1; 32]),
+			)?;
+		}
+
+		frame_system::Pallet::<T>::set_block_number((1 + T::BidRevealBlocks::get()).into());
+		// Three primary wallets, each with a vault delegate and up to 32 mining proxies.
+		let wallets = (0..a).map(|i| account("unmatched-wallet", i, 0)).collect::<Vec<_>>();
+		#[block]
+		{
+			assert!(!Pallet::<T>::has_outstanding_bids(&wallets));
+		}
+		Ok(())
+	}
+
+	#[benchmark]
 	fn provider_has_active_rewards_account_seat() -> Result<(), BenchmarkError> {
 		use frame_support::traits::fungible::{InspectHold, Mutate, MutateHold};
 		use sp_runtime::codec::Decode;

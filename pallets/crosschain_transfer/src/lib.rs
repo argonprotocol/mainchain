@@ -81,6 +81,7 @@ pub struct GatewayActivityStorageProof<MaxActivityLogs: Get<u32>> {
 #[frame_support::pallet]
 pub mod pallet {
 	use super::*;
+	use crate::weights::GatewayObserverWeights;
 	use alloc::{boxed::Box, vec::Vec};
 	use argon_primitives::{
 		bitcoin::LiquidId,
@@ -91,10 +92,12 @@ pub mod pallet {
 			MAX_ETHEREUM_HEADER_CHAIN_LEN,
 		},
 		vault::BitcoinVaultProvider,
-		CallTxPoolKeyProvider, CallTxValidityProvider, CollectBlockerProvider,
-		EthereumVerifyProvider, OnNewSlot, OperationalAccountsHook, TickProvider,
-		TreasuryPoolProvider, UniswapTransferProvider,
+		AccountCommitmentBalances, AccountCommitmentsProvider, CallTxPoolKeyProvider,
+		CallTxValidityProvider, CollectBlockerProvider, CrosschainTransferProvider,
+		EthereumVerifyProvider, GatewayTransferObserver, GatewayTransferObserverWeightInfo,
+		OnNewSlot, OperationalAccountsHook, TickProvider, TreasuryPoolProvider,
 	};
+	pub use argon_primitives::{AccountTransferTotals, AssetKind};
 	use frame_support::{
 		dispatch::{DispatchClass, Pays},
 		traits::{
@@ -161,6 +164,10 @@ pub mod pallet {
 
 		/// Ethereum proof verifier for receipt and header-chain validation.
 		type EthereumVerifier: EthereumVerifyProvider;
+
+		/// Observes incoming gateway deliveries and the lifecycle of outgoing requests for both
+		/// assets.
+		type GatewayTransferObserver: GatewayTransferObserver<Self::AccountId, Self::Balance>;
 
 		/// Existing operational-accounts hook for qualifying inbound Argon transfers.
 		type OperationalAccountsHook: OperationalAccountsHook<Self::AccountId, Self::Balance>;
@@ -276,9 +283,7 @@ pub mod pallet {
 			let maximum_weight = T::BlockWeights::get()
 				.get(DispatchClass::Normal)
 				.max_extrinsic
-				.expect("gateway proofs require a normal-extrinsic weight limit")
-				// Keep half the available Normal extrinsic budget free for other block work.
-				.saturating_div(2);
+				.expect("gateway proofs require a normal-extrinsic weight limit");
 			let pool_weight = T::WeightInfo::provider_tx_pool_key()
 				.saturating_add(T::WeightInfo::provider_validate_transaction());
 			let receipt_blocks = T::MaxReceiptProofsPerExtrinsic::get();
@@ -286,15 +291,25 @@ pub mod pallet {
 				receipt_blocks.saturating_mul(T::MaxActivitiesPerReceiptProof::get());
 			let storage_activities = T::MaxActivitiesPerGatewayProof::get();
 			let maximum_application = weights::maximum_gateway_activity_application_weight::<T>();
+			let maximum_cleanup_weight = weights::pending_transfer_cleanup::<T>(
+				T::MaxPendingTransferOutsPerDestinationChain::get(),
+			)
+			.saturating_add(T::WeightInfo::count_expiring_transfers(1))
+			.saturating_add(
+				GatewayObserverWeights::<T>::on_transfer_out_refunded()
+					.saturating_mul(T::MaxPendingTransferOutsPerDestinationChain::get().into()),
+			);
 			let storage_weight = weights::prove_gateway_activity_storage_with_providers::<T>(
 				storage_activities,
 				argon_primitives::MAX_ETHEREUM_HEADER_CHAIN_LEN,
 				maximum_application.saturating_mul(storage_activities.into()),
+				maximum_cleanup_weight,
 			);
 			let receipt_weight = weights::prove_gateway_activity_with_providers::<T>(
 				receipt_blocks,
 				receipt_activities,
 				maximum_application.saturating_mul(receipt_activities.into()),
+				maximum_cleanup_weight,
 			);
 			let proofs = [
 				(
@@ -320,7 +335,7 @@ pub mod pallet {
 				);
 				assert!(
 					proof_weight.saturating_add(pool_weight).all_lte(maximum_weight),
-					"maximum gateway {kind} proof exceeds half the available normal-extrinsic weight: {} > {}",
+					"maximum gateway {kind} proof exceeds the normal-extrinsic weight limit: {} > {}",
 					proof_weight.saturating_add(pool_weight).ref_time(),
 					maximum_weight.ref_time(),
 				);
@@ -364,26 +379,6 @@ pub mod pallet {
 			/// Argonot token contract address on this source chain.
 			argonot_token: H160,
 		},
-	}
-
-	#[derive(
-		Encode,
-		Decode,
-		DecodeWithMemTracking,
-		Copy,
-		Clone,
-		PartialEq,
-		Eq,
-		Debug,
-		TypeInfo,
-		MaxEncodedLen,
-	)]
-	/// Asset kinds this pallet can move across the gateway.
-	pub enum AssetKind {
-		/// The Argon balance tracked in microgons.
-		Argon,
-		/// The Argonot balance tracked in micronots.
-		Argonot,
 	}
 
 	#[derive(
@@ -750,49 +745,6 @@ pub mod pallet {
 		}
 	}
 
-	#[derive(
-		Encode,
-		Decode,
-		DecodeWithMemTracking,
-		Clone,
-		PartialEq,
-		Eq,
-		DebugNoBound,
-		TypeInfo,
-		MaxEncodedLen,
-	)]
-	#[scale_info(skip_type_params(T))]
-	/// Cumulative inbound and outbound transfer totals for one Argon account.
-	pub struct AccountTransferTotals<T: Config> {
-		pub microgons_in: T::Balance,
-		pub microgons_out: T::Balance,
-		#[codec(compact)]
-		pub argon_transfers_in_count: u32,
-		#[codec(compact)]
-		pub argon_transfers_out_count: u32,
-		pub micronots_in: T::Balance,
-		pub micronots_out: T::Balance,
-		#[codec(compact)]
-		pub argonot_transfers_in_count: u32,
-		#[codec(compact)]
-		pub argonot_transfers_out_count: u32,
-	}
-
-	impl<T: Config> Default for AccountTransferTotals<T> {
-		fn default() -> Self {
-			Self {
-				microgons_in: T::Balance::default(),
-				microgons_out: T::Balance::default(),
-				argon_transfers_in_count: 0,
-				argon_transfers_out_count: 0,
-				micronots_in: T::Balance::default(),
-				micronots_out: T::Balance::default(),
-				argonot_transfers_in_count: 0,
-				argonot_transfers_out_count: 0,
-			}
-		}
-	}
-
 	/// One proven contiguous activity slice backed by a combined receipt proof for one execution
 	/// block.
 	pub type GatewayActivityReceiptProofBlock<T> =
@@ -821,8 +773,13 @@ pub mod pallet {
 
 	#[pallet::storage]
 	/// Cumulative inbound and outbound transfer totals for each local account.
-	pub type TransferTotalsByAccount<T: Config> =
-		StorageMap<_, Blake2_128Concat, T::AccountId, AccountTransferTotals<T>, ValueQuery>;
+	pub type TransferTotalsByAccount<T: Config> = StorageMap<
+		_,
+		Blake2_128Concat,
+		T::AccountId,
+		AccountTransferTotals<T::Balance>,
+		ValueQuery,
+	>;
 
 	#[pallet::storage]
 	/// Latest council approval queue nonce signed by this account for one destination chain.
@@ -1626,15 +1583,7 @@ pub mod pallet {
 		}
 
 		#[pallet::call_index(8)]
-		#[pallet::weight({
-			let proof_blocks = proof_batch.blocks.len() as u32;
-			let activities = proof_batch.blocks.iter().fold(0u32, |total, block| {
-				total.saturating_add(block.receipt_logs.len() as u32)
-			});
-			let application_weight = weights::gateway_activity_application_weight::<T>(proof_batch.blocks.iter()
-				.flat_map(|block| block.receipt_logs.iter().map(|log| &log.event_log)));
-			prove_gateway_activity_with_providers::<T>(proof_blocks, activities, application_weight)
-		})]
+		#[pallet::weight(weights::gateway_receipt_proof_weight::<T>(*source_chain, proof_batch))]
 		pub fn prove_gateway_activity(
 			origin: OriginFor<T>,
 			source_chain: SourceChain,
@@ -1653,6 +1602,8 @@ pub mod pallet {
 				.map_err(|_| Error::<T>::InvalidProof)?;
 			let chain_config = ChainConfigBySourceChain::<T>::get(source_chain)
 				.ok_or(Error::<T>::UnsupportedSource)?;
+			let declared_weight =
+				weights::gateway_receipt_proof_weight::<T>(source_chain, &proof_batch);
 			let blocks = proof_batch.blocks.into_iter().map(|block| GatewayActivityBlock {
 				block_number: block.target_block_number,
 				activities: block
@@ -1661,7 +1612,13 @@ pub mod pallet {
 					.map(|log| Self::decode_evm_gateway_activity(&chain_config, &log.event_log))
 					.collect(),
 			});
-			Self::apply_gateway_activity_blocks(source_chain, current_gateway_state, blocks, None)
+			Self::apply_gateway_activity_blocks(
+				source_chain,
+				current_gateway_state,
+				blocks,
+				None,
+				declared_weight,
+			)
 		}
 
 		/// Register a gateway signer. Optional ARGON lot IDs select the operator's preferred
@@ -1737,11 +1694,7 @@ pub mod pallet {
 		/// Including the gateway's current nonce also records the proven block time once all
 		/// activity through that nonce has been applied.
 		#[pallet::call_index(13)]
-		#[pallet::weight(weights::prove_gateway_activity_storage_with_providers::<T>(
-			proof.activity_logs.len() as u32,
-			proof.storage_proof.execution_block_proof.target_to_anchor_header_chain.len() as u32,
-			weights::gateway_activity_application_weight::<T>(proof.activity_logs.iter()),
-		))]
+		#[pallet::weight(weights::gateway_storage_proof_weight::<T>(*source_chain, proof))]
 		pub fn prove_gateway_activity_storage(
 			origin: OriginFor<T>,
 			source_chain: SourceChain,
@@ -1774,6 +1727,7 @@ pub mod pallet {
 				None
 			};
 
+			let declared_weight = weights::gateway_storage_proof_weight::<T>(source_chain, &proof);
 			let block = Self::validate_gateway_activity_locator(
 				&chain_config,
 				previous_gateway_activity_nonce,
@@ -1784,6 +1738,7 @@ pub mod pallet {
 				current_gateway_state,
 				[block],
 				proven_nonce.map(|nonce| (nonce, block_time)),
+				declared_weight,
 			)
 		}
 	}
@@ -1794,12 +1749,16 @@ pub mod pallet {
 			previous_gateway_state: GatewayState<T::Balance>,
 			blocks: impl IntoIterator<Item = GatewayActivityBlock<T>>,
 			proven_head: Option<(GatewayActivityNonce, Moment)>,
+			declared_weight: Weight,
 		) -> DispatchResultWithPostInfo {
 			let mut expected_nonce = previous_gateway_state.gateway_activity_nonce;
 			let mut latest_gateway_state = None;
+			let mut cleanup_operations = 0u32;
 			for block in blocks {
 				let outcome =
 					Self::apply_gateway_activity_block(source_chain, expected_nonce, block)?;
+				cleanup_operations =
+					cleanup_operations.saturating_add(outcome.transfer_cleanup_operations);
 				if let Some(state) = outcome.latest_gateway_state {
 					expected_nonce = state.gateway_activity_nonce;
 					latest_gateway_state = Some(state);
@@ -1818,11 +1777,12 @@ pub mod pallet {
 			let Some(mut gateway_state) = latest_gateway_state else {
 				return Ok(Pays::No.into());
 			};
+			let paused = GatewaySyncPauseBySourceChain::<T>::contains_key(source_chain);
 			gateway_state.last_synced_source_block_time =
 				previous_gateway_state.last_synced_source_block_time;
 			if let Some((nonce, block_time)) = proven_head &&
 				nonce == gateway_state.gateway_activity_nonce &&
-				!GatewaySyncPauseBySourceChain::<T>::contains_key(source_chain)
+				!paused
 			{
 				gateway_state.last_synced_source_block_time = Some(
 					gateway_state.last_synced_source_block_time.unwrap_or_default().max(block_time),
@@ -1847,10 +1807,21 @@ pub mod pallet {
 			GatewayStateBySourceChain::<T>::insert(source_chain, gateway_state.clone());
 			if gateway_state.gateway_activity_nonce != previous_gateway_state.gateway_activity_nonce
 			{
-				Self::refresh_destination_chain_queue_tracking(source_chain)?;
+				let approval_slots = Self::refresh_destination_chain_queue_tracking(source_chain)?;
+				cleanup_operations = cleanup_operations.saturating_add(approval_slots);
 			}
 			Self::deposit_event(Event::GatewayStateAdvanced { source_chain, gateway_state });
-			Ok(Pays::No.into())
+			if paused {
+				// Rolled-back work still consumed resources, so a pause retains the full allowance.
+				return Ok(Pays::No.into())
+			}
+
+			let reserved_cleanup = weights::pending_transfer_cleanup::<T>(
+				T::MaxPendingTransferOutsPerDestinationChain::get(),
+			);
+			let used_cleanup = weights::pending_transfer_cleanup::<T>(cleanup_operations);
+			let unused_cleanup = reserved_cleanup.saturating_sub(used_cleanup);
+			Ok((Some(declared_weight.saturating_sub(unused_cleanup)), Pays::No).into())
 		}
 
 		fn ensure_gateway_sync_ready(
@@ -1975,13 +1946,8 @@ pub mod pallet {
 				},
 			});
 		}
-
-		pub(crate) fn current_account_uniswap_argon_transfers_in_amount(
-			account_id: &T::AccountId,
-		) -> T::Balance {
-			TransferTotalsByAccount::<T>::get(account_id).microgons_in
-		}
 	}
+
 	impl<T: Config> CrosschainGatewayProvider<T::Balance> for Pallet<T> {
 		type Weights = weights::ProviderWeightAdapter<T>;
 
@@ -1990,7 +1956,38 @@ pub mod pallet {
 		}
 	}
 
-	impl<T: Config> UniswapTransferProvider<T::AccountId> for Pallet<T> {
+	impl<T: Config> AccountCommitmentsProvider<T::AccountId, T::RuntimeCall> for Pallet<T>
+	where
+		T::RuntimeCall: IsSubType<Call<T>>,
+	{
+		type Weights = weights::ProviderWeightAdapter<T>;
+
+		fn get_call_transfer_asset_and_amount(
+			call: &T::RuntimeCall,
+		) -> Option<(AssetKind, Balance)> {
+			let Call::transfer_out { asset, amount, .. } = call.is_sub_type()? else { return None };
+			let total = amount.checked_add(&Self::transfer_out_tip(*amount))?;
+			Some((*asset, total.into()))
+		}
+
+		fn exempt_wallet_balances(
+			accounts: &[T::AccountId],
+		) -> Result<AccountCommitmentBalances, DispatchError> {
+			let reason = HoldReason::TransferOutMintingAuthorityTip.into();
+			let mut funds = AccountCommitmentBalances::default();
+			for account in accounts {
+				funds.microgons.ensure_add_assign(
+					T::NativeCurrency::balance_on_hold(&reason, account).into(),
+				)?;
+				funds.micronots.ensure_add_assign(
+					T::OwnershipCurrency::balance_on_hold(&reason, account).into(),
+				)?;
+			}
+			Ok(funds)
+		}
+	}
+
+	impl<T: Config> CrosschainTransferProvider<T::AccountId> for Pallet<T> {
 		type Weights = weights::ProviderWeightAdapter<T>;
 		type Balance = T::Balance;
 
@@ -1999,8 +1996,26 @@ pub mod pallet {
 				!GatewaySyncPauseBySourceChain::<T>::contains_key(SourceChain::Ethereum)
 		}
 
-		fn account_uniswap_argon_transfers_in_amount(account_id: &T::AccountId) -> Self::Balance {
-			Self::current_account_uniswap_argon_transfers_in_amount(account_id)
+		fn account_transfer_totals(
+			account_id: &T::AccountId,
+		) -> AccountTransferTotals<Self::Balance> {
+			TransferTotalsByAccount::<T>::get(account_id)
+		}
+
+		fn pending_transfer_out_ids() -> impl Iterator<Item = H256> {
+			TransferOutById::<T>::iter_keys()
+		}
+
+		fn pending_transfer_out(
+			id: H256,
+		) -> Option<(T::AccountId, AssetKind, Self::Balance, Self::Balance)> {
+			let transfer = TransferOutById::<T>::get(id)?;
+			Some((
+				transfer.argon_account_id,
+				transfer.asset,
+				transfer.amount,
+				transfer.minting_authority_tip,
+			))
 		}
 	}
 

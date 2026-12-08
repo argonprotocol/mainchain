@@ -127,6 +127,8 @@ impl Config for Test {
 }
 
 impl pallet_treasury_positions::Config for Test {
+	type AccountCommitments = ();
+	type RewardReserves = ();
 	type BurnEventHandler = ();
 	type OwnershipCurrency = Balances;
 	type BlockRewardAccountsProvider = ();
@@ -139,6 +141,7 @@ impl pallet_treasury_positions::Config for Test {
 	type VaultEarningsProvider = ();
 	type PalletId = TreasuryPositionsPalletId;
 	type MiningFrameTransitionProvider = Frame;
+	type FramesPerMiningTerm = ConstU32<10>;
 	type MaxEarningChangesPerCall = ConstU32<16>;
 	type WeightInfo = ();
 	type PriceProvider = NoMiningPrices;

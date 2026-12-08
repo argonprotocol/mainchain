@@ -16,15 +16,18 @@ use fips205::{
 use frame_benchmarking::{account as benchmark_account, v2::*};
 use frame_support::{
 	instances::Instance1,
-	traits::{Currency, Get},
+	traits::{Currency, Get, IsType},
 };
 use frame_system::RawOrigin;
 use libcrux_ml_dsa::ml_dsa_87;
 use p256::ecdsa::{signature::Signer, Signature as DeviceSignature, SigningKey};
 use pallet_balances::Call as BalancesCall;
 use pallet_multisig::{
-	BalanceOf as MultisigBalance, Multisig, Multisigs, Pallet as NativeMultisig,
+	BalanceOf as MultisigBalance, Call as MultisigCall, Config as MultisigConfig, Multisig,
+	Multisigs, Pallet as NativeMultisig,
 };
+use pallet_proxy::{Call as ProxyCall, Config as ProxyConfig};
+use pallet_utility::{Call as UtilityCall, Config as UtilityConfig};
 use rand_chacha::{rand_core::SeedableRng, ChaCha20Rng};
 use sp_core::{
 	crypto::KeyTypeId,
@@ -48,26 +51,73 @@ mod pq_vectors;
 #[benchmarks(
 	where
 		T: Config<AccountId = AccountId32, Signature = ApprovalSignature>
-			+ pallet_balances::Config<Instance1, Balance = u128>,
+			+ pallet_balances::Config<Instance1, Balance = u128>
+			+ ProxyConfig<RuntimeCall: IsType<RuntimeCallOf<T>>>
+			+ MultisigConfig<RuntimeCall: IsType<RuntimeCallOf<T>>>
+			+ UtilityConfig<RuntimeCall: IsType<RuntimeCallOf<T>>>,
 		RuntimeCallOf<T>: From<frame_system::Call<T>>
 			+ From<BalancesCall<T, Instance1>> + From<UtilityCall<T>> + From<ProxyCall<T>>
-			+ From<MultisigCall<T>>,
+			+ From<MultisigCall<T>>
+			+ IsSubType<ProxyCall<T>> + IsSubType<MultisigCall<T>> + IsSubType<UtilityCall<T>>,
 )]
 mod benchmarks {
 	use super::*;
 
+	#[benchmark(pov_mode = Measured)]
+	fn update_wallets(n: Linear<1, 99>) {
+		let owner = benchmark_account::<AccountId32>("wallet-owner", 0, 0);
+		let policy = full_policy::<T>(0);
+		T::SecurityCurrency::make_free_balance_be(&owner, u128::MAX / 2);
+		Pallet::<T>::store_policy(&owner, policy).unwrap();
+		ManagedWalletOwnerByAccount::<T>::insert(&owner, &owner);
+		pending_policy::<T>(&owner, full_policy::<T>(T::MaxSigners::get() + 1));
+		let previous: Vec<_> = (0..n)
+			.map(|i| benchmark_account::<AccountId32>("old-fee-wallet", i, 0))
+			.collect();
+		for wallet in &previous {
+			ManagedWalletOwnerByAccount::<T>::insert(wallet, &owner);
+		}
+		let current: Vec<_> = (0..n)
+			.map(|i| (benchmark_account::<AccountId32>("new-fee-wallet", i, 0), owner.clone()))
+			.collect();
+
+		for (index, (wallet, _)) in current.iter().enumerate() {
+			T::CallFilter::prepare_benchmark_fee_account(wallet, index as u32);
+		}
+
+		#[block]
+		{
+			Pallet::<T>::apply_wallets(
+				&owner,
+				&owner,
+				&[owner.clone()],
+				current.clone(),
+				&previous,
+			)
+			.unwrap();
+		}
+		for wallet in previous {
+			assert!(!ManagedWalletOwnerByAccount::<T>::contains_key(wallet));
+		}
+		for (wallet, _) in current {
+			assert_eq!(ManagedWalletOwnerByAccount::<T>::get(wallet), Some(owner.clone()));
+		}
+	}
+
 	#[benchmark]
 	fn register() {
 		let account = benchmark_account::<AccountId32>("security-main", 0, 0);
-		T::CallAuthorizationPolicy::prepare_benchmark_account(&account, &account);
+		T::CallFilter::prepare_benchmark_account(&account, &account);
 		T::SecurityCurrency::make_free_balance_be(&account, u128::MAX / 2);
 		let policy = full_policy::<T>(0);
+		let fee_wallets = consented_fee_wallets::<T>(&account);
 		let mut call: RuntimeCallOf<T> = Call::<T>::register {
 			account: account.clone(),
 			signers: policy.signers.clone(),
 			quorum: policy.quorum,
 			recovery_account: policy.recovery_account.clone(),
 			recovery_delay: policy.recovery_delay,
+			fee_wallets,
 			authorization: authorization::<T>(&account),
 			approvals: Default::default(),
 		}
@@ -80,13 +130,40 @@ mod benchmarks {
 			call.dispatch(RawOrigin::Signed(account.clone()).into()).unwrap();
 		}
 		assert_eq!(Registrations::<T>::get(&account).unwrap().policy, policy);
-		assert_eq!(NextNonce::<T>::get(account), 1);
+		assert_eq!(NextNonce::<T>::get(account), 2);
+	}
+
+	#[benchmark]
+	fn link_fee_wallets() {
+		let account = benchmark_account::<AccountId32>("security-main", 0, 0);
+		T::CallFilter::prepare_benchmark_account(&account, &account);
+		T::SecurityCurrency::make_free_balance_be(&account, u128::MAX / 2);
+		Pallet::<T>::store_policy(&account, full_policy::<T>(0)).unwrap();
+		let fee_wallets = consented_fee_wallets::<T>(&account);
+		let mut call: RuntimeCallOf<T> = Call::<T>::link_fee_wallets {
+			account: account.clone(),
+			fee_wallets: fee_wallets.clone(),
+			authorization: authorization::<T>(&account),
+			approvals: Default::default(),
+		}
+		.into();
+		let proofs = sign_approvals::<T>(&call, ProofKind::Sr25519, 0, T::MaxApprovals::get());
+		set_approvals::<T>(&mut call, proofs);
+
+		#[block]
+		{
+			call.dispatch(RawOrigin::Signed(account.clone()).into()).unwrap();
+		}
+		for wallet in fee_wallets {
+			assert_eq!(ManagedWalletOwnerByAccount::<T>::get(wallet), Some(account.clone()));
+		}
+		assert_eq!(NextNonce::<T>::get(account), 2);
 	}
 
 	#[benchmark]
 	fn update_policy() {
 		let account = benchmark_account::<AccountId32>("security-main", 0, 0);
-		T::CallAuthorizationPolicy::prepare_benchmark_account(&account, &account);
+		T::CallFilter::prepare_benchmark_account(&account, &account);
 		T::SecurityCurrency::make_free_balance_be(&account, u128::MAX / 2);
 		let previous = full_policy::<T>(0);
 		Pallet::<T>::store_policy(&account, previous.clone()).unwrap();
@@ -117,16 +194,23 @@ mod benchmarks {
 	#[benchmark]
 	fn execute(b: Linear<0, MAX_CALL_BYTES>) {
 		let account = benchmark_account::<AccountId32>("security-main", 0, 0);
-		T::CallAuthorizationPolicy::prepare_benchmark_account(&account, &account);
+		T::CallFilter::prepare_benchmark_account(&account, &account);
 		T::SecurityCurrency::make_free_balance_be(&account, u128::MAX / 2);
 		Pallet::<T>::store_policy(&account, full_policy::<T>(0)).unwrap();
 		// Exercise quorum authorization, then encode a full-size child. Child execution is
 		// retained in this overhead measurement rather than subtracting another weight.
 		let child: RuntimeCallOf<T> = UtilityCall::<T>::batch_all {
 			calls: vec![
-				ProxyCall::<T>::remove_proxies {}.into(),
-				BalancesCall::<T, Instance1>::burn { value: 0, keep_alive: true }.into(),
-				frame_system::Call::<T>::remark { remark: vec![0xff; b as usize] }.into(),
+				RuntimeCallOf::<T>::from(ProxyCall::<T>::remove_proxies {}).into(),
+				RuntimeCallOf::<T>::from(BalancesCall::<T, Instance1>::burn {
+					value: 0,
+					keep_alive: true,
+				})
+				.into(),
+				RuntimeCallOf::<T>::from(frame_system::Call::<T>::remark {
+					remark: vec![0xff; b as usize],
+				})
+				.into(),
 			],
 		}
 		.into();
@@ -144,7 +228,7 @@ mod benchmarks {
 	#[benchmark]
 	fn schedule_policy_update() {
 		let account = benchmark_account::<AccountId32>("security-main", 0, 0);
-		T::CallAuthorizationPolicy::prepare_benchmark_account(&account, &account);
+		T::CallFilter::prepare_benchmark_account(&account, &account);
 		T::SecurityCurrency::make_free_balance_be(&account, u128::MAX / 2);
 		let mut previous = full_policy::<T>(0);
 		previous.recovery_delay = 10;
@@ -176,7 +260,7 @@ mod benchmarks {
 	#[benchmark]
 	fn complete_policy_update() {
 		let account = benchmark_account::<AccountId32>("security-main", 0, 0);
-		T::CallAuthorizationPolicy::prepare_benchmark_account(&account, &account);
+		T::CallFilter::prepare_benchmark_account(&account, &account);
 		T::SecurityCurrency::make_free_balance_be(&account, u128::MAX / 2);
 		Pallet::<T>::store_policy(&account, full_policy::<T>(0)).unwrap();
 		let policy = full_policy::<T>(T::MaxSigners::get() + 1);
@@ -191,7 +275,7 @@ mod benchmarks {
 	#[benchmark]
 	fn cancel_policy_update() {
 		let account = benchmark_account::<AccountId32>("security-main", 0, 0);
-		T::CallAuthorizationPolicy::prepare_benchmark_account(&account, &account);
+		T::CallFilter::prepare_benchmark_account(&account, &account);
 		T::SecurityCurrency::make_free_balance_be(&account, u128::MAX / 2);
 		let policy = full_policy::<T>(0);
 		Pallet::<T>::store_policy(&account, policy.clone()).unwrap();
@@ -372,10 +456,10 @@ mod benchmarks {
 	fn authorization_protection() {
 		let account = benchmark_account::<AccountId32>("security-member", 0, 0);
 		let group = benchmark_account::<AccountId32>("security-group", 0, 0);
-		T::CallAuthorizationPolicy::prepare_benchmark_account(&account, &group);
+		T::CallFilter::prepare_benchmark_account(&account, &group);
 		T::SecurityCurrency::make_free_balance_be(&group, u128::MAX / 2);
 		Pallet::<T>::store_policy(&group, full_policy::<T>(0)).unwrap();
-		let context = AuthorizationContext {
+		let context = AuthorizationContext::<T> {
 			account: account.clone(),
 			authorized_group: Some(group),
 			executes: true,
@@ -397,9 +481,12 @@ mod benchmarks {
 			.map(|index| benchmark_account::<AccountId32>("security-signatory", index, 0))
 			.collect::<Vec<_>>();
 		let threshold = (s + 1) as u16;
-		let multisig = Pallet::<T>::multisig_account(&account, threshold, &others);
+		let mut signatories = others.clone();
+		signatories.push(account.clone());
+		signatories.sort();
+		let multisig = NativeMultisig::<T>::multi_account_id(&signatories, threshold);
 		let group = benchmark_account::<AccountId32>("security-group", 0, 0);
-		T::CallAuthorizationPolicy::prepare_benchmark_account(&multisig, &group);
+		T::CallFilter::prepare_benchmark_account(&multisig, &group);
 		T::SecurityCurrency::make_free_balance_be(&group, u128::MAX / 2);
 		Pallet::<T>::store_policy(&group, full_policy::<T>(0)).unwrap();
 
@@ -421,24 +508,22 @@ mod benchmarks {
 			threshold,
 			other_signatories: others,
 			maybe_timepoint: Some(when),
-			call: Box::new(child),
+			call: Box::new(child.into()),
 			max_weight,
 		}
 		.into();
 		let events_before = System::<T>::events().len();
 		let context =
-			AuthorizationContext { account, authorized_group: Some(group), executes: true };
-		// Measure the wrapper only. Its child reaches the visit limit before doing any work;
-		// call_inspection_weight charges each child separately.
-		let mut inspection =
-			AuthorizationInspection { visited_calls: T::MaxCalls::get() - 1, ..Default::default() };
+			AuthorizationContext::<T> { account, authorized_group: Some(group), executes: true };
 
 		#[block]
 		{
-			assert_eq!(
-				Pallet::<T>::inspect(black_box(&call), &context, &mut inspection, 0),
-				Err(Error::<T>::CallLimitExceeded)
-			);
+			T::CallFilter::ensure_allowed(
+				&context.account,
+				black_box(&call),
+				context.authorized_group.as_ref(),
+			)
+			.unwrap();
 		}
 		assert_eq!(Multisigs::<T>::get(multisig, call_hash).unwrap().approvals.len(), s as usize);
 		assert_eq!(System::<T>::events().len(), events_before);
@@ -450,22 +535,23 @@ mod benchmarks {
 		let others = (0..s)
 			.map(|index| benchmark_account::<AccountId32>("security-signatory", index, 0))
 			.collect::<Vec<_>>();
-		let child = frame_system::Call::<T>::remark_with_event { remark: vec![] }.into();
+		let child: RuntimeCallOf<T> =
+			frame_system::Call::<T>::remark_with_event { remark: vec![] }.into();
 		let call = MultisigCall::<T>::as_multi_threshold_1 {
 			other_signatories: others,
-			call: Box::new(child),
+			call: Box::new(child.into()),
 		}
 		.into();
-		let context = AuthorizationContext { account, authorized_group: None, executes: true };
-		let mut inspection =
-			AuthorizationInspection { visited_calls: T::MaxCalls::get() - 1, ..Default::default() };
+		let context = AuthorizationContext::<T> { account, authorized_group: None, executes: true };
 
 		#[block]
 		{
-			assert_eq!(
-				Pallet::<T>::inspect(black_box(&call), &context, &mut inspection, 0),
-				Err(Error::<T>::CallLimitExceeded)
-			);
+			T::CallFilter::ensure_allowed(
+				&context.account,
+				black_box(&call),
+				context.authorized_group.as_ref(),
+			)
+			.unwrap();
 		}
 		assert!(System::<T>::events().is_empty());
 	}
@@ -473,49 +559,53 @@ mod benchmarks {
 	#[benchmark]
 	fn authorization_batch() {
 		let account = benchmark_account::<AccountId32>("security-main", 0, 0);
-		let calls = vec![frame_system::Call::<T>::remark { remark: vec![] }.into()];
+		let calls =
+			vec![
+				RuntimeCallOf::<T>::from(frame_system::Call::<T>::remark { remark: vec![] }).into()
+			];
 		let call = UtilityCall::<T>::batch_all { calls }.into();
-		let context = AuthorizationContext { account, authorized_group: None, executes: true };
-		let mut inspection =
-			AuthorizationInspection { visited_calls: T::MaxCalls::get() - 1, ..Default::default() };
+		let context = AuthorizationContext::<T> { account, authorized_group: None, executes: true };
 
 		#[block]
 		{
-			assert_eq!(
-				Pallet::<T>::inspect(black_box(&call), &context, &mut inspection, 0),
-				Err(Error::<T>::CallLimitExceeded)
-			);
+			T::CallFilter::ensure_allowed(
+				&context.account,
+				black_box(&call),
+				context.authorized_group.as_ref(),
+			)
+			.unwrap();
 		}
 	}
 
 	#[benchmark]
 	fn authorization_derivative() {
 		let account = benchmark_account::<AccountId32>("security-main", 0, 0);
-		let child = frame_system::Call::<T>::remark { remark: vec![] }.into();
-		let call = UtilityCall::<T>::as_derivative { index: 0, call: Box::new(child) }.into();
-		let context = AuthorizationContext { account, authorized_group: None, executes: true };
-		let mut inspection =
-			AuthorizationInspection { visited_calls: T::MaxCalls::get() - 1, ..Default::default() };
+		let child: RuntimeCallOf<T> = frame_system::Call::<T>::remark { remark: vec![] }.into();
+		let call =
+			UtilityCall::<T>::as_derivative { index: 0, call: Box::new(child.into()) }.into();
+		let context = AuthorizationContext::<T> { account, authorized_group: None, executes: true };
 
 		#[block]
 		{
-			assert_eq!(
-				Pallet::<T>::inspect(black_box(&call), &context, &mut inspection, 0),
-				Err(Error::<T>::CallLimitExceeded)
-			);
+			T::CallFilter::ensure_allowed(
+				&context.account,
+				black_box(&call),
+				context.authorized_group.as_ref(),
+			)
+			.unwrap();
 		}
 	}
 
 	#[benchmark]
 	fn on_operational_registration() {
 		let default_account = benchmark_account::<AccountId32>("security-default", 0, 0);
-		T::CallAuthorizationPolicy::prepare_benchmark_account(&default_account, &default_account);
+		T::CallFilter::prepare_benchmark_account(&default_account, &default_account);
 		let participants = (0..3)
 			.map(|index| benchmark_account::<AccountId32>("security-link", index, 0))
 			.collect::<Vec<_>>();
 		let policy = full_policy::<T>(0);
 		for (index, participant) in participants.iter().enumerate() {
-			T::CallAuthorizationPolicy::prepare_benchmark_account(participant, participant);
+			T::CallFilter::prepare_benchmark_account(participant, participant);
 			T::SecurityCurrency::make_free_balance_be(participant, u128::MAX / 2);
 			Pallet::<T>::store_policy(participant, policy.clone()).unwrap();
 			let pending = full_policy::<T>((index as u32 + 1) * (T::MaxSigners::get() + 1));
@@ -525,7 +615,7 @@ mod benchmarks {
 
 		#[block]
 		{
-			<Pallet<T> as AccountSecurityProvider<T::AccountId>>::on_operational_registration(
+			<Pallet<T> as OperationalRegistrationHook<T::AccountId>>::on_operational_registration(
 				&default_account,
 				&participants,
 			)
@@ -546,7 +636,7 @@ mod benchmarks {
 			.collect::<Vec<_>>();
 		let policy = full_policy::<T>(0);
 		for (index, participant) in participants.iter().chain(once(&default_account)).enumerate() {
-			T::CallAuthorizationPolicy::prepare_benchmark_account(participant, participant);
+			T::CallFilter::prepare_benchmark_account(participant, participant);
 			T::SecurityCurrency::make_free_balance_be(participant, u128::MAX / 2);
 			Pallet::<T>::store_policy(participant, policy.clone()).unwrap();
 			let pending = full_policy::<T>((index as u32 + 1) * (T::MaxSigners::get() + 1));
@@ -555,7 +645,7 @@ mod benchmarks {
 
 		#[block]
 		{
-			<Pallet<T> as AccountSecurityProvider<T::AccountId>>::on_operational_registration(
+			<Pallet<T> as OperationalRegistrationHook<T::AccountId>>::on_operational_registration(
 				&default_account,
 				&participants,
 			)
@@ -592,7 +682,7 @@ fn authorization<T: Config>(account: &T::AccountId) -> Authorization<T> {
 		);
 	}
 
-	let group = T::CallAuthorizationPolicy::default_account(account);
+	let group = Pallet::<T>::default_account(account);
 	let policy = Registrations::<T>::get(&group).map(|registration| registration.policy);
 	Authorization {
 		nonce: NextNonce::<T>::get(&group),
@@ -602,6 +692,29 @@ fn authorization<T: Config>(account: &T::AccountId) -> Authorization<T> {
 	}
 }
 
+fn consented_fee_wallets<T: Config<AccountId = AccountId32>>(
+	owner: &AccountId32,
+) -> BoundedVec<AccountId32, T::MaxApprovals> {
+	let first = T::MaxSigners::get() + 1;
+	let count = T::CallFilter::max_fee_accounts().min(T::MaxApprovals::get() - first);
+	let wallets: Vec<_> = (first..first + count)
+		.map(|index| {
+			let wallet = AccountId32::from(native_key(index).0);
+			T::CallFilter::prepare_benchmark_fee_account(&wallet, index);
+			wallet
+		})
+		.collect();
+	T::CallFilter::prepare_benchmark_fee_roles(owner, &wallets);
+	// Index changes have their own composed benchmark. Keep these wallets already accepted
+	// so management measures consent/proof handling without charging that work twice.
+	for wallet in &wallets {
+		ManagedWalletOwnerByAccount::<T>::insert(wallet, owner);
+	}
+	ManagedWalletOwnerByAccount::<T>::insert(owner, owner);
+	NextNonce::<T>::insert(owner, 1);
+	wallets.try_into().unwrap()
+}
+
 fn full_policy<T: Config<AccountId = AccountId32>>(offset: u32) -> Policy<T> {
 	let count = T::MaxSigners::get();
 	let mut accounts = (offset..offset + count + 1)
@@ -609,7 +722,7 @@ fn full_policy<T: Config<AccountId = AccountId32>>(offset: u32) -> Policy<T> {
 			let public = native_key(index);
 			let account = AccountId32::from(public.0);
 			let group = benchmark_account::<AccountId32>("security-signer-group", index, 0);
-			T::CallAuthorizationPolicy::prepare_benchmark_account(&account, &group);
+			T::CallFilter::prepare_benchmark_account(&account, &group);
 			account
 		})
 		.collect::<Vec<_>>();
@@ -670,6 +783,7 @@ fn set_approvals<T: Config>(
 	let mut security = <RuntimeCallOf<T> as IsSubType<Call<T>>>::is_sub_type(call).unwrap().clone();
 	match &mut security {
 		Call::register { approvals: stored, .. } |
+		Call::link_fee_wallets { approvals: stored, .. } |
 		Call::update_policy { approvals: stored, .. } |
 		Call::cancel_policy_update { approvals: stored, .. } |
 		Call::execute { approvals: stored, .. } => *stored = approvals,

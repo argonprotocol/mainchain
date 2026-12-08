@@ -52,6 +52,7 @@ runtime-benchmarks = [
 	"pallet-prelude/runtime-benchmarks",
 	"polkadot-sdk/frame-benchmarking",
 	"polkadot-sdk/runtime-benchmarks",
+	"polkadot-sdk/sp-io",
 ]
 try-runtime = [
 	"pallet-bitcoin-utxos?/try-runtime",

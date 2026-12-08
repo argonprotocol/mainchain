@@ -6,7 +6,7 @@ use crate as pallet_localchain_transfer;
 use argon_primitives::{
 	notary::{NotaryProvider, NotarySignature},
 	tick::Ticker,
-	NotebookProvider, NotebookSecret, TickProvider, VotingSchedule,
+	NotebookProvider, NotebookSecret, TickProvider, TransferToLocalchainId, VotingSchedule,
 };
 use frame_support::traits::Currency;
 use sp_runtime::AccountId32;
@@ -162,7 +162,32 @@ impl pallet_timestamp::Config for Test {
 	type WeightInfo = ();
 }
 
+parameter_types! {
+	pub static RejectTransferRefund: bool = false;
+	pub static RejectTransferIn: bool = false;
+}
+
+pub struct TransferObserver;
+impl argon_primitives::LocalchainTransferObserver<AccountId32, Balance> for TransferObserver {
+	type Weights = ();
+
+	fn on_transfer_in(_: &AccountId32, _: Balance) -> DispatchResult {
+		if RejectTransferIn::get() {
+			return Err(DispatchError::Other("investment accounting unavailable"))
+		}
+		Ok(())
+	}
+
+	fn on_refunded(_: TransferToLocalchainId, _: &AccountId32, _: Balance) -> DispatchResult {
+		if RejectTransferRefund::get() {
+			return Err(DispatchError::Other("refund accounting unavailable"))
+		}
+		Ok(())
+	}
+}
+
 impl pallet_localchain_transfer::Config for Test {
+	type TransferObserver = TransferObserver;
 	type WeightInfo = ();
 	type Argon = Balances;
 	type Balance = Balance;

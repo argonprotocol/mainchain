@@ -1,82 +1,170 @@
 #[macro_export]
-macro_rules! vault_admin_fee_refund_policy {
+macro_rules! fee_call_filter {
 	() => {
-		use pallet_fee_control::WeightInfo as _;
+		type FeePoolKeyProviders = <Runtime as pallet_fee_control::Config>::CallTxPoolKeyProviders;
+		type FeeValidityProviders =
+			<Runtime as pallet_fee_control::Config>::CallTxValidityProviders;
 
-		pub struct VaultAdminFeeRefundPolicy;
-		pub struct VaultAdminFeeRefundPolicyWeights;
-
-		impl CallFeeRefundProviderWeightInfo<RuntimeCall> for VaultAdminFeeRefundPolicyWeights {
-			fn refund_fee_on_success(call: &RuntimeCall) -> Weight {
-				let RuntimeCall::Utility(pallet_utility::Call::batch_all { calls }) = call else {
-					return Weight::zero();
-				};
-
-				<Runtime as pallet_fee_control::Config>::WeightInfo::inspect_refund_calls(
-					calls.len() as u32,
-				)
-			}
-		}
-
-		impl VaultAdminFeeRefundPolicy {
-			fn is_collect_call(call: &RuntimeCall) -> bool {
-				matches!(
+		impl pallet_fee_control::FeeCallFilter<Runtime> for RuntimeCallAccess {
+			fn ensure_fresh(
+				call: &RuntimeCall,
+				signer: Option<&AccountId>,
+			) -> Result<(), TransactionValidityError> {
+				CallTraversal::validate_proxy_batches::<Runtime>(
 					call,
-					RuntimeCall::TreasuryPositions(
-						pallet_treasury_positions::Call::collect {} |
-							pallet_treasury_positions::Call::collect_for { .. }
-					)
+					signer,
+					&mut FeeValidityProviders::validate,
 				)
 			}
 
-			fn is_collect_prerequisite_call(call: &RuntimeCall) -> bool {
-				matches!(
-					call,
-					RuntimeCall::CrosschainTransfer(
-						pallet_crosschain_transfer::Call::approve_queue_entries { .. }
-					) | RuntimeCall::BitcoinLocks(
-						pallet_bitcoin_locks::Call::cosign_release { .. }
-					) | RuntimeCall::BitcoinLocks(
-						pallet_bitcoin_locks::Call::cosign_orphaned_utxo_release { .. }
-					)
-				)
+			fn pool_key(call: &RuntimeCall, signer: Option<&AccountId>) -> Option<Vec<u8>> {
+				let (call, signer) =
+					CallStructure::<Runtime>::validated_proxy_context(call, signer.cloned());
+				// Keep wrappers whole: skipped or rolled-back children cannot reserve standalone
+				// tags.
+				FeePoolKeyProviders::key_for(call, signer.as_ref())
 			}
-		}
 
-		impl CallFeeRefundProvider<RuntimeCall> for VaultAdminFeeRefundPolicy {
-			type Weights = VaultAdminFeeRefundPolicyWeights;
+			fn sponsor(
+				signer: &AccountId,
+				call: &RuntimeCall,
+			) -> Option<TxSponsor<AccountId, Balance>> {
+				let structure = CallStructure::<Runtime>::of(call);
+				if !matches!(structure, CallStructure::Proxy { delegate: None, .. }) {
+					return None
+				}
+				let (real, proxy_type) = structure.proxy_authority(signer)?;
+				if proxy_type != ProxyType::MiningBidRealPaysFee {
+					return None
+				}
 
-			#[cfg(feature = "runtime-benchmarks")]
-			fn benchmark_call(count: u32) -> Option<RuntimeCall> {
-				let calls = (0..count)
-					.map(|_| {
-						RuntimeCall::TreasuryPositions(pallet_treasury_positions::Call::collect {})
-					})
-					.collect();
-				Some(RuntimeCall::Utility(pallet_utility::Call::batch_all { calls }))
+				Some(TxSponsor {
+					payer: real.clone(),
+					max_fee_with_tip: Some(ARGON),
+					unique_tx_key: Some(
+						(b"mining_slot", real)
+							.using_encoded(sp_crypto_hashing::blake2_256)
+							.to_vec(),
+					),
+				})
 			}
 
 			fn refund_fee_on_success(call: &RuntimeCall) -> bool {
-				let RuntimeCall::Utility(pallet_utility::Call::batch_all { calls }) = call else {
-					return false;
+				let inner = CallStructure::<Runtime>::unwrapped_proxy_call(call).unwrap_or(call);
+				let Some(calls) = CallStructure::<Runtime>::of(inner).atomic_batch_calls() else {
+					return false
 				};
-
 				let mut has_collect = false;
 				let mut has_prerequisite = false;
-
-				for call in calls.iter() {
-					if Self::is_collect_call(call) {
-						has_collect = true;
-						continue;
+				for call in calls {
+					match call.into_ref() {
+						RuntimeCall::TreasuryPositions(
+							pallet_treasury_positions::Call::collect {} |
+							pallet_treasury_positions::Call::collect_for { .. },
+						) => has_collect = true,
+						RuntimeCall::CrosschainTransfer(
+							pallet_crosschain_transfer::Call::approve_queue_entries { .. },
+						) |
+						RuntimeCall::BitcoinLocks(
+							pallet_bitcoin_locks::Call::cosign_release { .. } |
+							pallet_bitcoin_locks::Call::cosign_orphaned_utxo_release { .. },
+						) => has_prerequisite = true,
+						_ => return false,
 					}
-					if Self::is_collect_prerequisite_call(call) {
-						has_prerequisite = true;
-						continue;
-					}
-					return false;
 				}
-
 				has_collect && has_prerequisite
+			}
+
+			fn weight(call: &RuntimeCall) -> Weight {
+				type FeeWeights = <Runtime as pallet_fee_control::Config>::WeightInfo;
+				type ValidityWeights = <FeeValidityProviders as CallTxValidityProvider<
+					RuntimeCall,
+					AccountId,
+				>>::Weights;
+				type PoolWeights =
+					<FeePoolKeyProviders as CallTxPoolKeyProvider<RuntimeCall, AccountId>>::Weights;
+				let inner = CallStructure::<Runtime>::unwrapped_proxy_call(call).unwrap_or(call);
+				let refund = match CallStructure::<Runtime>::of(inner) {
+					CallStructure::Batch { calls, atomic: true } =>
+						FeeWeights::inspect_refund_calls(calls.len() as u32),
+					_ => Weight::zero(),
+				};
+				CallTraversal::new(u32::MAX, u32::MAX)
+					.weight::<Runtime>(call, 0, Weight::MAX, &mut |call, _, structure| {
+						let cost = match structure {
+							CallStructure::Batch { calls, .. } =>
+								FeeWeights::batch(calls.len() as u32),
+							CallStructure::Proxy { call, delegate, .. } => {
+								let count = CallStructure::<Runtime>::of(call)
+									.batch_calls()
+									.map_or(1, |calls| calls.len() as u32)
+									.max(1);
+								let filter = FeeWeights::proxy(count);
+								if delegate.is_some() {
+									FeeWeights::proxy_announced(
+										call.encoded_size().min(u32::MAX as usize) as u32,
+									)
+									.saturating_add(filter.saturating_sub(FeeWeights::proxy(1)))
+								} else {
+									filter
+								}
+							},
+							_ => return (ValidityWeights::validate(call).saturating_mul(2), false),
+						};
+						(cost, true)
+					})
+					.saturating_add(PoolWeights::key_for(inner))
+					.saturating_add(refund)
+			}
+
+			#[cfg(feature = "runtime-benchmarks")]
+			fn benchmark_sponsor_call(
+				signer: &AccountId,
+				real: &AccountId,
+				calls: u32,
+			) -> Option<RuntimeCall> {
+				pallet_proxy::Proxies::<Runtime>::mutate(real, |(proxies, _)| {
+					let proxy = proxies
+						.iter_mut()
+						.find(|proxy| &proxy.delegate == signer)
+						.expect("fee-control benchmark seeds the proxy list");
+					proxy.proxy_type = ProxyType::MiningBidRealPaysFee;
+				});
+				let keys = <Runtime as pallet_mining_slot::Config>::Keys::decode(
+					&mut sp_runtime::traits::TrailingZeroInput::zeroes(),
+				)
+				.expect("session keys decode");
+				let bids = (0..calls)
+					.map(|_| {
+						RuntimeCall::MiningSlot(pallet_mining_slot::Call::bid {
+							bid: 0,
+							target_frame_id: None,
+							max_hash: None,
+							keys: keys.clone(),
+							mining_account_id: None,
+						})
+						.into()
+					})
+					.collect();
+				Some(RuntimeCall::Proxy(pallet_proxy::Call::proxy {
+					real: MultiAddress::Id(real.clone()),
+					force_proxy_type: Some(ProxyType::MiningBidRealPaysFee),
+					call: Box::new(
+						RuntimeCall::Utility(pallet_utility::Call::batch_all { calls: bids })
+							.into(),
+					),
+				}))
+			}
+
+			#[cfg(feature = "runtime-benchmarks")]
+			fn benchmark_refund_call(count: u32) -> Option<RuntimeCall> {
+				let calls = (0..count)
+					.map(|_| {
+						RuntimeCall::TreasuryPositions(pallet_treasury_positions::Call::collect {})
+							.into()
+					})
+					.collect();
+				Some(RuntimeCall::Utility(pallet_utility::Call::batch_all { calls }))
 			}
 		}
 	};
@@ -87,8 +175,8 @@ mod tests {
 	use crate::prelude::*;
 	use argon_primitives::treasury::TreasuryPositionProvider;
 	use argon_runtime::{
-		Balances, BlockRewards, DealWithFees, Runtime, RuntimeCall, RuntimeEvent,
-		RuntimeGenesisConfig, RuntimeOrigin, System, TreasuryPositions,
+		Balances, BlockRewards, DealWithFees, Runtime, RuntimeCall, RuntimeGenesisConfig,
+		RuntimeOrigin, System, TreasuryPositions,
 	};
 	use codec::Encode;
 	use frame_support::traits::{Imbalance, OnUnbalanced};
@@ -227,7 +315,7 @@ mod tests {
 	}
 
 	#[test]
-	fn fees_and_tips_are_collected_from_custody_when_subsidies_are_paused() {
+	fn fees_and_tips_fund_the_authors_position_when_subsidies_are_paused() {
 		TestExternalities::new(RuntimeGenesisConfig::default().build_storage().unwrap())
 			.execute_with(|| {
 				System::set_block_number(1);
@@ -246,12 +334,13 @@ mod tests {
 					dest: MultiAddress::Id(recipient.clone()),
 					value: ARGON,
 				});
-				let tip = ARGON / 10;
+				let tip = ARGON;
 				let extension = CheckFeeWrapper::<Runtime, ChargeTransactionPayment<Runtime>>::from(
 					ChargeTransactionPayment::from(tip),
 				);
 				let mut info = call.get_dispatch_info();
 				info.extension_weight = extension.weight(&call);
+				let custody_before = Balances::balance(&TreasuryPositions::account_id());
 				let before = Balances::balance(&payer);
 				let issuance = Balances::total_issuance();
 				extension
@@ -272,17 +361,14 @@ mod tests {
 				BlockRewards::on_finalize(1);
 				let position = PositionsByAccount::<Runtime>::get(&author).unwrap();
 				assert_eq!(position.collect_accrued.mining_earnings, 0);
-				assert_eq!(position.pending_mining_rewards.unwrap().microgons, received);
-				assert_ok!(TreasuryPositions::collect(RuntimeOrigin::signed(author.clone())));
-				assert_eq!(Balances::balance(&author), 0);
-
-				pallet_mining_slot::NextFrameId::<Runtime>::put(2);
-				assert_ok!(TreasuryPositions::collect(RuntimeOrigin::signed(author.clone())));
-				assert_eq!(Balances::balance(&author), received);
-				assert_eq!(Balances::total_issuance(), issuance);
-				assert!(System::events()
-					.iter()
-					.any(|event| matches!(event.event, RuntimeEvent::TreasuryPositions(_))));
+				assert_eq!(
+					position.pending_mining_rewards.iter().flatten().next().unwrap().microgons,
+					received
+				);
+				assert_eq!(
+					Balances::balance(&TreasuryPositions::account_id()),
+					custody_before + received
+				);
 			});
 	}
 
@@ -360,7 +446,7 @@ mod tests {
 					let call = RuntimeCall::Proxy(pallet_proxy::Call::proxy {
 						real: sp_runtime::MultiAddress::Id(real.clone()),
 						force_proxy_type: Some(ProxyType::MiningBidRealPaysFee),
-						call: Box::new(inner),
+						call: Box::new(inner.into()),
 					});
 					let extension =
 						CheckFeeWrapper::<Runtime, ChargeTransactionPayment<Runtime>>::from(
@@ -428,11 +514,11 @@ mod tests {
 							mining_account_id: None,
 							max: 4 * ARGON,
 							salt: None,
-						}),
+						}).into(),
 						RuntimeCall::Balances(pallet_balances::Call::transfer_allow_death {
 							dest: sp_runtime::MultiAddress::Id(delegate),
 							value: u128::MAX,
-						}),
+						}).into(),
 					],
 				});
 				assert!(failed_batch.dispatch(RuntimeOrigin::signed(real.clone())).is_err());
@@ -458,16 +544,16 @@ mod tests {
 							mining_account_id: None,
 							max: 4 * ARGON,
 							salt: Some([10; 32]),
-						}),
+						}).into(),
 						RuntimeCall::Balances(pallet_balances::Call::transfer_allow_death {
 							dest: sp_runtime::MultiAddress::Id(sp_runtime::AccountId32::new([11; 32])),
 							value: u128::MAX,
-						}),
+						}).into(),
 					],
 				});
 				assert_noop!(
 					failed_reveal.dispatch(RuntimeOrigin::signed(real.clone())).map_err(|error| error.error),
-				sp_runtime::DispatchError::Arithmetic(sp_runtime::ArithmeticError::Underflow)
+					sp_runtime::TokenError::FundsUnavailable
 				);
 				assert!(pallet_mining_slot::RevealedBids::<Runtime>::get().is_empty());
 				assert!(pallet_mining_slot::PendingBids::<Runtime>::get(&real).unwrap().max.is_none());
@@ -509,7 +595,11 @@ mod tests {
 				assert_eq!(history[0].bids_count, 1);
 				let retry = bid(second.clone(), ARGON);
 				let batch = RuntimeCall::Utility(pallet_utility::Call::batch_all {
-					calls: vec![retry.clone(), bid(second.clone(), 1), bid(tail.clone(), ARGON)],
+					calls: vec![
+						retry.clone().into(),
+						bid(second.clone(), 1).into(),
+						bid(tail.clone(), ARGON).into(),
+					],
 				});
 				assert_noop!(
 					batch
@@ -532,10 +622,13 @@ mod tests {
 
 	#[test]
 	fn mining_proxies_and_fee_sponsors_support_both_bid_steps() {
-		use argon_primitives::TransactionSponsorProvider;
-		use argon_runtime::{MiningBidProxyFeeSponsor, ProxyType, SessionKeys};
+		use argon_runtime::{ProxyType, SessionKeys};
 		use codec::Decode;
+		use pallet_fee_control::FeeCallFilter;
 		use polkadot_sdk::frame_support::traits::InstanceFilter;
+
+		type FeeFilter = <Runtime as pallet_fee_control::Config>::CallFilter;
+
 		TestExternalities::new(RuntimeGenesisConfig::default().build_storage().unwrap())
 			.execute_with(|| {
 				let real = sp_runtime::AccountId32::new([1; 32]);
@@ -583,25 +676,22 @@ mod tests {
 				.unwrap();
 				pallet_proxy::Proxies::<Runtime>::insert(&real, (proxies, 0u128));
 				let mut sponsored = calls.clone();
-				sponsored.push(RuntimeCall::Utility(pallet_utility::Call::batch_all { calls }));
+				sponsored.push(RuntimeCall::Utility(pallet_utility::Call::batch_all {
+					calls: calls.into_iter().map(Into::into).collect(),
+				}));
 				for call in sponsored {
 					let outer = RuntimeCall::Proxy(pallet_proxy::Call::proxy {
 						real: sp_runtime::MultiAddress::Id(real.clone()),
 						force_proxy_type: Some(ProxyType::MiningBidRealPaysFee),
-						call: Box::new(call),
+						call: Box::new(call.into()),
 					});
-					let sponsor = MiningBidProxyFeeSponsor::<Runtime>::get_transaction_sponsor(
-						&delegate, &outer,
-					)
-					.expect("mining call sponsored");
+					let sponsor =
+						FeeFilter::sponsor(&delegate, &outer).expect("mining call sponsored");
 					assert_eq!(sponsor.payer, real);
 					pallet_proxy::Proxies::<Runtime>::mutate(&real, |(proxies, _)| {
 						proxies[0].delay = 1;
 					});
-					assert!(MiningBidProxyFeeSponsor::<Runtime>::get_transaction_sponsor(
-						&delegate, &outer,
-					)
-					.is_none());
+					assert!(FeeFilter::sponsor(&delegate, &outer,).is_none());
 					pallet_proxy::Proxies::<Runtime>::mutate(&real, |(proxies, _)| {
 						proxies[0].delay = 0;
 					});
@@ -609,12 +699,9 @@ mod tests {
 				let outer = RuntimeCall::Proxy(pallet_proxy::Call::proxy {
 					real: sp_runtime::MultiAddress::Id(real),
 					force_proxy_type: Some(ProxyType::MiningBidRealPaysFee),
-					call: Box::new(unrelated),
+					call: Box::new(unrelated.into()),
 				});
-				assert!(MiningBidProxyFeeSponsor::<Runtime>::get_transaction_sponsor(
-					&delegate, &outer
-				)
-				.is_none());
+				assert!(FeeFilter::sponsor(&delegate, &outer).is_none());
 			});
 	}
 

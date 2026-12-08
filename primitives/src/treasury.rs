@@ -128,12 +128,36 @@ pub struct CollectTotals<Balance>
 where
 	Balance: Codec + MaxEncodedLen,
 {
-	/// Source funding received into custody, excluding each currency's minimum balance.
+	/// Funding retained for Collect, excluding each currency's minimum balance.
+	/// Mining rewards await their frame split; paid bid recovery is removed from this backing.
 	pub funded: CollectAmounts<Balance>,
-	/// Backed amounts delivered to wallets since activation.
+	/// Earnings delivered through Collect since activation.
 	pub collected: CollectAmounts<Balance>,
 	/// Vault revenue burned after its collection deadline. Other sources never expire.
 	pub expired_vault_earnings: Balance,
+	/// Lifetime withheld earnings by source. Mining burns are recorded in native units, with
+	/// the network ARGONOT burn total in `mining_micronots`.
+	pub withheld: CollectAmounts<Balance>,
+}
+
+/// Collection at the current commitment, before vault-specific blockers are checked.
+#[derive(
+	Encode,
+	Decode,
+	DecodeWithMemTracking,
+	Clone,
+	Debug,
+	Default,
+	PartialEq,
+	Eq,
+	TypeInfo,
+	MaxEncodedLen,
+)]
+pub struct CollectPayout<Balance: Codec + MaxEncodedLen> {
+	/// Native amounts payable to the wallet after mining cost recovery and commitment sharing.
+	pub payable: CollectAmounts<Balance>,
+	/// Withheld profit by source. Mining profit is burned in the currency earned.
+	pub withheld: CollectAmounts<Balance>,
 }
 
 /// Source attribution for custody funding, account accrual and wallet collection.
@@ -338,6 +362,9 @@ impl StabilizerPoolRewardProvider for () {
 /// Source positions that Treasury Positions can collect.
 pub trait EarningsSettlementProvider<AccountId> {
 	type Weights: EarningsSettlementProviderWeightInfo;
+	/// Earned Stabilizer Pool ARGON not yet posted to Collect, in microgons. Calculate from
+	/// source checkpoints without funding rewards, advancing cursors or writing storage.
+	fn uncollected_earnings(account: &AccountId) -> Result<Balance, DispatchError>;
 	/// Settle this account's available source earnings and advance its source cursors.
 	/// The caller supplies the transaction through delivery and account bookkeeping.
 	fn settle_account(account: &AccountId) -> DispatchResult;
@@ -345,21 +372,31 @@ pub trait EarningsSettlementProvider<AccountId> {
 
 impl<AccountId> EarningsSettlementProvider<AccountId> for () {
 	type Weights = ();
+	fn uncollected_earnings(_: &AccountId) -> Result<Balance, DispatchError> {
+		Ok(0)
+	}
 	fn settle_account(_: &AccountId) -> DispatchResult {
 		Ok(())
 	}
 }
 
 pub trait EarningsSettlementProviderWeightInfo {
+	fn uncollected_earnings() -> Weight {
+		Self::settle_account()
+	}
 	fn settle_account() -> Weight;
 }
 
 /// Source-owned authorization and bookkeeping for the expiring vault earnings bucket.
 pub trait VaultEarningsProvider<AccountId, Balance> {
 	type Weights: VaultEarningsProviderWeightInfo;
-	/// Clear the vault's source revenue when collection is allowed. A blocked vault returns
-	/// false without changing its revenue; the caller supplies the transaction through payment.
-	fn collect_earnings(account: &AccountId, amount: Balance) -> Result<bool, DispatchError>;
+	/// Clear gross revenue on a permitted collection and report the amount paid after applying
+	/// the account's commitment. A blocked vault retains its revenue and returns false.
+	fn collect_earnings(
+		account: &AccountId,
+		gross_revenue_microgons: Balance,
+		collected_revenue_microgons: Balance,
+	) -> Result<bool, DispatchError>;
 }
 
 pub trait VaultEarningsProviderWeightInfo {
@@ -374,7 +411,7 @@ impl VaultEarningsProviderWeightInfo for () {
 
 impl<AccountId, Balance> VaultEarningsProvider<AccountId, Balance> for () {
 	type Weights = ();
-	fn collect_earnings(_: &AccountId, _: Balance) -> Result<bool, DispatchError> {
+	fn collect_earnings(_: &AccountId, _: Balance, _: Balance) -> Result<bool, DispatchError> {
 		Ok(false)
 	}
 }
@@ -385,24 +422,54 @@ impl EarningsSettlementProviderWeightInfo for () {
 	}
 }
 
-/// Treasury-owned unissued auction budgets. Reservations and returns share the auction caller's
-/// transaction boundary. The auction owns reserved funding until it is earned or returned.
+/// Treasury-owned unissued reward budgets. Callers supply the transaction covering budget
+/// reservations, returned source rewards and eventual delivery.
 pub trait TreasuryRewardProvider {
-	type Balance;
+	type Balance: Codec + MaxEncodedLen;
 	type Weights: TreasuryRewardProviderWeightInfo;
 
 	/// Available microgons, excluding auction reservations and committed rewards.
 	fn available_budget() -> Self::Balance;
-	/// Reserve microgons for one auction without issuing currency.
+	/// Reserve microgons for a future reward without issuing currency.
 	fn reserve_budget(amount: Self::Balance) -> DispatchResult;
 	/// Restore unused reserved microgons to available funding.
 	fn return_budget(amount: Self::Balance) -> DispatchResult;
+	/// Burn withheld non-mining ARGON from Collect custody and restore source reserve budgets.
+	/// Mining earnings and mints must be excluded by the caller; they never fund reserves.
+	fn return_withheld_rewards(_amounts: &CollectAmounts<Self::Balance>) -> DispatchResult {
+		Err(DispatchError::Unavailable)
+	}
+}
+
+impl TreasuryRewardProvider for () {
+	type Balance = Balance;
+	type Weights = ();
+	fn available_budget() -> Balance {
+		0
+	}
+	fn reserve_budget(amount: Balance) -> DispatchResult {
+		if amount == 0 {
+			Ok(())
+		} else {
+			Err(DispatchError::Unavailable)
+		}
+	}
+	fn return_budget(amount: Balance) -> DispatchResult {
+		if amount == 0 {
+			Ok(())
+		} else {
+			Err(DispatchError::Unavailable)
+		}
+	}
 }
 
 pub trait TreasuryRewardProviderWeightInfo {
 	fn available_budget() -> Weight;
 	fn reserve_budget() -> Weight;
 	fn return_budget() -> Weight;
+	fn return_withheld_rewards() -> Weight {
+		Self::return_budget()
+	}
 }
 
 impl TreasuryRewardProviderWeightInfo for () {
@@ -528,6 +595,13 @@ where
 }
 
 pub trait TreasuryPositionProviderWeightInfo {
+	fn uncollected_earnings() -> Weight {
+		Weight::zero()
+	}
+	fn collection_preview() -> Weight {
+		Self::uncollected_earnings()
+	}
+
 	fn deposit_mining_earnings() -> Weight {
 		Self::prepare_collect()
 			.saturating_add(Self::record_funding())
@@ -616,6 +690,21 @@ impl TreasuryPositionProviderWeightInfo for () {
 /// Source contributions are replaced atomically with their canonical mutation.
 pub trait TreasuryPositionProvider<AccountId, Balance: Codec + MaxEncodedLen> {
 	type Weights: TreasuryPositionProviderWeightInfo;
+	/// Native earnings still owned by the account, including source claims not yet posted to
+	/// Collect and the open mining frame. Project from snapshots without funding rewards,
+	/// advancing checkpoints, paying a wallet or otherwise writing storage. Reject an incomplete
+	/// projection rather than undercounting earnings.
+	fn uncollected_earnings(
+		_account: &AccountId,
+	) -> Result<CollectAmounts<Balance>, DispatchError> {
+		Err(DispatchError::Unavailable)
+	}
+	/// Read-only amounts at the current commitment, excluding the open mining frame.
+	/// Vault blockers are enforced during actual collection, after this financial preview.
+	fn collection_preview(_account: &AccountId) -> Result<CollectPayout<Balance>, DispatchError> {
+		Err(DispatchError::Unavailable)
+	}
+
 	/// Deposit native ARGON fee/tip credit and attribute it after successful custody funding.
 	/// The caller supplies the runtime's configured native currency credit.
 	fn deposit_mining_earnings<C>(
