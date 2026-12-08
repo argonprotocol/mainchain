@@ -9,6 +9,23 @@ use sp_runtime::DispatchError;
 type SecurityError = Error<Test>;
 
 #[test]
+fn a_classical_proof_cannot_satisfy_a_composite_policy_identity() {
+	externalities().execute_with(|| {
+		let mut configuration = enrollment(2, 3);
+		configuration.signers[0].kind = ApprovalKind::Composite;
+		// Model a composite hash interpreted as a native public point after a curve break.
+		// The signature below is real; only the stored proof type can distinguish the roles.
+		AccountSecurity::store_policy(&account(1), configuration).unwrap();
+		let execute = sign_call(execution_call(1, transfer()), &[2]);
+		assert_eq!(
+			Executive::apply_extrinsic(signed(1, execute)).unwrap(),
+			Err(SecurityError::ApprovalRequired.into())
+		);
+		assert_eq!(NextNonce::<Test>::get(account(1)), 0);
+	});
+}
+
+#[test]
 fn inclusion_rechecks_protection_that_changed_after_pool_validation() {
 	externalities().execute_with(|| {
 		let exit = signed(1, transfer());
@@ -76,7 +93,7 @@ fn shared_signers_survive_pending_cancellation_promotion_and_balance_reaping() {
 		assert_eq!(System::account(account(20)).sufficients, 2);
 
 		let mut replacement = initial;
-		replacement.signers = vec![account(22)].try_into().unwrap();
+		replacement.signers = vec![account(22).into()].try_into().unwrap();
 		let update = sign_call(update_call(1, replacement.clone()), &[21, 22]);
 		assert_ok!(Executive::apply_extrinsic(signed(1, update)).unwrap());
 		let pending = PendingPolicyUpdates::<Test>::get(account(1)).unwrap();
@@ -374,7 +391,7 @@ fn backup_replacement_waits_ticks_not_blocks_and_survives_unrelated_operations()
 
 		CurrentTick::set(50);
 		let mut replacement = initial.clone();
-		replacement.recovery_account = account(4);
+		replacement.recovery_account = account(4).into();
 		let update = sign_call(update_call(1, replacement.clone()), &[2, 4]);
 		assert_ok!(Executive::apply_extrinsic(signed(1, update)).unwrap());
 		let pending = PendingPolicyUpdates::<Test>::get(account(1)).unwrap();
@@ -434,10 +451,10 @@ fn recovery_and_backup_replacement_can_each_be_vetoed_by_the_other_authority() {
 			let reserve = Balances::reserved_balance(account(1));
 			let mut replacement = initial.clone();
 			let (proposers, veto): (&[u8], &[u8]) = if recover_devices {
-				replacement.signers = vec![account(4)].try_into().unwrap();
+				replacement.signers = vec![account(4).into()].try_into().unwrap();
 				(&[3, 4], &[2])
 			} else {
-				replacement.recovery_account = account(4);
+				replacement.recovery_account = account(4).into();
 				(&[2, 4], &[3])
 			};
 			let update = sign_call(update_call(1, replacement.clone()), proposers);
@@ -524,7 +541,7 @@ fn a_pure_proxy_recovery_origin_accepts_and_recovers_but_cannot_impersonate_the_
 		let recovery = Proxy::pure_account(&account(5), &ProxyType::Any, 0, None);
 		assert_ok!(Proxy::create_pure(RuntimeOrigin::signed(account(5)), ProxyType::Any, 0, 0));
 		let mut initial = enrollment(2, 3);
-		initial.recovery_account = recovery.clone();
+		initial.recovery_account = recovery.clone().into();
 		initial.recovery_delay = 10;
 		let proxy_call = |call: RuntimeCall| {
 			RuntimeCall::Proxy(pallet_proxy::Call::proxy {
@@ -542,7 +559,7 @@ fn a_pure_proxy_recovery_origin_accepts_and_recovers_but_cannot_impersonate_the_
 		assert_eq!(Balances::free_balance(&recovery), 0);
 
 		let mut replacement = initial;
-		replacement.signers = vec![account(4)].try_into().unwrap();
+		replacement.signers = vec![account(4).into()].try_into().unwrap();
 		let recover = sign_call(update_call(1, replacement.clone()), &[1, 4]);
 		assert_ok!(Executive::apply_extrinsic(signed(5, proxy_call(recover))).unwrap());
 		CurrentTick::set(10);
@@ -555,7 +572,7 @@ fn a_pure_proxy_recovery_origin_accepts_and_recovers_but_cannot_impersonate_the_
 
 		// The same native recovery authority can veto replacement of itself.
 		let mut next = replacement.clone();
-		next.recovery_account = account(3);
+		next.recovery_account = account(3).into();
 		let update = sign_call(update_call(1, next), &[4, 3]);
 		assert_ok!(Executive::apply_extrinsic(signed(1, update)).unwrap());
 		let pending = PendingPolicyUpdates::<Test>::get(account(1)).unwrap();
@@ -573,7 +590,7 @@ fn native_multisig_recovery_acceptance_uses_its_real_quorum() {
 		members.sort();
 		let recovery = Multisig::multi_account_id(&members, 2);
 		let mut initial = enrollment(2, 3);
-		initial.recovery_account = recovery.clone();
+		initial.recovery_account = recovery.clone().into();
 		let enrollment = sign_call(registration_call(1, initial.clone()), &[1, 2]);
 		let hash = enrollment.using_encoded(blake2_256);
 		let first = RuntimeCall::Multisig(pallet_multisig::Call::as_multi {
@@ -675,7 +692,7 @@ fn normal_updates_and_operational_linking_clear_pending_records_and_refund_their
 			assert_ok!(Executive::apply_extrinsic(signed(1, register)).unwrap());
 			let reserve = Balances::reserved_balance(account(1));
 			let mut replacement = initial.clone();
-			replacement.recovery_account = account(4);
+			replacement.recovery_account = account(4).into();
 			let update = sign_call(update_call(1, replacement), &[2, 4]);
 			assert_ok!(Executive::apply_extrinsic(signed(1, update)).unwrap());
 			if link {
@@ -719,7 +736,7 @@ fn changing_call_or_signed_metadata_invalidates_the_proofs() {
 		let RuntimeCall::AccountSecurity(Call::execute { call, .. }) = &mut changed else {
 			unreachable!()
 		};
-		*call = Box::new(RuntimeCall::System(frame_system::Call::remark { remark: vec![] }));
+		**call = RuntimeCall::System(frame_system::Call::remark { remark: vec![] });
 		assert_eq!(
 			Executive::apply_extrinsic(signed(1, changed)).unwrap(),
 			Err(SecurityError::InvalidSignature.into())
@@ -875,7 +892,7 @@ fn invalid_policy_and_deposit_failures_leave_registration_and_nonce_unchanged() 
 		let mut zero_threshold = enrollment(2, 3);
 		zero_threshold.quorum = 0;
 		let mut duplicate_signers = enrollment(2, 3);
-		duplicate_signers.signers = vec![account(2), account(2)].try_into().unwrap();
+		duplicate_signers.signers = vec![account(2).into(), account(2).into()].try_into().unwrap();
 		for configuration in [zero_threshold, duplicate_signers] {
 			let call = sign_call(registration_call(1, configuration), &[2, 3]);
 			assert_eq!(
@@ -981,6 +998,132 @@ fn metadata_bound_proofs_use_the_runtime_hash_not_an_app_supplied_substitute() {
 }
 
 #[test]
+fn composite_approvals_require_every_key_and_count_once_toward_account_quorum() {
+	externalities().execute_with(|| {
+		let composite = composite_public(&[20, 21, 22]);
+		let signer = composite.signer_id().unwrap();
+		let mut signers = vec![
+			ApprovalSigner { id: signer.clone(), kind: ApprovalKind::Composite },
+			account(2).into(),
+		];
+		signers.sort_by(|a, b| a.id.cmp(&b.id));
+		let configuration = Policy {
+			signers: signers.try_into().unwrap(),
+			quorum: 2,
+			recovery_account: account(3).into(),
+			recovery_delay: 0,
+		};
+		let registration = sign_call(registration_call(1, configuration.clone()), &[2, 3]);
+		let registration = sign_composite(registration, &[20, 21, 22]);
+		assert_ok!(Executive::apply_extrinsic(signed(1, registration)).unwrap());
+		assert_eq!(Registrations::<Test>::get(account(1)).unwrap().policy, configuration);
+		assert_eq!(System::account(&signer).sufficients, 0);
+
+		let recipient_before = Balances::free_balance(account(4));
+		let only_composite = sign_composite(execution_call(1, transfer()), &[20, 21, 22]);
+		assert_eq!(
+			Executive::apply_extrinsic(signed(1, only_composite)).unwrap(),
+			Err(SecurityError::ApprovalRequired.into())
+		);
+		assert_eq!(Balances::free_balance(account(4)), recipient_before);
+		assert_eq!(NextNonce::<Test>::get(account(1)), 1);
+
+		let full = sign_composite(sign_call(execution_call(1, transfer()), &[2]), &[20, 21, 22]);
+		for missing in 0..3 {
+			let mut partial = full.clone();
+			let RuntimeCall::AccountSecurity(Call::execute { approvals, .. }) = &mut partial else {
+				unreachable!()
+			};
+			let ApprovalSignature::Composite(proof) = &mut approvals[1].signature else {
+				unreachable!()
+			};
+			proof.signatures.remove(missing);
+			assert_eq!(
+				Executive::apply_extrinsic(signed(1, partial)).unwrap(),
+				Err(SecurityError::InvalidSignature.into())
+			);
+			assert_eq!(NextNonce::<Test>::get(account(1)), 1);
+			assert_eq!(Balances::free_balance(account(4)), recipient_before);
+		}
+
+		let mut duplicate = full.clone();
+		let RuntimeCall::AccountSecurity(Call::execute { approvals, .. }) = &mut duplicate else {
+			unreachable!()
+		};
+		approvals.try_push(approvals[1].clone()).unwrap();
+		assert_eq!(
+			Executive::apply_extrinsic(signed(1, duplicate)).unwrap(),
+			Err(SecurityError::DuplicateApproval.into())
+		);
+		assert_ok!(Executive::apply_extrinsic(signed(1, full)).unwrap());
+		assert_eq!(NextNonce::<Test>::get(account(1)), 2);
+		assert_eq!(Balances::free_balance(account(4)), recipient_before + ARGON);
+	});
+}
+
+#[test]
+fn a_composite_recovery_signer_uses_all_keys_and_preserves_the_recovery_delay() {
+	externalities().execute_with(|| {
+		let recovery = composite_public(&[20, 21]).signer_id().unwrap();
+		let mut configuration = enrollment(2, 3);
+		configuration.recovery_account =
+			ApprovalSigner { id: recovery.clone(), kind: ApprovalKind::Composite };
+		configuration.recovery_delay = 10;
+		let registration =
+			sign_composite(sign_call(registration_call(1, configuration.clone()), &[2]), &[20, 21]);
+		assert_ok!(Executive::apply_extrinsic(signed(1, registration)).unwrap());
+
+		configuration.signers = vec![account(4).into()].try_into().unwrap();
+		let forged_origin = sign_call(update_call(1, configuration.clone()), &[1, 4]);
+		assert_noop!(
+			forged_origin.dispatch(RuntimeOrigin::signed(recovery.clone())),
+			SecurityError::ApprovalRequired
+		);
+		assert!(!PendingPolicyUpdates::<Test>::contains_key(account(1)));
+		assert_eq!(NextNonce::<Test>::get(account(1)), 1);
+
+		let update =
+			sign_composite(sign_call(update_call(1, configuration.clone()), &[4]), &[20, 21]);
+		let mut partial = update.clone();
+		let RuntimeCall::AccountSecurity(Call::update_policy { approvals, .. }) = &mut partial
+		else {
+			unreachable!()
+		};
+		let ApprovalSignature::Composite(proof) = &mut approvals[1].signature else {
+			unreachable!()
+		};
+		proof.signatures.remove(0);
+		assert_eq!(
+			Executive::apply_extrinsic(signed(1, partial)).unwrap(),
+			Err(SecurityError::InvalidSignature.into())
+		);
+		assert!(!PendingPolicyUpdates::<Test>::contains_key(account(1)));
+		assert_eq!(NextNonce::<Test>::get(account(1)), 1);
+
+		assert_ok!(Executive::apply_extrinsic(signed(1, update)).unwrap());
+		let pending = PendingPolicyUpdates::<Test>::get(account(1)).unwrap();
+		assert_eq!(pending.policy, configuration);
+		assert_noop!(
+			AccountSecurity::complete_policy_update(
+				RuntimeOrigin::signed(account(5)),
+				account(1),
+				pending.nonce
+			),
+			SecurityError::RecoveryDelayActive
+		);
+		CurrentTick::set(10);
+		assert_ok!(AccountSecurity::complete_policy_update(
+			RuntimeOrigin::signed(account(5)),
+			account(1),
+			pending.nonce
+		));
+		assert_eq!(Registrations::<Test>::get(account(1)).unwrap().policy, configuration);
+		assert!(!PendingPolicyUpdates::<Test>::contains_key(account(1)));
+		assert_eq!(System::account(&recovery).sufficients, 0);
+	});
+}
+
+#[test]
 fn a_p256_approval_accepts_and_executes_without_a_funded_signer() {
 	use argon_primitives::account_security::{ApprovalSignature, P256Public, P256Signature};
 	use p256::ecdsa::{signature::Signer, SigningKey};
@@ -992,9 +1135,11 @@ fn a_p256_approval_accepts_and_executes_without_a_funded_signer() {
 				.unwrap();
 		let signer = public.signer_id();
 		let configuration = Policy {
-			signers: vec![signer.clone()].try_into().unwrap(),
+			signers: vec![ApprovalSigner { id: signer.clone(), kind: ApprovalKind::P256 }]
+				.try_into()
+				.unwrap(),
 			quorum: 1,
-			recovery_account: account(3),
+			recovery_account: account(3).into(),
 			recovery_delay: 0,
 		};
 
@@ -1027,8 +1172,35 @@ fn a_p256_approval_accepts_and_executes_without_a_funded_signer() {
 		let execution = sign_device(execution_call(1, transfer()));
 		assert_ok!(Executive::apply_extrinsic(signed(1, execution)).unwrap());
 		assert_eq!(Balances::free_balance(&signer), 0);
-		assert_eq!(System::account(&signer).sufficients, 1);
-		assert_eq!(System::account_nonce(&signer), 1);
+		assert_eq!(System::account(&signer).sufficients, 0);
+		assert_eq!(System::account_nonce(&signer), 0);
+
+		assert_ok!(Balances::force_set_balance(RuntimeOrigin::root(), signer.clone(), 100 * ARGON));
+		let configuration = enrollment(2, 3);
+		let registration: RuntimeCall = Call::<Test>::register {
+			account: signer.clone(),
+			signers: configuration.signers,
+			quorum: configuration.quorum,
+			recovery_account: configuration.recovery_account,
+			recovery_delay: configuration.recovery_delay,
+			authorization: authorization(&signer),
+			approvals: Default::default(),
+		}
+		.into();
+		let registration = sign_device(sign_call(registration, &[2, 3]));
+		assert_ok!(Executive::apply_extrinsic(signed(4, registration)).unwrap());
+		let execution: RuntimeCall = Call::<Test>::execute {
+			account: signer.clone(),
+			call: Box::new(transfer()),
+			authorization: authorization(&signer),
+			approvals: Default::default(),
+		}
+		.into();
+		let execution = sign_device(sign_call(execution, &[2]));
+		let before = Balances::free_balance(account(4));
+		assert_ok!(Executive::apply_extrinsic(signed(4, execution)).unwrap());
+		assert_eq!(Balances::free_balance(account(4)), before + ARGON);
+		assert_eq!(NextNonce::<Test>::get(&signer), 2);
 	});
 }
 
@@ -1146,5 +1318,113 @@ fn oversized_native_multisigs_are_rejected_before_inspection() {
 				Err(SecurityError::CallLimitExceeded),
 			);
 		}
+	});
+}
+
+#[test]
+fn p256_ml_dsa_and_slh_dsa_authorize_one_exit_signer_together() {
+	use argon_primitives::account_security::{composite, P256Public, P256Signature};
+	use fips205::{
+		slh_dsa_sha2_256s,
+		traits::{KeyGen, SerDes, Signer as SlhSigner},
+	};
+	use libcrux_ml_dsa::ml_dsa_87;
+	use p256::ecdsa::{signature::Signer, Signature as DeviceSignature, SigningKey};
+	use rand_chacha::{rand_core::SeedableRng, ChaCha20Rng};
+
+	externalities().execute_with(|| {
+		let device = SigningKey::from_bytes((&[41; 32]).into()).unwrap();
+		let device_public =
+			P256Public::from_sec1_bytes(device.verifying_key().to_encoded_point(true).as_bytes())
+				.unwrap();
+		let ml = ml_dsa_87::portable::generate_key_pair([42; 32]);
+		let (slh_public, slh_secret) =
+			slh_dsa_sha2_256s::KG::keygen_from_seed(&[43; 32], &[44; 32], &[45; 32]);
+		let public = composite::Public::try_from(vec![
+			composite::PublicKey::P256(device_public),
+			composite::PublicKey::MlDsa87(
+				ml.verification_key.as_slice().to_vec().try_into().unwrap(),
+			),
+			composite::PublicKey::SlhDsaSha2256s(
+				slh_public.into_bytes().to_vec().try_into().unwrap(),
+			),
+		])
+		.unwrap();
+		let signer_id = public.signer_id().unwrap();
+		let configuration = Policy {
+			signers: vec![ApprovalSigner { id: signer_id.clone(), kind: ApprovalKind::Composite }]
+				.try_into()
+				.unwrap(),
+			quorum: 1,
+			recovery_account: account(3).into(),
+			recovery_delay: 0,
+		};
+		let approve = |mut call: RuntimeCall| {
+			let approval_payload = AccountSecurity::approval_payload(&call, false).unwrap();
+			let payload = composite::signing_payload(&signer_id, &approval_payload);
+			let device_signature: DeviceSignature = device.sign(&payload);
+			let ml_signature =
+				ml_dsa_87::portable::sign(&ml.signing_key, &payload, b"", [46; 32]).unwrap();
+			let slh_signature = slh_secret
+				.try_sign_with_rng(&mut ChaCha20Rng::from_seed([47; 32]), &payload, b"", true)
+				.unwrap();
+			let proof = Approval {
+				signer: signer_id.clone(),
+				with_metadata_hash: false,
+				signature: ApprovalSignature::Composite(composite::Signature {
+					public: public.clone(),
+					signatures: vec![
+						composite::KeySignature::P256(
+							P256Signature::from_device_signature(
+								&payload,
+								&device_signature.to_bytes().into(),
+								&device_public,
+							)
+							.unwrap(),
+						),
+						composite::KeySignature::MlDsa87(
+							ml_signature.as_slice().to_vec().try_into().unwrap(),
+						),
+						composite::KeySignature::SlhDsaSha2256s(
+							slh_signature.to_vec().try_into().unwrap(),
+						),
+					]
+					.try_into()
+					.unwrap(),
+				}),
+			};
+			let RuntimeCall::AccountSecurity(security) = &mut call else { unreachable!() };
+			match security {
+				Call::register { approvals, .. } | Call::execute { approvals, .. } =>
+					approvals.try_push(proof).unwrap(),
+				_ => unreachable!(),
+			}
+			call
+		};
+		let registration = approve(sign_call(registration_call(1, configuration.clone()), &[3]));
+		assert_ok!(Executive::apply_extrinsic(signed(1, registration)).unwrap());
+		assert_eq!(Registrations::<Test>::get(account(1)).unwrap().policy, configuration);
+		assert!(configuration.encoded_size() < 100);
+		let before = Balances::free_balance(account(4));
+		let execute = approve(execution_call(1, transfer()));
+		for component in 0..3 {
+			let mut partial = execute.clone();
+			let RuntimeCall::AccountSecurity(Call::execute { approvals, .. }) = &mut partial else {
+				unreachable!()
+			};
+			let ApprovalSignature::Composite(proof) = &mut approvals[0].signature else {
+				unreachable!()
+			};
+			proof.signatures.remove(component);
+			assert_eq!(
+				Executive::apply_extrinsic(signed(1, partial)).unwrap(),
+				Err(SecurityError::InvalidSignature.into())
+			);
+			assert_eq!(NextNonce::<Test>::get(account(1)), 1);
+			assert_eq!(Balances::free_balance(account(4)), before);
+		}
+		assert_ok!(Executive::apply_extrinsic(signed(1, execute)).unwrap());
+		assert_eq!(NextNonce::<Test>::get(account(1)), 2);
+		assert_eq!(Balances::free_balance(account(4)), before + ARGON);
 	});
 }

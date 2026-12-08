@@ -13,6 +13,9 @@ pub trait WeightInfo {
 	fn verify_ecdsa(a: u32) -> Weight;
 	fn verify_eth(a: u32) -> Weight;
 	fn verify_p256(a: u32) -> Weight;
+	fn verify_composite(a: u32) -> Weight;
+	fn verify_ml_dsa87(a: u32) -> Weight;
+	fn verify_slh_dsa_sha2_256s(a: u32) -> Weight;
 	fn authorization_leaf() -> Weight;
 	fn authorization_protection() -> Weight;
 	fn authorization_multisig(s: u32, b: u32) -> Weight;
@@ -55,6 +58,15 @@ impl WeightInfo for () {
 		Weight::zero()
 	}
 	fn verify_p256(_a: u32) -> Weight {
+		Weight::zero()
+	}
+	fn verify_composite(_a: u32) -> Weight {
+		Weight::zero()
+	}
+	fn verify_ml_dsa87(_a: u32) -> Weight {
+		Weight::zero()
+	}
+	fn verify_slh_dsa_sha2_256s(_a: u32) -> Weight {
 		Weight::zero()
 	}
 	fn authorization_leaf() -> Weight {

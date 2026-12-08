@@ -23,6 +23,8 @@ thiserror = { workspace = true, default-features = false }
 sp-application-crypto = { workspace = true, default-features = false, features = ["serde"] }
 sp-runtime = { workspace = true, default-features = false, features = ["serde"] }
 p256 = { workspace = true, features = ["ecdsa"] }
+libcrux-ml-dsa = { workspace = true }
+fips205 = { workspace = true }
 
 impl-trait-for-tuples = { workspace = true }
 napi-derive = { workspace = true, optional = true }
@@ -55,6 +57,7 @@ snowbridge-beacon-primitives = { workspace = true }
 uniffi = { workspace = true, features = ["build"] }
 
 [dev-dependencies]
+rand_chacha = { workspace = true }
 chrono = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 
@@ -72,6 +75,7 @@ std = [
 	"ecdsa/std",
 	"hex",
 	"hex?/std",
+	"libcrux-ml-dsa/std",
 	"p256/std",
 	"polkadot-sdk/sc-keystore",
 	"polkadot-sdk/sp-keystore",

@@ -1,18 +1,31 @@
 use super::*;
 use alloc::format;
-use argon_primitives::account_security::{ApprovalSignature, P256Public, P256Signature};
+use argon_primitives::account_security::{
+	composite,
+	post_quantum::{
+		verify_ml_dsa87 as verify_ml_dsa87_signature,
+		verify_slh_dsa_sha2_256s as verify_slh_dsa_signature,
+	},
+	ApprovalSignature, P256Public, P256Signature,
+};
 use core::{hint::black_box, iter::once};
+use fips205::{
+	slh_dsa_sha2_256s,
+	traits::{KeyGen, SerDes, Signer as SlhSigner},
+};
 use frame_benchmarking::{account as benchmark_account, v2::*};
 use frame_support::{
 	instances::Instance1,
 	traits::{Currency, Get},
 };
 use frame_system::RawOrigin;
-use p256::ecdsa::{signature::Signer, SigningKey};
+use libcrux_ml_dsa::ml_dsa_87;
+use p256::ecdsa::{signature::Signer, Signature as DeviceSignature, SigningKey};
 use pallet_balances::Call as BalancesCall;
 use pallet_multisig::{
 	BalanceOf as MultisigBalance, Multisig, Multisigs, Pallet as NativeMultisig,
 };
+use rand_chacha::{rand_core::SeedableRng, ChaCha20Rng};
 use sp_core::{
 	crypto::KeyTypeId,
 	ecdsa,
@@ -26,7 +39,11 @@ use sp_runtime::{
 
 const BENCH_KEY_TYPE: KeyTypeId = KeyTypeId(*b"asec");
 const MAX_APPROVALS: u32 = 50;
+const MAX_COMPONENTS: u32 = MAX_APPROVALS * composite::MAX_KEYS;
 const MAX_CALL_BYTES: u32 = 5_242_880;
+
+#[path = "../../../primitives/src/account_security/test_vectors.rs"]
+mod pq_vectors;
 
 #[benchmarks(
 	where
@@ -249,6 +266,98 @@ mod benchmarks {
 	}
 
 	#[benchmark]
+	fn verify_composite(a: Linear<1, MAX_APPROVALS>) {
+		let (call, approvals) = proof_fixture::<T>(ProofKind::Composite, a);
+
+		#[block]
+		{
+			assert_eq!(Pallet::<T>::verify_approvals(&call, &approvals).unwrap().len(), a as usize);
+		}
+	}
+
+	#[benchmark]
+	fn verify_ml_dsa87(a: Linear<1, MAX_COMPONENTS>) {
+		let public = hex::decode(pq_vectors::ML_PUBLIC_HEX.trim()).unwrap();
+		let signature = hex::decode(pq_vectors::ML_SIGNATURE_HEX.trim()).unwrap();
+		let message = hex::decode(pq_vectors::MESSAGE_HEX.trim()).unwrap();
+		#[block]
+		{
+			for _ in 0..a {
+				assert!(verify_ml_dsa87_signature(
+					black_box(&public),
+					black_box(&signature),
+					black_box(&message)
+				));
+			}
+		}
+	}
+
+	#[benchmark]
+	fn verify_slh_dsa_sha2_256s(a: Linear<1, MAX_COMPONENTS>) {
+		let public = hex::decode(pq_vectors::SLH_PUBLIC_HEX.trim()).unwrap();
+		let signature = hex::decode(pq_vectors::SLH_SIGNATURE_HEX.trim()).unwrap();
+		let message = hex::decode(pq_vectors::MESSAGE_HEX.trim()).unwrap();
+		// Recount WOTS steps if this independent fixture changes.
+		assert_eq!(
+			sp_core::hashing::sha2_256(&signature),
+			[
+				0xca, 0xa5, 0x85, 0xcc, 0x36, 0xab, 0x79, 0x42, 0xb7, 0x69, 0x6b, 0xde, 0x98, 0x72,
+				0x70, 0x6f, 0xf1, 0x11, 0x3c, 0x11, 0xe3, 0x1d, 0x0e, 0x67, 0x78, 0x5f, 0x7d, 0x22,
+				0x05, 0x68, 0x70, 0x3a
+			]
+		);
+		#[block]
+		{
+			// This fixture performs 4,035 WOTS chain steps; the profile's maximum is 7,920.
+			// Two real verifications bound that work plus the fixed FORS and tree work.
+			for _ in 0..2 * a {
+				assert!(verify_slh_dsa_signature(
+					black_box(&public),
+					black_box(&signature),
+					black_box(&message)
+				));
+			}
+		}
+	}
+
+	#[benchmark(extra)]
+	fn verify_hybrid(a: Linear<1, MAX_APPROVALS>) {
+		let (call, approvals) = proof_fixture::<T>(ProofKind::Hybrid, a);
+		let encoded = approvals.encode();
+		#[block]
+		{
+			let approvals =
+				BoundedVec::<Approval<T>, T::MaxApprovals>::decode(&mut encoded.as_slice())
+					.unwrap();
+			assert_eq!(Pallet::<T>::verify_approvals(&call, &approvals).unwrap().len(), a as usize);
+		}
+	}
+
+	#[benchmark(extra)]
+	fn verify_invalid_hybrid(a: Linear<1, MAX_APPROVALS>) {
+		let (call, mut approvals) = proof_fixture::<T>(ProofKind::Hybrid, a);
+		let ApprovalSignature::Composite(proof) = &mut approvals.last_mut().unwrap().signature
+		else {
+			unreachable!()
+		};
+		let composite::KeySignature::SlhDsaSha2256s(signature) = &mut proof.signatures[2] else {
+			unreachable!()
+		};
+		signature[0] ^= 1;
+		let encoded = approvals.encode();
+		#[block]
+		{
+			let approvals =
+				BoundedVec::<Approval<T>, T::MaxApprovals>::decode(&mut encoded.as_slice())
+					.unwrap();
+			assert!(matches!(
+				Pallet::<T>::verify_approvals(&call, &approvals),
+				Err(Error::<T>::InvalidSignature)
+			));
+		}
+	}
+
+	#[benchmark]
 	fn authorization_leaf() {
 		let account = benchmark_account::<AccountId32>("security-main", 0, 0);
 		let call = frame_system::Call::<T>::remark { remark: vec![] }.into();
@@ -467,6 +576,8 @@ enum ProofKind {
 	Ecdsa,
 	Eth,
 	P256,
+	Composite,
+	Hybrid,
 }
 
 fn authorization<T: Config>(account: &T::AccountId) -> Authorization<T> {
@@ -505,9 +616,14 @@ fn full_policy<T: Config<AccountId = AccountId32>>(offset: u32) -> Policy<T> {
 	let recovery_account = accounts.pop().unwrap();
 	accounts.sort();
 	Policy {
-		signers: accounts.try_into().unwrap(),
+		signers: accounts
+			.into_iter()
+			.map(ApprovalSigner::from)
+			.collect::<Vec<_>>()
+			.try_into()
+			.unwrap(),
 		quorum: count as u16,
-		recovery_account,
+		recovery_account: recovery_account.into(),
 		recovery_delay: 0,
 	}
 }
@@ -648,6 +764,28 @@ where
 					)
 				},
 				ProofKind::P256 => p256_proof(payload, index),
+				ProofKind::Hybrid => hybrid_proof(payload, index),
+				ProofKind::Composite => {
+					let keys: Vec<_> = (0..composite::MAX_KEYS)
+						.map(|component| p256_key(index * composite::MAX_KEYS + component))
+						.collect();
+					let public = composite::Public::try_from(
+						keys.iter()
+							.map(|(_, public)| composite::PublicKey::P256(*public))
+							.collect::<Vec<_>>(),
+					)
+					.unwrap();
+					let signer = public.signer_id().unwrap();
+					let payload = composite::signing_payload(&signer, payload);
+					let mut signatures = vec![];
+					for (key, public) in keys {
+						let signature = p256_signature(&payload, &key, &public);
+						signatures.push(composite::KeySignature::P256(signature));
+					}
+					let signature =
+						composite::Signature { public, signatures: signatures.try_into().unwrap() };
+					(signer, ApprovalSignature::Composite(signature))
+				},
 			};
 			Approval { signer, signature, with_metadata_hash }
 		})
@@ -657,13 +795,48 @@ where
 }
 
 fn p256_proof(payload: &[u8], index: u32) -> (AccountId32, ApprovalSignature) {
+	let (key, public) = p256_key(index);
+	let signature = p256_signature(payload, &key, &public);
+	(public.signer_id(), ApprovalSignature::P256(signature))
+}
+
+fn hybrid_proof(approval_payload: &[u8], index: u32) -> (AccountId32, ApprovalSignature) {
+	let (device, device_public) = p256_key(index);
+	let seed = (b"account-security-pq", index).using_encoded(blake2_256);
+	let ml = ml_dsa_87::portable::generate_key_pair(seed);
+	let (slh_public, slh_secret) =
+		slh_dsa_sha2_256s::KG::keygen_from_seed(&seed, &blake2_256(&seed), &[42; 32]);
+	let public = composite::Public::try_from(vec![
+		composite::PublicKey::P256(device_public),
+		composite::PublicKey::MlDsa87(ml.verification_key.as_slice().to_vec().try_into().unwrap()),
+		composite::PublicKey::SlhDsaSha2256s(slh_public.into_bytes().to_vec().try_into().unwrap()),
+	])
+	.unwrap();
+	let signer = public.signer_id().unwrap();
+	let payload = composite::signing_payload(&signer, approval_payload);
+	let ml_signature = ml_dsa_87::portable::sign(&ml.signing_key, &payload, b"", seed).unwrap();
+	let slh_signature = slh_secret
+		.try_sign_with_rng(&mut ChaCha20Rng::from_seed(seed), &payload, b"", true)
+		.unwrap();
+	let signatures = vec![
+		composite::KeySignature::P256(p256_signature(&payload, &device, &device_public)),
+		composite::KeySignature::MlDsa87(ml_signature.as_slice().to_vec().try_into().unwrap()),
+		composite::KeySignature::SlhDsaSha2256s(slh_signature.to_vec().try_into().unwrap()),
+	]
+	.try_into()
+	.unwrap();
+	(signer, ApprovalSignature::Composite(composite::Signature { public, signatures }))
+}
+
+fn p256_key(index: u32) -> (SigningKey, P256Public) {
 	let seed = (b"account-security-p256", index).using_encoded(blake2_256);
 	let key = SigningKey::from_bytes((&seed).into()).unwrap();
 	let public =
 		P256Public::from_sec1_bytes(key.verifying_key().to_encoded_point(true).as_bytes()).unwrap();
-	let device_signature: p256::ecdsa::Signature = key.sign(payload);
-	let signature =
-		P256Signature::from_device_signature(payload, &device_signature.to_bytes().into(), &public)
-			.unwrap();
-	(public.signer_id(), ApprovalSignature::P256(signature))
+	(key, public)
+}
+
+fn p256_signature(payload: &[u8], key: &SigningKey, public: &P256Public) -> P256Signature {
+	let signature: DeviceSignature = key.sign(payload);
+	P256Signature::from_device_signature(payload, &signature.to_bytes().into(), public).unwrap()
 }

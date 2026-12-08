@@ -230,13 +230,14 @@ where
 	let group = account("security-group", index, 0);
 	prepare_account::<T>(&member, &group);
 	let count = T::MaxSigners::get();
-	let mut signers =
-		(0..count).map(|index| account("security-signer", index, 0)).collect::<Vec<_>>();
+	let mut signers = (0..count)
+		.map(|index| account::<AccountId32>("security-signer", index, 0))
+		.collect::<Vec<_>>();
 	signers.sort();
 	let policy = Policy::<T> {
-		signers: signers.try_into().unwrap(),
+		signers: signers.into_iter().map(Into::into).collect::<Vec<_>>().try_into().unwrap(),
 		quorum: count as u16,
-		recovery_account: account("security-recovery", 0, 0),
+		recovery_account: account::<AccountId32>("security-recovery", 0, 0).into(),
 		recovery_delay: 0,
 	};
 	Registrations::<T>::insert(&group, Registration { policy, deposit: 0 });

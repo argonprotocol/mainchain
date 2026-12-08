@@ -4,7 +4,10 @@ use super::mock::{
 	set_vault_delegate, sign_call, signed, yubikey_approval,
 };
 use crate::*;
-use argon_primitives::vault::{TreasuryVaultProvider, VaultTreasuryFrameEarnings};
+use argon_primitives::{
+	account_security::composite,
+	vault::{TreasuryVaultProvider, VaultTreasuryFrameEarnings},
+};
 use codec::Encode;
 use frame_support::{assert_noop, assert_ok, traits::fungible::Balanced};
 use pallet_account_security::{
@@ -467,13 +470,53 @@ fn detached_proofs_use_the_real_native_signing_payload_and_bind_the_genesis_hash
 		let (_, _, spec_version, transaction_version, ..) = &mut signing_context;
 		*spec_version = 1;
 		*transaction_version = 1;
-		let vector = SignedPayload::from_raw(vector, extensions, signing_context);
+		let vector = SignedPayload::from_raw(vector, extensions.clone(), signing_context.clone());
+		let composite_signer = AccountId::new([
+			0xf9, 0x39, 0x80, 0x41, 0xbc, 0xb2, 0x47, 0xd3, 0xab, 0x67, 0xe2, 0x29, 0x75, 0x0b,
+			0x9c, 0x5e, 0x09, 0x6a, 0xc8, 0xc7, 0xf4, 0xc8, 0x97, 0x20, 0x21, 0x13, 0xfe, 0x28,
+			0x76, 0xf9, 0x98, 0xa6,
+		]);
 		vector.using_encoded(|bytes| {
 			assert_eq!(
 				blake2_256(bytes),
 				[
 					80, 54, 218, 218, 43, 143, 110, 98, 170, 158, 41, 34, 77, 91, 127, 236, 77, 45,
 					92, 65, 128, 197, 239, 153, 36, 42, 245, 184, 229, 230, 88, 85,
+				]
+			);
+			let composite_payload = composite::signing_payload(&composite_signer, bytes);
+			assert_eq!(
+				blake2_256(&composite_payload),
+				[
+					0x5f, 0xce, 0x95, 0xe8, 0x78, 0x44, 0x31, 0xda, 0x22, 0x06, 0xf2, 0xe5, 0x41,
+					0x77, 0x2a, 0xce, 0x63, 0xf6, 0x2f, 0xda, 0xad, 0xac, 0x47, 0x15, 0x5f, 0xef,
+					0xcf, 0x6d, 0xb4, 0x34, 0xc0, 0x22
+				]
+			);
+		});
+		let long_call = RuntimeCall::AccountSecurity(pallet_account_security::Call::execute {
+			account: AccountId::new([0x11; 32]),
+			call: Box::new(RuntimeCall::System(frame_system::Call::remark {
+				remark: vec![0x66; 600],
+			})),
+			authorization: Authorization {
+				group: AccountId::new([0x11; 32]),
+				nonce: 9,
+				expires_at: 100,
+				policy_hash: [0x33; 32],
+			},
+			approvals: Default::default(),
+		});
+		assert!(long_call.encode().len() > 256);
+		let long_vector = SignedPayload::from_raw(long_call, extensions, signing_context);
+		long_vector.using_encoded(|bytes| {
+			assert_eq!(bytes.len(), 32);
+			assert_eq!(
+				blake2_256(&composite::signing_payload(&composite_signer, bytes)),
+				[
+					0xc8, 0xf8, 0x70, 0x08, 0x3c, 0x9f, 0xdf, 0x7e, 0xa9, 0x30, 0x40, 0xe2, 0x15,
+					0x1a, 0x6a, 0xae, 0xef, 0x95, 0xed, 0xf6, 0xc5, 0xac, 0xf3, 0x47, 0x5b, 0x1c,
+					0xc4, 0x8e, 0xdd, 0xd9, 0xbd, 0xeb,
 				]
 			);
 		});
@@ -517,7 +560,7 @@ fn yubikey_piv_enrolls_and_authorizes_without_a_funded_signer() {
 
 	externalities().execute_with(|| {
 		let mut policy = enrollment(2, 3);
-		policy.signers = vec![device.clone()].try_into().unwrap();
+		policy.signers = vec![device.clone().into()].try_into().unwrap();
 		let register = sign_call(registration_call(1, policy), &[3]);
 		let register = yubikey_approval(register, &public, &slot, &directory);
 		assert_ok!(Executive::apply_extrinsic(signed(1, register)).unwrap());

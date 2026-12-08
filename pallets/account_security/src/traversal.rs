@@ -57,15 +57,18 @@ impl<T: Config> Pallet<T> {
 				// consent must still be a real detached proof, never an inherited proxy origin.
 				let recovery_origin = match security {
 					SecurityCall::register { recovery_account, .. } =>
-						context.account == *recovery_account,
+						recovery_account.matches_origin(&context.account),
 					SecurityCall::update_policy { account, recovery_account, .. } =>
-						context.account == *recovery_account ||
+						recovery_account.matches_origin(&context.account) ||
 							Registrations::<T>::get(account).is_some_and(|registration| {
-								registration.policy.recovery_account == context.account
+								registration
+									.policy
+									.recovery_account
+									.matches_origin(&context.account)
 							}),
 					SecurityCall::cancel_policy_update { account, .. } =>
 						Registrations::<T>::get(account).is_some_and(|registration| {
-							registration.policy.recovery_account == context.account
+							registration.policy.recovery_account.matches_origin(&context.account)
 						}),
 					_ => return Err(Error::<T>::UnsupportedComposition),
 				};
