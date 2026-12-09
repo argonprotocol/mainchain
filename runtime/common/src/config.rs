@@ -403,8 +403,8 @@ mod tests {
 	fn mining_auction_settlement_refunds_before_treasury_allocation() {
 		use argon_primitives::treasury::TreasuryPositionProvider;
 		use argon_runtime::{
-			Balances, MiningSlot, Ownership, Runtime, RuntimeEvent, RuntimeGenesisConfig,
-			RuntimeOrigin, SessionKeys, System, Treasury, TreasuryPositions,
+			AccountCommitments, Balances, MiningSlot, Ownership, Runtime, RuntimeEvent,
+			RuntimeGenesisConfig, RuntimeOrigin, SessionKeys, System, Treasury, TreasuryPositions,
 		};
 		use codec::Decode;
 		use frame_support::{assert_ok, traits::Hooks};
@@ -412,6 +412,8 @@ mod tests {
 
 		TestExternalities::new(RuntimeGenesisConfig::default().build_storage().unwrap())
 			.execute_with(|| {
+				assert_ok!(AccountCommitments::activate(RuntimeOrigin::root()));
+
 				let miners = (1..=11).map(|id| AccountId::new([id; 32])).collect::<Vec<_>>();
 				let staker = AccountId::new([20; 32]);
 				for miner in &miners {
