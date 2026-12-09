@@ -805,7 +805,7 @@ fn role_assignment_does_not_merge_investment_and_a_failed_opt_in_leaves_it_exter
 }
 
 #[test]
-fn fee_wallets_can_leave_only_after_returning_their_funds_and_last_role_is_removed() {
+fn fee_wallets_can_leave_with_free_dust_after_returning_funds_and_removing_the_last_role() {
 	use pallet_account_commitments::{CommitmentTerms, Error as CommitmentError};
 
 	externalities().execute_with(|| {
@@ -846,6 +846,27 @@ fn fee_wallets_can_leave_only_after_returning_their_funds_and_last_role_is_remov
 			pallet_balances::Call::transfer_all { dest: owner.clone().into(), keep_alive: false }
 		))
 		.dispatch(RuntimeOrigin::signed(fee_wallet.clone())));
+		let argon_dust = <Balances as InspectT<AccountId>>::minimum_balance();
+		let argonot_dust = <Ownership as InspectT<AccountId>>::minimum_balance();
+		assert_ok!(Balances::force_set_balance(
+			RuntimeOrigin::root(),
+			fee_wallet.clone().into(),
+			argon_dust
+		));
+		assert_ok!(Ownership::force_set_balance(
+			RuntimeOrigin::root(),
+			fee_wallet.clone().into(),
+			argonot_dust + 1
+		));
+		assert_noop!(
+			TransactionalCall::from(remove.clone()).dispatch(RuntimeOrigin::signed(owner.clone())),
+			CommitmentError::<Runtime>::WalletNotEmpty
+		);
+		assert_ok!(Ownership::force_set_balance(
+			RuntimeOrigin::root(),
+			fee_wallet.clone().into(),
+			argonot_dust
+		));
 		assert_ok!(TransactionalCall::from(remove).dispatch(RuntimeOrigin::signed(owner.clone())));
 		assert_eq!(AccountSecurity::default_account(&fee_wallet), fee_wallet);
 		assert!(!pallet_account_security::ManagedWalletOwnerByAccount::<Runtime>::contains_key(

@@ -189,6 +189,7 @@ pub fn new_test_ext() -> TestState {
 		ActiveMiningBidCosts::set(BTreeMap::new());
 		UnclaimedActivationGrants::set(BTreeMap::new());
 		Balances::mint_into(&5, 100 * MICROGONS_PER_ARGON).unwrap();
+		AccountCommitments::activate(RuntimeOrigin::root()).unwrap();
 		start_frame(1, 1);
 	});
 	ext

@@ -21,6 +21,82 @@ fn effective_terms(account: u64) -> Option<CommitmentTerms> {
 }
 
 #[test]
+fn activation_gates_signup_and_rewards_without_blocking_uncommitted_payments() {
+	let mut ext = new_test_with_genesis::<Test>(|storage| {
+		GenesisConfig::<Test>::default().assimilate_storage(storage).unwrap();
+	});
+	ext.execute_with(|| {
+		start_frame(1, 1);
+		assert!(!Activated::<Test>::exists());
+		assert_eq!(AccountCommitments::reward_share(&1), Permill::one());
+		assert_ok!(Balances::mint_into(&1, 101));
+		InvestmentHistoryBackfilledToBlock::<Test>::put(43);
+
+		assert_noop!(
+			AccountCommitments::set_commitment(
+				RuntimeOrigin::signed(1),
+				Some(terms(30, 1_000)),
+				0,
+				0
+			),
+			Error::<Test>::NotActivated
+		);
+		let payment =
+			RuntimeCall::Balances(BalancesCall::transfer_keep_alive { dest: 7, value: 20 });
+		assert_ok!(TransactionalCall::from(payment.clone()).dispatch(RuntimeOrigin::signed(1)));
+		assert_eq!(Balances::balance(&7), 20);
+		assert_eq!(CommitmentsByDefaultAccount::<Test>::get(1).transfer_out_value_in_microgons, 20);
+		assert_eq!(CommitmentsByDefaultAccount::<Test>::get(7).transfer_in_value_in_microgons, 20);
+
+		assert_noop!(
+			AccountCommitments::activate(RuntimeOrigin::signed(1)),
+			DispatchError::BadOrigin
+		);
+		assert_ok!(AccountCommitments::activate(RuntimeOrigin::root()));
+		System::assert_last_event(Event::Activated.into());
+		assert_noop!(
+			AccountCommitments::activate(RuntimeOrigin::root()),
+			Error::<Test>::AlreadyActivated
+		);
+		assert_eq!(AccountCommitments::reward_share(&1), Permill::from_percent(1));
+		assert_noop!(
+			AccountCommitments::set_commitment(
+				RuntimeOrigin::signed(1),
+				Some(terms(30, 1_000)),
+				0,
+				0
+			),
+			Error::<Test>::InvestmentHistoryIncomplete
+		);
+		assert_ok!(TransactionalCall::from(payment).dispatch(RuntimeOrigin::signed(1)));
+		assert_eq!(CommitmentsByDefaultAccount::<Test>::get(1).transfer_out_value_in_microgons, 40);
+
+		assert_ok!(AccountCommitments::import_investment(
+			RuntimeOrigin::root(),
+			43,
+			vec![InvestmentHistoryImport {
+				account: 1,
+				transfer_in_value_in_microgons: 100,
+				transfer_out_value_in_microgons: 10,
+			}]
+			.try_into()
+			.unwrap(),
+			false
+		));
+		assert_eq!(
+			CommitmentsByDefaultAccount::<Test>::get(1).available_investment_in_microgons(),
+			50
+		);
+		assert_ok!(AccountCommitments::set_commitment(
+			RuntimeOrigin::signed(1),
+			Some(terms(30, 1_000)),
+			0,
+			0
+		));
+	});
+}
+
+#[test]
 fn only_default_can_bind_group_and_members_share_its_rate() {
 	new_test_ext().execute_with(|| {
 		let choice = terms(365, 500_000_000_000);
@@ -386,7 +462,7 @@ fn backfill_adds_history_before_enrollment_and_retries_failed_entries() {
 }
 
 #[test]
-fn incomplete_history_blocks_enrollment_transfers_burns_and_operational_linking() {
+fn incomplete_history_blocks_enrollment_and_linking_but_allows_uncommitted_payments() {
 	new_test_ext().execute_with(|| {
 		InvestmentHistoryBackfilledToBlock::<Test>::put(43);
 		assert_ok!(Balances::mint_into(&1, 100));
@@ -406,11 +482,11 @@ fn incomplete_history_blocks_enrollment_transfers_burns_and_operational_linking(
 			RuntimeCall::Ownership(BalancesCall::transfer_keep_alive { dest: 7, value: 10 }),
 			RuntimeCall::Balances(BalancesCall::burn { value: 10, keep_alive: true }),
 		] {
-			assert_noop!(
-				TransactionalCall::from(payment).dispatch(origin.clone()),
-				Error::<Test>::InvestmentHistoryIncomplete
-			);
+			assert_ok!(TransactionalCall::from(payment).dispatch(origin.clone()));
 		}
+		assert_eq!(CommitmentsByDefaultAccount::<Test>::get(1).transfer_out_value_in_microgons, 20);
+		assert_eq!(CommitmentsByDefaultAccount::<Test>::get(7).transfer_in_value_in_microgons, 20);
+
 		assert_noop!(
 			AccountCommitments::on_operational_registration(&1, &[1, 7]),
 			Error::<Test>::InvestmentHistoryIncomplete
@@ -739,11 +815,12 @@ fn repeated_edits_preserve_original_notice_and_cannot_lower_target_immediately()
 }
 
 #[test]
-fn enrollment_before_the_first_frame_earns_the_base_share_until_issuance_is_sampled() {
+fn activation_samples_issuance_before_first_frame_enrollment() {
 	new_test_with_genesis::<Test>(|_| {}).execute_with(|| {
 		System::set_block_number(1);
-		InvestmentHistoryBackfilledToBlock::<Test>::put(0);
 		Balances::mint_into(&5, 100 * MICROGONS_PER_ARGON).unwrap();
+		assert_ok!(AccountCommitments::activate(RuntimeOrigin::root()));
+		InvestmentHistoryBackfilledToBlock::<Test>::put(0);
 		let choice = terms(365, 500_000_000_000);
 		assert_ok!(AccountCommitments::set_commitment(
 			RuntimeOrigin::signed(1),
@@ -751,8 +828,8 @@ fn enrollment_before_the_first_frame_earns_the_base_share_until_issuance_is_samp
 			0,
 			0
 		));
-		assert!(CirculationAtFrameStart::<Test>::get().is_none());
-		assert_eq!(AccountCommitments::reward_share(&1), Permill::from_percent(1));
+		assert_eq!(CirculationAtFrameStart::<Test>::get(), Some(Balances::total_issuance()));
+		assert_eq!(AccountCommitments::reward_share(&1), Permill::from_percent(50));
 
 		start_frame(1, 5);
 		assert_eq!(AccountCommitments::reward_share(&1), Permill::from_percent(50));

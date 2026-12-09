@@ -10,6 +10,21 @@ mod benchmarks {
 	use super::*;
 
 	#[benchmark]
+	fn activate() {
+		Activated::<T>::kill();
+		CirculationAtFrameStart::<T>::kill();
+		let owner: T::AccountId = account("funding", 0, 0);
+		T::Argon::mint_into(&owner, T::Argon::minimum_balance().max(1)).unwrap();
+		let circulation = T::Argon::total_issuance();
+
+		#[extrinsic_call]
+		_(RawOrigin::Root);
+
+		assert!(Activated::<T>::get());
+		assert_eq!(CirculationAtFrameStart::<T>::get(), Some(circulation));
+	}
+
+	#[benchmark]
 	fn import_investment(a: Linear<1, 100>) {
 		let history_from_block = BlockNumberFor::<T>::one();
 		InvestmentHistoryBackfilledToBlock::<T>::put(history_from_block);
@@ -43,6 +58,7 @@ mod benchmarks {
 	#[benchmark]
 	fn set_commitment(a: Linear<0, 2>) {
 		InvestmentHistoryBackfilledToBlock::<T>::put(BlockNumberFor::<T>::zero());
+		Activated::<T>::put(true);
 		let owner: T::AccountId = account("default", 0, 0);
 		CirculationAtFrameStart::<T>::put(1u128);
 		let terms = CommitmentTerms {
@@ -67,6 +83,7 @@ mod benchmarks {
 	#[benchmark]
 	fn on_referral_reward_paid() {
 		InvestmentHistoryBackfilledToBlock::<T>::put(BlockNumberFor::<T>::zero());
+		Activated::<T>::put(true);
 		let claimant: T::AccountId = account("claimant", 0, 0);
 		let amount = T::Argon::minimum_balance().max(1);
 		T::Argon::mint_into(&claimant, amount * 2).unwrap();
@@ -101,6 +118,7 @@ mod benchmarks {
 	#[benchmark]
 	fn check_registration() {
 		InvestmentHistoryBackfilledToBlock::<T>::put(BlockNumberFor::<T>::zero());
+		Activated::<T>::put(true);
 		let members: Vec<T::AccountId> = (0..3).map(|i| account("member", i, 0)).collect();
 		let exit_circulation = T::ProgramExitCirculation::get();
 		CirculationAtFrameStart::<T>::put(exit_circulation);
@@ -156,36 +174,32 @@ mod benchmarks {
 
 	#[benchmark]
 	fn active_commitment() {
-		let owner: T::AccountId = account("commitment", 0, 0);
-		let exit_circulation = T::ProgramExitCirculation::get();
-		CirculationAtFrameStart::<T>::put(exit_circulation / 3);
-		CommitmentsByDefaultAccount::<T>::insert(
-			&owner,
-			AccountCommitment {
-				commitment: Some(Commitment {
-					initial: CommitmentTerms {
-						notice_frames: T::MaxNoticeFrames::get(),
-						exit_circulation,
-					},
-					changed_at_frame: T::CurrentFrame::get().saturating_sub(1),
-					change: Change::Shorten { notice_frames: 1 },
-				}),
-				..Default::default()
-			},
-		);
+		let owner = committed_account::<T>();
 
-		// This weight also pays for the Collect provider, including its logarithmic payout curve.
 		#[block]
 		{
-			core::hint::black_box(Pallet::<T>::reward_share(&owner));
+			core::hint::black_box(Pallet::<T>::active_commitment(&owner));
 		}
 
 		assert!(Pallet::<T>::active_commitment(&owner).is_some());
 	}
 
 	#[benchmark]
+	fn reward_share() {
+		let owner = committed_account::<T>();
+
+		#[block]
+		{
+			core::hint::black_box(Pallet::<T>::reward_share(&owner));
+		}
+
+		assert!(Activated::<T>::get());
+	}
+
+	#[benchmark]
 	fn request_withdrawable_funds() {
 		InvestmentHistoryBackfilledToBlock::<T>::put(BlockNumberFor::<T>::zero());
+		Activated::<T>::put(true);
 		let owner: T::AccountId = account("notice", 0, 0);
 		let amount = T::Argonot::minimum_balance().max(MICROGONS_PER_ARGON);
 		T::Argon::mint_into(&owner, T::Argon::minimum_balance().max(1) * 2).unwrap();
@@ -226,6 +240,7 @@ mod benchmarks {
 			T::Argonot::mint_into(wallet, amount * 100).unwrap();
 		}
 		InvestmentHistoryBackfilledToBlock::<T>::put(BlockNumberFor::<T>::zero());
+		Activated::<T>::put(true);
 		CirculationAtFrameStart::<T>::put(1u128);
 		Pallet::<T>::set_commitment(
 			RawOrigin::Signed(owner.clone()).into(),
@@ -391,6 +406,29 @@ mod benchmarks {
 		assert_eq!(WithdrawalNoticeSlotsByAccount::<T>::get(owner), 0);
 	}
 
+	fn committed_account<T: Config>() -> T::AccountId {
+		Activated::<T>::put(true);
+		let owner: T::AccountId = account("commitment", 0, 0);
+		let exit_circulation = T::ProgramExitCirculation::get();
+		CirculationAtFrameStart::<T>::put(exit_circulation / 3);
+		CommitmentsByDefaultAccount::<T>::insert(
+			&owner,
+			AccountCommitment {
+				commitment: Some(Commitment {
+					initial: CommitmentTerms {
+						notice_frames: T::MaxNoticeFrames::get(),
+						exit_circulation,
+					},
+					changed_at_frame: T::CurrentFrame::get().saturating_sub(1),
+					change: Change::Shorten { notice_frames: 1 },
+				}),
+				..Default::default()
+			},
+		);
+
+		owner
+	}
+
 	fn queued_notices<T: Config>(owner: &T::AccountId, count: u32) -> PendingWithdrawal<T> {
 		let amount = T::Argonot::minimum_balance().max(MICROGONS_PER_ARGON);
 		let value =
@@ -419,6 +457,7 @@ mod benchmarks {
 		.unwrap();
 		WithdrawalNoticeSlotsByAccount::<T>::insert(owner, count);
 		InvestmentHistoryBackfilledToBlock::<T>::put(BlockNumberFor::<T>::zero());
+		Activated::<T>::put(true);
 		let total_value = value * Balance::from(count);
 		CommitmentsByDefaultAccount::<T>::insert(
 			owner,

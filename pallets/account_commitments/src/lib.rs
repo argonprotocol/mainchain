@@ -113,6 +113,11 @@ pub mod pallet {
 	#[pallet::storage]
 	pub type InvestmentHistoryBackfilledToBlock<T: Config> = StorageValue<_, BlockNumberFor<T>>;
 
+	/// Root has enabled enrollment and commitment reward shares. Starts disabled and cannot be
+	/// disabled again. Investment accounting runs independently of activation.
+	#[pallet::storage]
+	pub type Activated<T: Config> = StorageValue<_, bool, ValueQuery>;
+
 	#[pallet::genesis_config]
 	#[derive(frame_support::DefaultNoBound)]
 	pub struct GenesisConfig<T: Config> {
@@ -127,7 +132,8 @@ pub mod pallet {
 		}
 	}
 
-	/// ARGON issuance in microgons at the latest mining frame turn. Absent before the first sample.
+	/// ARGON issuance in microgons at the latest mining frame turn, or at activation until then.
+	/// Absent until either event samples issuance.
 	#[pallet::storage]
 	pub type CirculationAtFrameStart<T: Config> = StorageValue<_, Balance, OptionQuery>;
 
@@ -220,6 +226,8 @@ pub mod pallet {
 		InvestmentHistoryImportResult { account: T::AccountId, result: DispatchResult },
 		/// Root finished the one-time backfill. New accounts now default to complete history.
 		InvestmentHistoryBackfillCompleted,
+		/// Root permanently enabled enrollment and commitment reward shares.
+		Activated,
 	}
 
 	#[pallet::error]
@@ -257,12 +265,16 @@ pub mod pallet {
 		WithdrawableFundsOnlyAtSignup,
 		/// A group wallet funded a mining bid in an auction that has not settled.
 		OutstandingMiningBid,
-		/// A fee wallet still has funds, notices or unresolved activity and cannot be unlinked.
+		/// A fee wallet has more than free ED dust, held funds, notices or unresolved activity.
 		WalletNotEmpty,
 		/// A group wallet has earnings to collect, including rewards awaiting frame close.
 		UncollectedEarnings,
 		/// The imported range differs from the account's earliest covered block.
 		InvalidInvestmentHistoryRange,
+		/// Commitment enrollment is unavailable until Root activates the program.
+		NotActivated,
+		/// Root already activated the program; activation cannot be repeated or reversed.
+		AlreadyActivated,
 	}
 
 	#[pallet::hooks]
@@ -300,6 +312,8 @@ pub mod pallet {
 			#[pallet::compact] withdrawable_argonots: Balance,
 		) -> DispatchResult {
 			let account = ensure_signed(origin)?;
+			ensure!(Activated::<T>::get(), Error::<T>::NotActivated);
+
 			let default_account = T::AccountSecurity::default_account(&account);
 			ensure!(account == default_account, Error::<T>::NotDefaultAccount);
 			Self::ensure_investment_history_complete(&default_account)?;
@@ -307,7 +321,6 @@ pub mod pallet {
 				T::AccountSecurity::register_account_group(&default_account)?;
 			}
 
-			// Before the first frame sample, any positive exit target can be selected.
 			let supply = CirculationAtFrameStart::<T>::get().unwrap_or_default();
 			if let Some(terms) = terms {
 				ensure!(
@@ -669,6 +682,23 @@ pub mod pallet {
 			}
 			Ok(())
 		}
+
+		/// Enable commitment enrollment and reward reductions permanently. Until activation,
+		/// everyone receives full rewards while investment history continues to accumulate.
+		#[pallet::call_index(5)]
+		#[pallet::weight(T::WeightInfo::activate())]
+		pub fn activate(origin: OriginFor<T>) -> DispatchResult {
+			ensure_root(origin)?;
+			ensure!(!Activated::<T>::get(), Error::<T>::AlreadyActivated);
+
+			if !CirculationAtFrameStart::<T>::exists() {
+				CirculationAtFrameStart::<T>::put(T::Argon::total_issuance());
+			}
+
+			Activated::<T>::put(true);
+			Self::deposit_event(Event::Activated);
+			Ok(())
+		}
 	}
 
 	impl<T: Config> Pallet<T> {
@@ -684,6 +714,7 @@ pub mod pallet {
 		}
 
 		/// Terms binding the actual wallet through its standalone or linked default account.
+		/// Signup requires activation, which is irreversible; existing terms need no global lookup.
 		pub fn active_commitment(account: &T::AccountId) -> Option<CommitmentTerms> {
 			let default = T::AccountSecurity::default_account(account);
 			let record = CommitmentsByDefaultAccount::<T>::get(default).commitment?;
@@ -715,6 +746,10 @@ pub mod pallet {
 		/// Notice and exit-target strengths multiply with a 1% minimum. Frame-opening circulation
 		/// lifts active commitments linearly toward full rewards, regardless of enrollment time.
 		pub fn reward_share(account: &T::AccountId) -> Permill {
+			if !Activated::<T>::get() {
+				return Permill::one()
+			}
+
 			let base_payout = Self::base_reward_share();
 			let Some(supply) = CirculationAtFrameStart::<T>::get() else { return base_payout };
 			let program_exit = T::ProgramExitCirculation::get();
@@ -1153,8 +1188,17 @@ impl<T: Config> AccountCommitmentsProvider<T::AccountId, T::RuntimeCall> for Pal
 				Error::<T>::WalletNotEmpty
 			);
 			for wallet in accounts {
-				ensure!(T::Argon::total_balance(wallet) == 0, Error::<T>::WalletNotEmpty);
-				ensure!(T::Argonot::total_balance(wallet) == 0, Error::<T>::WalletNotEmpty);
+				// Only free ED dust may leave without withdrawal accounting.
+				ensure!(
+					T::Argon::total_balance(wallet) <= T::Argon::minimum_balance(),
+					Error::<T>::WalletNotEmpty
+				);
+				ensure!(
+					T::Argonot::total_balance(wallet) <= T::Argonot::minimum_balance(),
+					Error::<T>::WalletNotEmpty
+				);
+				ensure!(T::Argon::total_balance_on_hold(wallet) == 0, Error::<T>::WalletNotEmpty);
+				ensure!(T::Argonot::total_balance_on_hold(wallet) == 0, Error::<T>::WalletNotEmpty);
 				ensure!(
 					WithdrawalNoticeSlotsByAccount::<T>::get(wallet) == 0,
 					Error::<T>::WalletNotEmpty

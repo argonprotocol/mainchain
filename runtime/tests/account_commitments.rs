@@ -9,10 +9,11 @@ use argon_primitives::{
 };
 use frame_support::{assert_noop, assert_ok, traits::Hooks};
 use pallet_account_commitments::{
-	Call as CommitmentCall, CommitmentTerms, CommitmentsByDefaultAccount, Error as CommitmentError,
-	HoldReason, InvestmentHistoryBackfilledToBlock, InvestmentHistoryImport,
-	PendingWithdrawalsByTransferId, WithdrawableFunds, WithdrawableFundsByAccountAndMaturityFrame,
-	WithdrawalNoticeSlotsByAccount, WithdrawalTransferId,
+	Activated, Call as CommitmentCall, CirculationAtFrameStart, CommitmentTerms,
+	CommitmentsByDefaultAccount, Error as CommitmentError, HoldReason,
+	InvestmentHistoryBackfilledToBlock, InvestmentHistoryImport, PendingWithdrawalsByTransferId,
+	WithdrawableFunds, WithdrawableFundsByAccountAndMaturityFrame, WithdrawalNoticeSlotsByAccount,
+	WithdrawalTransferId,
 };
 use pallet_account_security::Error as SecurityError;
 use pallet_balances::Call as BalancesCall;
@@ -28,7 +29,7 @@ use pallet_mining_slot::{
 	MinersByCohort, NewlyStartedFrameId, NextFrameId, ReleasedMinersByAccountId,
 };
 use pallet_operational_accounts::{ActivationRewardByAccount, OperationalAccounts as Groups};
-use pallet_price_index::HistoricArgonotFloorByFrame;
+use pallet_price_index::{HistoricArgonotAverageByFrame, HistoricArgonotFloorByFrame};
 use pallet_treasury::RewardReserves;
 use pallet_treasury_positions::{
 	CollectTotals, PositionsByAccount, ProviderWeightAdapter as TreasuryPositionWeights,
@@ -36,6 +37,273 @@ use pallet_treasury_positions::{
 use pallet_utility::Call as UtilityCall;
 use sp_core::{ed25519, H160};
 use sp_runtime::traits::Dispatchable;
+
+#[test]
+fn uncommitted_native_transfers_do_not_require_activation_or_imported_history() {
+	for activated in [false, true] {
+		for (asset, payment) in [
+			(
+				AssetKind::Argon,
+				RuntimeCall::Balances(BalancesCall::transfer_keep_alive {
+					dest: account(4).into(),
+					value: ARGON,
+				}),
+			),
+			(
+				AssetKind::Argon,
+				RuntimeCall::Balances(BalancesCall::transfer_allow_death {
+					dest: account(4).into(),
+					value: ARGON,
+				}),
+			),
+			(
+				AssetKind::Argon,
+				RuntimeCall::Balances(BalancesCall::transfer_all {
+					dest: account(4).into(),
+					keep_alive: false,
+				}),
+			),
+			(
+				AssetKind::Argonot,
+				RuntimeCall::Ownership(BalancesCall::transfer_keep_alive {
+					dest: account(4).into(),
+					value: ARGON,
+				}),
+			),
+			(
+				AssetKind::Argonot,
+				RuntimeCall::Ownership(BalancesCall::transfer_allow_death {
+					dest: account(4).into(),
+					value: ARGON,
+				}),
+			),
+			(
+				AssetKind::Argonot,
+				RuntimeCall::Ownership(BalancesCall::transfer_all {
+					dest: account(4).into(),
+					keep_alive: false,
+				}),
+			),
+		] {
+			externalities().execute_with(|| {
+				if !activated {
+					Activated::<Runtime>::kill();
+				}
+				InvestmentHistoryBackfilledToBlock::<Runtime>::put(43);
+				NextFrameId::<Runtime>::put(3);
+				let frame = MiningSlot::current_frame_id().saturating_sub(1);
+				HistoricArgonotAverageByFrame::<Runtime>::mutate(|prices| {
+					prices.try_insert(frame, 2 * ARGON).unwrap();
+				});
+				assert_ok!(Ownership::force_set_balance(
+					RuntimeOrigin::root(),
+					account(6).into(),
+					100 * ARGON
+				));
+
+				let before = match asset {
+					AssetKind::Argon => Balances::free_balance(account(4)),
+					AssetKind::Argonot => Ownership::free_balance(account(4)),
+				};
+				assert_ok!(Executive::apply_extrinsic(signed(6, payment)).unwrap());
+				let received = match asset {
+					AssetKind::Argon => Balances::free_balance(account(4)) - before,
+					AssetKind::Argonot => Ownership::free_balance(account(4)) - before,
+				};
+				assert!(received >= ARGON);
+				let value = match asset {
+					AssetKind::Argon => received,
+					AssetKind::Argonot => received * 2,
+				};
+				let sender = CommitmentsByDefaultAccount::<Runtime>::get(account(6));
+				assert!(!sender.has_enrolled);
+				assert_eq!(sender.transfer_out_value_in_microgons, value);
+				assert_eq!(sender.reserved_withdrawable_value_in_microgons, 0);
+				assert_eq!(
+					CommitmentsByDefaultAccount::<Runtime>::get(account(4))
+						.transfer_in_value_in_microgons,
+					value
+				);
+			});
+		}
+	}
+}
+
+#[test]
+fn uncommitted_gateway_requests_do_not_require_activation_or_imported_history() {
+	for activated in [false, true] {
+		for asset in [AssetKind::Argon, AssetKind::Argonot] {
+			externalities().execute_with(|| {
+				if !activated {
+					Activated::<Runtime>::kill();
+				}
+				InvestmentHistoryBackfilledToBlock::<Runtime>::put(43);
+				NextFrameId::<Runtime>::put(3);
+				let chain = SourceChain::Ethereum;
+				ChainConfigBySourceChain::<Runtime>::insert(
+					chain,
+					ChainConfig::Evm {
+						chain_id: 1,
+						gateway: H160::repeat_byte(1),
+						argon_token: H160::repeat_byte(2),
+						argonot_token: H160::repeat_byte(3),
+					},
+				);
+				CurrentTransferOutMicrogonsPerArgonotByDestinationChain::<Runtime>::insert(
+					chain, ARGON,
+				);
+				let frame = MiningSlot::current_frame_id();
+				HistoricArgonotFloorByFrame::<Runtime>::mutate(|prices| {
+					prices.try_insert(frame, ARGON).unwrap();
+				});
+				HistoricArgonotAverageByFrame::<Runtime>::mutate(|prices| {
+					prices.try_insert(frame.saturating_sub(1), 2 * ARGON).unwrap();
+				});
+				assert_ok!(Ownership::force_set_balance(
+					RuntimeOrigin::root(),
+					account(6).into(),
+					100 * ARGON
+				));
+				let hash = H256::repeat_byte(4);
+				ExecutionHeaderAnchors::<Runtime>::insert(
+					hash,
+					ExecutionHeaderAnchor {
+						block_number: 100,
+						timestamp_millis: 0,
+						block_hash: hash,
+						parent_hash: H256::zero(),
+						state_root: H256::zero(),
+						receipts_root: H256::zero(),
+					},
+				);
+
+				let payment = RuntimeCall::CrosschainTransfer(BridgeCall::transfer_out {
+					destination_chain: chain,
+					destination_account: H160::repeat_byte(9),
+					asset,
+					amount: 10 * ARGON,
+				});
+				assert_noop!(
+					TransactionalCall::from(payment.clone())
+						.dispatch(RuntimeOrigin::signed(account(6))),
+					pallet_crosschain_transfer::Error::<Runtime>::MissingVerifiedExecutionBlock
+				);
+				LatestExecutionHeaderAnchorBlockHash::<Runtime>::put(hash);
+				assert_ok!(Executive::apply_extrinsic(signed(6, payment)).unwrap());
+				let id = TransferOutById::<Runtime>::iter_keys().next().unwrap();
+				let pending = PendingWithdrawalsByTransferId::<Runtime>::get(
+					WithdrawalTransferId::Gateway(id),
+				)
+				.unwrap();
+				let units = 10 * ARGON + CrosschainTransfer::transfer_out_tip(10 * ARGON);
+				let value = match asset {
+					AssetKind::Argon => units,
+					AssetKind::Argonot => units * 2,
+				};
+				assert!(pending.funds_by_maturity_frame.is_empty());
+				assert_eq!(pending.value_in_microgons, value);
+				let record = CommitmentsByDefaultAccount::<Runtime>::get(account(6));
+				assert!(!record.has_enrolled);
+				assert_eq!(record.transfer_out_value_in_microgons, 0);
+				assert_eq!(record.reserved_withdrawable_value_in_microgons, value);
+			});
+		}
+	}
+}
+
+#[test]
+fn uncommitted_localchain_transfers_settle_and_refund_while_history_is_incomplete() {
+	for activated in [false, true] {
+		externalities().execute_with(|| {
+			if !activated {
+				Activated::<Runtime>::kill();
+			}
+			InvestmentHistoryBackfilledToBlock::<Runtime>::put(43);
+			assert_ok!(Notaries::propose(
+				RuntimeOrigin::signed(account(8)),
+				NotaryMeta {
+					name: "uncommitted transfer test".into(),
+					public: Default::default(),
+					hosts: Default::default(),
+				}
+			));
+			assert_ok!(Notaries::activate(RuntimeOrigin::root(), account(8)));
+			let payment = RuntimeCall::LocalchainTransfer(LocalchainCall::send_to_localchain {
+				amount: 3 * ARGON,
+				notary_id: 1,
+			});
+			assert_ok!(Executive::apply_extrinsic(signed(6, payment.clone())).unwrap());
+			let pending = PendingTransfersOut::<Runtime>::get(1).unwrap();
+			let mut header = NotebookHeader {
+				notary_id: 1,
+				notebook_number: 1,
+				tick: pending.expiration_tick + 1,
+				chain_transfers: Default::default(),
+				changed_accounts_root: H256::zero(),
+				changed_account_origins: Default::default(),
+				version: 1,
+				tax: 0,
+				block_voting_power: 0,
+				blocks_with_votes: Default::default(),
+				block_votes_root: H256::zero(),
+				secret_hash: H256::zero(),
+				parent_secret: None,
+				block_votes_count: 0,
+				domains: Default::default(),
+			};
+			if !activated {
+				assert_ok!(AccountCommitments::activate(RuntimeOrigin::root()));
+			}
+
+			let before_refund = Balances::free_balance(account(6));
+			pallet_ticks::CurrentTick::<Runtime>::put(header.tick);
+			LocalchainTransfer::notebook_submitted(&header);
+			assert_eq!(Balances::free_balance(account(6)), before_refund + 3 * ARGON);
+			let refunded = CommitmentsByDefaultAccount::<Runtime>::get(account(6));
+			assert_eq!(refunded.reserved_withdrawable_value_in_microgons, 0);
+			assert_eq!(refunded.transfer_out_value_in_microgons, 0);
+
+			assert_ok!(Executive::apply_extrinsic(signed(6, payment)).unwrap());
+			header.notebook_number += 1;
+			header.tick += 1;
+			header
+				.chain_transfers
+				.try_push(ChainTransfer::ToLocalchain { transfer_id: 2 })
+				.unwrap();
+			pallet_ticks::CurrentTick::<Runtime>::put(header.tick);
+			LocalchainTransfer::notebook_submitted(&header);
+			LocalchainTransfer::notebook_submitted(&header);
+			let settled = CommitmentsByDefaultAccount::<Runtime>::get(account(6));
+			assert!(!settled.has_enrolled);
+			assert_eq!(settled.reserved_withdrawable_value_in_microgons, 0);
+			assert_eq!(settled.transfer_out_value_in_microgons, 3 * ARGON);
+			assert_eq!(PendingWithdrawalsByTransferId::<Runtime>::iter().count(), 0);
+			assert_eq!(PendingTransfersOut::<Runtime>::iter().count(), 0);
+		});
+	}
+}
+
+#[test]
+fn collect_pays_full_earnings_until_activation() {
+	externalities().execute_with(|| {
+		Activated::<Runtime>::kill();
+		CirculationAtFrameStart::<Runtime>::put(ARGON);
+		let owner = account(6);
+		let before = Balances::free_balance(&owner);
+
+		assert_ok!(TreasuryPositions::fund(CollectSource::Bonds, 100 * ARGON));
+		assert_ok!(TreasuryPositions::accrue(&owner, CollectSource::Bonds, 100 * ARGON));
+		assert_ok!(TreasuryPositions::collect(RuntimeOrigin::signed(owner.clone())));
+		assert_eq!(Balances::free_balance(&owner), before + 100 * ARGON);
+
+		assert_ok!(AccountCommitments::activate(RuntimeOrigin::root()));
+		assert_eq!(CirculationAtFrameStart::<Runtime>::get(), Some(ARGON));
+		assert_ok!(TreasuryPositions::fund(CollectSource::Bonds, 100 * ARGON));
+		assert_ok!(TreasuryPositions::accrue(&owner, CollectSource::Bonds, 100 * ARGON));
+		assert_ok!(TreasuryPositions::collect(RuntimeOrigin::signed(owner.clone())));
+		assert_eq!(Balances::free_balance(&owner), before + 101 * ARGON);
+	});
+}
 
 #[test]
 fn automatic_mining_recovery_fits_the_frame_block_budget() {
@@ -88,26 +356,37 @@ fn mint_frame_close_pays_recovery_before_replacing_the_earning_seats() {
 		NewlyStartedFrameId::<Runtime>::put(2);
 
 		// The closing block's subsidy arrives after MiningSlot has exposed the new cohort.
+		HistoricArgonotAverageByFrame::<Runtime>::mutate(|prices| {
+			prices.try_insert(1, 2 * ARGON).unwrap();
+		});
 		let balance = <Balances as InspectT<AccountId>>::balance(&owner);
 		assert_ok!(TreasuryPositions::mint_mining_reward(
 			&owner,
 			CollectSource::MiningEarnings,
-			25 * ARGON
+			10 * ARGON
+		));
+		assert_ok!(TreasuryPositions::mint_mining_reward(
+			&owner,
+			CollectSource::MiningArgonots,
+			5 * ARGON
 		));
 		assert_eq!(<Balances as InspectT<AccountId>>::balance(&owner), balance);
 		Mint::on_finalize(1);
-		assert_eq!(<Balances as InspectT<AccountId>>::balance(&owner), balance + 10 * ARGON);
+		assert_eq!(<Balances as InspectT<AccountId>>::balance(&owner), balance + 5 * ARGON);
+		assert_eq!(<Ownership as InspectT<AccountId>>::balance(&owner), 5 * ARGON / 2);
 		let retired = PositionsByAccount::<Runtime>::get(&owner).unwrap();
 		assert_eq!(retired.mining_seats, 0);
 		assert_eq!(retired.mining_cost_basis_microgons, 0);
-		assert_eq!(retired.collect_accrued.mining_earnings, 15 * ARGON);
-		assert_eq!(CollectTotals::<Runtime>::get().funded.mining_earnings, 15 * ARGON);
+		assert_eq!(retired.collect_accrued.mining_earnings, 5 * ARGON);
+		assert_eq!(retired.collect_accrued.mining_micronots, 5 * ARGON / 2);
+		assert_eq!(CollectTotals::<Runtime>::get().funded.mining_earnings, 5 * ARGON);
 		let activated = PositionsByAccount::<Runtime>::get(incoming).unwrap();
 		assert_eq!(activated.mining_seats, 1);
 		assert_eq!(activated.mining_cost_basis_microgons, 200 * ARGON);
 		Mint::on_finalize(1);
 		assert_eq!(PositionsByAccount::<Runtime>::get(&owner), Some(retired));
-		assert_eq!(<Balances as InspectT<AccountId>>::balance(&owner), balance + 10 * ARGON);
+		assert_eq!(<Balances as InspectT<AccountId>>::balance(&owner), balance + 5 * ARGON);
+		assert_eq!(<Ownership as InspectT<AccountId>>::balance(&owner), 5 * ARGON / 2);
 	});
 }
 

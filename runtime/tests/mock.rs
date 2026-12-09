@@ -1,7 +1,7 @@
 //! Fixtures use the real runtime that includes this shared test suite.
 
 use crate::{
-	AccountId, AccountSecurity, Balances, MinimumUniswapTransfer,
+	AccountCommitments, AccountId, AccountSecurity, Balances, MinimumUniswapTransfer,
 	OperationalMinimumBitcoinLiquidity, OperationalMinimumVaultBondPrincipal, Proxy, ProxyType,
 	Runtime, RuntimeCall, RuntimeOrigin, SignedPayload, System, TreasuryPositions,
 	UncheckedExtrinsic, Vaults, ARGON,
@@ -217,6 +217,7 @@ pub(super) fn externalities() -> sp_io::TestExternalities {
 	externalities.execute_with(|| {
 		Vaults::on_genesis();
 		TreasuryPositions::on_genesis();
+		assert_ok!(AccountCommitments::activate(RuntimeOrigin::root()));
 		System::set_block_number(1);
 		pallet_block_seal::LastBlockSealerInfo::<Runtime>::put(BlockSealerInfo {
 			block_author_account_id: account(9),

@@ -75,12 +75,14 @@ pub fn import_investment<T: Config>(accounts: u32) -> Weight {
 }
 
 pub trait WeightInfo {
+	fn activate() -> Weight;
 	fn import_investment(accounts: u32) -> Weight;
 
 	fn on_referral_reward_paid() -> Weight;
 	fn record_investment() -> Weight;
 	fn set_commitment(assets: u32) -> Weight;
 	fn active_commitment() -> Weight;
+	fn reward_share() -> Weight;
 	fn request_withdrawable_funds() -> Weight;
 	fn approve_principal_exit() -> Weight;
 	fn commit_withdrawable_funds(_notices: u32) -> Weight;
@@ -92,6 +94,14 @@ pub trait WeightInfo {
 	fn check_registration() -> Weight;
 }
 impl WeightInfo for () {
+	fn activate() -> Weight {
+		Weight::zero()
+	}
+
+	fn reward_share() -> Weight {
+		Weight::zero()
+	}
+
 	fn on_referral_reward_paid() -> Weight {
 		Weight::zero()
 	}
@@ -189,7 +199,7 @@ impl<T: Config> AccountCommitmentsProviderWeightInfo for ProviderWeightAdapter<T
 
 	fn ensure_wallets_can_leave(accounts: u32) -> Weight {
 		T::DbWeight::get()
-			.reads(1 + u64::from(accounts) * 4)
+			.reads(1 + u64::from(accounts) * 6)
 			.saturating_add(CommitmentWeights::<T>::non_wallet_balances(accounts))
 			.saturating_add(CommitmentWeights::<T>::ensure_principal_exit_allowed(accounts))
 	}
@@ -200,6 +210,6 @@ impl<T: Config> AccountCommitmentsProviderWeightInfo for ProviderWeightAdapter<T
 	}
 
 	fn reward_share() -> Weight {
-		crate::Pallet::<T>::active_commitment_weight()
+		T::WeightInfo::reward_share().saturating_add(WalletWeights::<T>::default_account())
 	}
 }

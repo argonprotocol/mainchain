@@ -84,6 +84,8 @@ mod benchmarks {
 		let owner: T::AccountId = account("mining-beneficiary", 0, 0);
 		let mut position = certified_position::<T>();
 		let last_frame = seed_closed_mining_frames::<T>(&mut position, 1_000_000u128.into(), 144);
+		// Keep each frame profitable so every reward source uses the proportional split.
+		position.mining_cost_basis_microgons = 100_000_000u128.into();
 		let original_cost = position.mining_cost_basis_microgons;
 		// Retry an older ARGONOT recovery alongside this frame's ARGON mint recovery.
 		position.collect_accrued.mining_micronots = 1_000_000u128.into();

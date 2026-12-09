@@ -65,6 +65,8 @@ impl<T: Config> Pallet<T> {
 			T::AccountCommitments::get_call_transfer_asset_and_amount(call).is_some()
 	}
 
+	/// Prepare external payment accounting for every wallet. Active commitments additionally
+	/// require eligible notice funds; released commitments may still have holds to release.
 	/// Runs inside the dispatcher's storage layer, immediately before the actual payment.
 	pub(crate) fn prepare_withdrawal(
 		account: &T::AccountId,
@@ -101,8 +103,6 @@ impl<T: Config> Pallet<T> {
 				return Ok(None)
 			}
 		}
-
-		Self::ensure_investment_history_complete(&default_account)?;
 
 		let committed = Self::active_commitment(account).is_some();
 		let frame = T::CurrentFrame::get();
