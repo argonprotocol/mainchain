@@ -216,7 +216,10 @@ pub mod pallet {
 		TypeInfo,
 		MaxEncodedLen,
 	)]
-	pub struct MiningProfit<Balance: Codec + MaxEncodedLen> {
+	pub struct MiningProfit<Balance>
+	where
+		Balance: Codec + MaxEncodedLen,
+	{
 		/// ARGON block rewards and fees above the daily bid cost.
 		#[codec(compact)]
 		pub block_reward_microgons: Balance,
@@ -231,7 +234,10 @@ pub mod pallet {
 	#[derive(
 		Encode, Decode, DecodeWithMemTracking, Clone, Debug, PartialEq, Eq, TypeInfo, MaxEncodedLen,
 	)]
-	pub struct FrameMiningMint<Balance: Codec + MaxEncodedLen> {
+	pub struct FrameMiningMint<Balance>
+	where
+		Balance: Codec + MaxEncodedLen,
+	{
 		/// Completed mining frame in which the seats earned this mint.
 		#[codec(compact)]
 		pub frame_id: FrameId,
@@ -423,10 +429,10 @@ pub mod pallet {
 			let completed_frame = frame.saturating_sub(1);
 			// Price Index runs before Treasury Positions and finalizes the completed frame first.
 			MiningArgonotPriceByFrame::<T>::mutate_exists(completed_frame, |record| {
-				if let Some(record) = record {
-					if record.microgons_per_argonot.is_none() {
-						record.microgons_per_argonot = Self::mining_argonot_price(completed_frame);
-					}
+				let Some(record) = record else { return };
+
+				if record.microgons_per_argonot.is_none() {
+					record.microgons_per_argonot = Self::mining_argonot_price(completed_frame);
 				}
 			});
 			transition_weight
@@ -1354,29 +1360,30 @@ pub mod pallet {
 				..Default::default()
 			};
 			let microgons = recovered.total_argons();
-			if !microgons.is_zero() {
-				if let Err(error) = T::Currency::transfer(
+
+			if !microgons.is_zero() &&
+				let Err(error) = T::Currency::transfer(
 					&Self::account_id(),
 					account,
 					microgons,
 					Preservation::Preserve,
 				) {
-					log::warn!("Mining ARGON recovery for {account:?} remains unpaid: {error:?}");
-					recovered.mining_earnings = T::Balance::zero();
-					recovered.mining_mints = T::Balance::zero();
-				}
+				log::warn!("Mining ARGON recovery for {account:?} remains unpaid: {error:?}");
+				recovered.mining_earnings = T::Balance::zero();
+				recovered.mining_mints = T::Balance::zero();
 			}
-			if !recovered.mining_micronots.is_zero() {
-				if let Err(error) = T::OwnershipCurrency::transfer(
+
+			if !recovered.mining_micronots.is_zero() &&
+				let Err(error) = T::OwnershipCurrency::transfer(
 					&Self::account_id(),
 					account,
 					recovered.mining_micronots,
 					Preservation::Preserve,
 				) {
-					log::warn!("Mining ARGONOT recovery for {account:?} remains unpaid: {error:?}");
-					recovered.mining_micronots = T::Balance::zero();
-				}
+				log::warn!("Mining ARGONOT recovery for {account:?} remains unpaid: {error:?}");
+				recovered.mining_micronots = T::Balance::zero();
 			}
+
 			if recovered.is_zero() {
 				return
 			}
@@ -1579,14 +1586,15 @@ pub mod pallet {
 				T::MaxEarningChangesPerCall::get(),
 			)?;
 
-			if let Some(next) = position.earning_positions.next_change_frame {
-				if let Some(processed) = EarningsIndexes::<T>::get().last_processed_frame {
-					ensure!(
-						next > processed.saturating_add(1),
-						Error::<T>::EarningsSettlementIncomplete
-					);
-				}
+			if let Some(next) = position.earning_positions.next_change_frame &&
+				let Some(processed) = EarningsIndexes::<T>::get().last_processed_frame
+			{
+				ensure!(
+					next > processed.saturating_add(1),
+					Error::<T>::EarningsSettlementIncomplete
+				);
 			}
+
 			let mut amounts = position.collect_accrued;
 
 			let pool_earnings = T::EarningsSettlementProvider::uncollected_earnings(account)?;

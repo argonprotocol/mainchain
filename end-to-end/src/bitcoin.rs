@@ -9,6 +9,7 @@ use argon_client::{
 		price_index::calls::types::submit::Index,
 		runtime_types::{
 			argon_runtime::{RuntimeCall, RuntimeError},
+			pallet_balances::pallet::Call as BalancesCall,
 			pallet_bitcoin_fissions::pallet::Error as BitcoinFissionsError,
 			pallet_bitcoin_locks::pallet::Error as BitcoinLocksError,
 			sp_arithmetic::fixed_point::FixedU128 as FixedU128Ext,
@@ -1202,35 +1203,20 @@ async fn create_vault(
 	vault_signer: &impl Signer<ArgonConfig>,
 ) -> anyhow::Result<VaultId> {
 	let client = test_node.client.clone();
-	// Mining rewards must be collected before they can fund the vault.
-	let vault_account = client.api_account(vault_owner_account_id32);
-	let lookup = storage().system().account(vault_account);
-	let funding = async {
-		let mut finalized_sub = client.live.blocks().subscribe_finalized().await?;
-		while let Some(block) = finalized_sub.next().await {
-			block?;
-			println!("Waiting for Alice to have enough argons");
-			if let Some(alice_balance) = client.fetch_storage(&lookup, FetchAt::Finalized).await? {
-				println!("Alice argon balance {:#?}", alice_balance.data.free);
-				if alice_balance.data.free > 100_001_000_000 {
-					println!("Alice can start a vault now!");
-					return Ok(());
-				}
-			}
 
-			let params = client.params_with_best_nonce(vault_owner_account_id32).await?.build();
-			client
-				.submit_tx(&tx().treasury_positions().collect(), vault_signer, Some(params), true)
-				.await?;
-		}
-		Err(anyhow!("Finalized block stream ended before vault funding"))
-	};
-	tokio::time::timeout(Duration::from_secs(120), funding)
-		.await
-		.map_err(|_| anyhow!("Timed out waiting for vault funding"))??;
+	// Fund securitization and fees directly; these Bitcoin scenarios do not test mining earnings.
+	sudo(
+		test_node,
+		RuntimeCall::Balances(BalancesCall::force_set_balance {
+			who: client.api_account(vault_owner_account_id32).into(),
+			new_free: 101_000_000_000,
+		}),
+		true,
+	)
+	.await?;
 
 	println!("creating a vault");
-	let params = client.params_with_best_nonce(&vault_owner_account_id32.clone()).await?.build();
+	let params = client.params_with_best_nonce(vault_owner_account_id32).await?.build();
 	let vault_config = api::vaults::calls::types::create::VaultConfig {
 		bitcoin_xpubkey: xpubkey.encode().into(),
 		terms: api::runtime_types::argon_primitives::vault::VaultTerms::<u128> {
