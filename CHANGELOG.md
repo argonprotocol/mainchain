@@ -1,6 +1,59 @@
 # Changelog
 
-## [v1.7.0](https://github.com/argonprotocol/mainchain/compare/v1.6.0...3add5e8975e19bf8c211de93f750cd31655f36f8) (2026-11-30)
+## [v1.8.0](https://github.com/argonprotocol/mainchain/compare/v1.7.0...830a25e90154d10aa3d2c14844014aa7f021f30b) (2026-12-09)
+
+### Features
+
+* **account-commitments:** retain capital with rolling commitments
+([df32420](https://github.com/argonprotocol/mainchain/commit/df324200cab2939698c380a7b81b60c0c92b3017))
+* **account-security:** support composite exit signers
+([b11f06e](https://github.com/argonprotocol/mainchain/commit/b11f06e586647c62a88df86799dff2fb45ea22c9))
+* **bitcoin:** roll funded locks into successor locks
+([d6ace20](https://github.com/argonprotocol/mainchain/commit/d6ace204d93343a2d85841f59102f585837ed787))
+* **treasury:** track mining cost basis and reward value
+([caeb6af](https://github.com/argonprotocol/mainchain/commit/caeb6af3413e8f4c773136945a3bcee082392a2a))
+
+### Fixes
+
+* **ci:** activate commitments in settlement fixture
+([1dca4b9](https://github.com/argonprotocol/mainchain/commit/1dca4b9aa3f23bb9fbbe5af31d4dafca8bc08fc8))
+* **commitments:** gate activation and split mining recovery
+([7c0e5cb](https://github.com/argonprotocol/mainchain/commit/7c0e5cb57bb6d9c52da48e20eb3e605a5d02494a))
+* **ci:** restore Treasury builds and Bitcoin scenarios
+([3c5a36a](https://github.com/argonprotocol/mainchain/commit/3c5a36acbf68c4c459289edc1d8f1cdbed1b0525))
+* **runtime:** use spec 163 for the next upgrade
+([82ffd0c](https://github.com/argonprotocol/mainchain/commit/82ffd0c9b0200aa225cb6d7c33229df4a176f246))
+* **client:** refresh bitcoin lock frame metadata (#730)
+([cdbb34e](https://github.com/argonprotocol/mainchain/commit/cdbb34e4b5d8fea73cc0182315eaf2fc603324c8)),
+closes [#730](https://github.com/argonprotocol/mainchain/issues/730)
+* **bitcoin:** honor frame timing for lock action cutoffs
+([98a2820](https://github.com/argonprotocol/mainchain/commit/98a28202059b18eb12015fdffdd0439d648cda6f))
+* **deps:** update cross-spawn for Windows command security (#728)
+([936c3ed](https://github.com/argonprotocol/mainchain/commit/936c3ed0cf554cee815eb9eaf7439b088f07e013)),
+closes [#728](https://github.com/argonprotocol/mainchain/issues/728)
+* **ci:** test bitcoin signing through the package entry point
+([1602f80](https://github.com/argonprotocol/mainchain/commit/1602f802d2442ed53cd23d0cc07b10f233b4345e))
+* **ci:** restore nodejs metadata and wasm tests
+([5a051c0](https://github.com/argonprotocol/mainchain/commit/5a051c099c221f7f69bfe3329c39bff26684ef79))
+* **bitcoin:** allow vault cosigning to finalize psbts
+([3acec66](https://github.com/argonprotocol/mainchain/commit/3acec66aa79493415ce1cc4e419aa5bfabf3049f))
+* **bitcoin:** repay extension fees when requested
+([7b12141](https://github.com/argonprotocol/mainchain/commit/7b12141263a020bfce46968ceb4e8a4b6ea6312f))
+* **build:** use Rust 1.94.1 for ML-DSA support
+([2994e73](https://github.com/argonprotocol/mainchain/commit/2994e738fecf7c80e69b9f7c57dcbf933026cae2))
+* **client:** handle optional block options in proof tests
+([9dcab8f](https://github.com/argonprotocol/mainchain/commit/9dcab8f0c478cc9009875df55411711c9b8d2cee))
+* **vaults:** allow withdrawal of surplus argonot backing
+([13b5331](https://github.com/argonprotocol/mainchain/commit/13b5331d88b1ec8ab49792f303f59915ecd725c9))
+* **weights:** correct mint, repayment and bond charges (#721)
+([855d831](https://github.com/argonprotocol/mainchain/commit/855d831a96cec012cb87a1e2e1980dd698b99fc8)),
+closes [#721](https://github.com/argonprotocol/mainchain/issues/721)
+* **e2e:** use runtime default for mining collateral
+([eb51d48](https://github.com/argonprotocol/mainchain/commit/eb51d4882089239e6a4fb865b6ef6f4afba03692))
+* **mining:** defer reward collection until frame close
+([a4cff11](https://github.com/argonprotocol/mainchain/commit/a4cff113f422579d1667cf398e16a56783189b98))
+
+## [v1.7.0](https://github.com/argonprotocol/mainchain/compare/v1.6.0...v1.7.0) (2026-11-30)
 
 ### Features
 
