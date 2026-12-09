@@ -135,6 +135,54 @@ fn it_expires_transfers_when_notebook_tick_advances_past_expiration() {
 }
 
 #[test]
+fn a_failed_refund_observer_preserves_escrow_and_retries_the_request() {
+	new_test_ext().execute_with(|| {
+		let who = Bob.to_account_id();
+		System::set_block_number(1);
+		set_argons(&who, 2_000);
+		assert_ok!(LocalchainTransferPallet::send_to_localchain(
+			RuntimeOrigin::signed(who.clone()),
+			2_000,
+			1,
+		));
+		let expiration = 1 + TransferExpirationTicks::get();
+		let header = NotebookHeader {
+			notary_id: 1,
+			notebook_number: 1,
+			tick: expiration + 1,
+			chain_transfers: bounded_vec![],
+			changed_accounts_root: H256::zero(),
+			changed_account_origins: bounded_vec![],
+			version: 1,
+			tax: 0,
+			block_voting_power: 0,
+			blocks_with_votes: Default::default(),
+			block_votes_root: H256::zero(),
+			secret_hash: H256::zero(),
+			parent_secret: None,
+			block_votes_count: 0,
+			domains: Default::default(),
+		};
+		let escrow = LocalchainTransferPallet::notary_account_id(1);
+		let before = Balances::free_balance(&escrow);
+		RejectTransferRefund::set(true);
+		LocalchainTransferPallet::notebook_submitted(&header);
+		assert_eq!(Balances::free_balance(&who), 0);
+		assert_eq!(Balances::free_balance(&escrow), before);
+		assert!(crate::PendingTransfersOut::<Test>::contains_key(1));
+		assert_eq!(ExpiringTransfersOutByNotary::<Test>::get(1, expiration).as_slice(), &[1]);
+
+		RejectTransferRefund::set(false);
+		LocalchainTransferPallet::notebook_submitted(&header);
+		assert_eq!(Balances::free_balance(&who), 2_000);
+		assert!(!crate::PendingTransfersOut::<Test>::contains_key(1));
+		assert!(!ExpiringTransfersOutByNotary::<Test>::contains_key(1, expiration));
+		LocalchainTransferPallet::notebook_submitted(&header);
+		assert_eq!(Balances::free_balance(&who), 2_000);
+	});
+}
+
+#[test]
 fn it_does_not_expire_transfers_without_notebook_submission() {
 	new_test_ext().execute_with(|| {
 		let who = Bob.to_account_id();
@@ -272,6 +320,16 @@ fn it_can_handle_transfers_in() {
 
 		assert_eq!(ExpiringTransfersOutByNotary::<Test>::get(1, expires_tick).len(), 0);
 		assert_eq!(Balances::free_balance(&who), 0);
+
+		let escrow = LocalchainTransferPallet::notary_account_id(1);
+		RejectTransferIn::set(true);
+		assert_noop!(
+			LocalchainTransferPallet::transfer_funds_to_mainchain(&escrow, &who, 5000),
+			DispatchError::Other("investment accounting unavailable")
+		);
+		assert_eq!(Balances::free_balance(&who), 0);
+		assert_eq!(Balances::free_balance(&escrow), 5000);
+		RejectTransferIn::set(false);
 
 		let change_root_2 = H256::random();
 		LocalchainTransferPallet::notebook_submitted(&NotebookHeader {

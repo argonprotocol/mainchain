@@ -9,10 +9,11 @@ use crate::mock::{
 };
 #[allow(unused)]
 use crate::Pallet as OperationalAccountsPallet;
-use argon_primitives::{OnNewSlot, OperationalAccountsHook, TickProvider, MICROGONS_PER_ARGON};
-use codec::Decode;
-#[cfg(test)]
-use codec::Encode;
+use argon_primitives::{
+	vault::BitcoinVaultProvider, OnNewSlot, OperationalAccountProvider, OperationalAccountsHook,
+	TickProvider, MICROGONS_PER_ARGON,
+};
+use codec::{Decode, Encode};
 use frame_system::RawOrigin;
 use pallet_prelude::{
 	benchmarking::{
@@ -65,9 +66,80 @@ const BENCH_MINING_ACCOUNT_SIGNATURE: [u8; 64] = [
 	158, 129,
 ];
 
+/// A linked registration with its largest encoded fields for benchmarks that read it.
+pub fn full_operational_account<T: Config>(
+	vault_account: T::AccountId,
+	mining_account: T::AccountId,
+	upstream: T::AccountId,
+) -> OperationalAccount<T> {
+	let mut record = OperationalAccount::<T>::decode(&mut TrailingZeroInput::zeroes()).unwrap();
+	record.vault_account = vault_account;
+	record.mining_account = mining_account;
+	record.upstream_account = Some(upstream);
+	record.name = Some(vec![0xff; 18].try_into().unwrap());
+	record.last_name_change_tick = Some(u64::MAX);
+	record.uniswap_argon_transfers_in_amount = T::Balance::max_value();
+	record.account_bitcoin_amount = T::Balance::max_value();
+	record.account_vault_bond_amount = T::Balance::max_value();
+	record.vault_bitcoin_accrual = T::Balance::max_value();
+	record.vault_bitcoin_applied_total = T::Balance::max_value();
+	record.mining_seat_accrual = u32::MAX;
+	record.mining_seat_applied_total = u32::MAX;
+	record.operational_certifications_count = u32::MAX;
+	record.available_access_codes = u32::MAX;
+	record.rewards_earned_count = u32::MAX;
+	record.rewards_earned_amount = T::Balance::max_value();
+	record.rewards_collected_amount = T::Balance::max_value();
+	// The derived bound uses u32's width for five Compact<u32> fields. SCALE's
+	// maximum compact representation is one byte wider for each of them.
+	assert_eq!(record.encoded_size(), OperationalAccount::<T>::max_encoded_len() + 5);
+	record
+}
+
 #[benchmarks]
 mod benchmarks {
 	use super::*;
+
+	#[benchmark]
+	fn provider_default_account() {
+		let linked = linked_accounts::<T>();
+		let record = full_operational_account::<T>(
+			linked.vault.clone(),
+			linked.mining.clone(),
+			account("upstream", 0, 0),
+		);
+		insert_operational_account::<T>(&linked, record);
+		link_mining_to_owner::<T>(&linked);
+
+		let default_account;
+		#[block]
+		{
+			default_account = Pallet::<T>::default_account(&linked.mining);
+		}
+		assert_eq!(default_account, linked.vault);
+	}
+
+	#[benchmark]
+	fn provider_unclaimed_activation_grant() {
+		let linked = linked_accounts::<T>();
+		let grant = T::Balance::from(MICROGONS_PER_ARGON);
+		let mut group = full_operational_account::<T>(
+			linked.vault.clone(),
+			linked.mining.clone(),
+			account("upstream", 0, 0),
+		);
+		group.rewards_collected_amount = Zero::zero();
+		insert_operational_account::<T>(&linked, group);
+		link_vault_to_owner::<T>(&linked);
+		ActivationRewardByAccount::<T>::insert(&linked.owner, grant);
+
+		let unclaimed;
+		#[block]
+		{
+			unclaimed = Pallet::<T>::unclaimed_activation_grant(&linked.vault);
+		}
+		assert_eq!(unclaimed, MICROGONS_PER_ARGON);
+	}
 
 	#[benchmark]
 	fn provider_upstream_vault() {
@@ -81,9 +153,16 @@ mod benchmarks {
 		link_vault_to_owner::<T>(&linked);
 		#[cfg(test)]
 		seed_mock_registration_lookup::<T>(&upstream);
+		let vault_id = T::VaultProvider::get_registration_vault_data(&upstream.vault)
+			.expect("seeded upstream vault")
+			.vault_id;
+
 		#[block]
 		{
-			assert_eq!(<Pallet<T> as argon_primitives::OperationalAccountProvider<T::AccountId>>::upstream_vault(&linked.vault), Some((linked.vault.clone(), 1)));
+			assert_eq!(
+				Pallet::<T>::upstream_vault(&linked.vault),
+				Some((linked.vault.clone(), vault_id))
+			);
 		}
 	}
 
@@ -386,6 +465,10 @@ mod benchmarks {
 		set_benchmark_operational_accounts_provider_state(default_provider_state::<T>());
 		let linked = linked_accounts::<T>();
 		let upstream_account = linked_accounts_with_seed::<T>(1);
+		Rewards::<T>::put(RewardsConfig {
+			operational_certification_reward: T::Balance::from(MICROGONS_PER_ARGON),
+			operational_certification_bonus_reward: T::Balance::from(MICROGONS_PER_ARGON),
+		});
 		let mut upstream_account_data = default_operational_account::<T>(&upstream_account);
 		upstream_account_data.is_operationally_certified = true;
 		upstream_account_data.account_bitcoin_amount = T::MinimumBitcoin::get();
@@ -422,6 +505,10 @@ mod benchmarks {
 		let upstream_account_data = OperationalAccounts::<T>::get(&upstream_account.owner)
 			.expect("upstream account should exist");
 		assert!(upstream_account_data.operational_certifications_count > 0);
+		assert_eq!(
+			ActivationRewardByAccount::<T>::get(&linked.owner),
+			T::Balance::from(MICROGONS_PER_ARGON)
+		);
 	}
 
 	#[benchmark]
@@ -450,6 +537,7 @@ mod benchmarks {
 		let claim_amount = T::Balance::from(MICROGONS_PER_ARGON);
 		operational_account.rewards_earned_amount = claim_amount;
 		insert_operational_account::<T>(&linked, operational_account);
+		ActivationRewardByAccount::<T>::insert(&linked.owner, T::Balance::zero());
 		link_mining_to_owner::<T>(&linked);
 		let claimant = linked.mining.clone();
 		#[cfg(test)]

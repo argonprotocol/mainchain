@@ -2,30 +2,22 @@
 const INVALID_TX_SPONSORED_FEE_TOO_HIGH: u8 = 1;
 use crate::{
 	pallet::{Config, Event, Pallet},
-	WeightInfo as _,
+	FeeCallFilter, WeightInfo as _,
 };
 use alloc::vec::Vec;
 use codec::EncodeLike;
-use frame_support::{
-	dispatch::{CheckIfFeeless, DispatchInfo, PostDispatchInfo},
-	traits::InstanceFilter,
-};
+use frame_support::dispatch::{CheckIfFeeless, DispatchInfo, PostDispatchInfo};
 use pallet_prelude::{
-	argon_primitives::{
-		CallFeeRefundProvider, CallFeeRefundProviderWeightInfo, CallTxPoolKeyProvider,
-		CallTxPoolKeyProviderWeightInfo, CallTxValidityProvider, CallTxValidityProviderWeightInfo,
-		FeelessCallTxPoolKeyProvider, FeelessCallWeightInfo, TransactionSponsorProvider, TxSponsor,
-	},
+	argon_primitives::{FeelessCallTxPoolKeyProvider, FeelessCallWeightInfo, TxSponsor},
 	sp_runtime::traits::{
-		DispatchOriginOf, Implication, PostDispatchInfoOf, StaticLookup, TransactionExtension, Zero,
+		DispatchOriginOf, Implication, PostDispatchInfoOf, TransactionExtension, Zero,
 	},
 	Decode, DecodeWithMemTracking, DispatchInfoOf, DispatchResult, Encode, OriginFor, OriginTrait,
 	TransactionSource, TransactionValidityError, ValidTransaction, ValidateResult, Weight, *,
 };
 use pallet_transaction_payment::OnChargeTransaction;
-use polkadot_sdk::frame_support::traits::IsSubType;
 use scale_info::{StaticTypeInfo, TypeInfo};
-use sp_runtime::traits::{self, BlockNumberProvider, Hash};
+use sp_runtime::traits;
 use Intermediate::*;
 
 /// A [`TransactionExtension`] that checks if a call can be feeless and allows protecting against
@@ -71,328 +63,69 @@ pub enum Intermediate<T, O, A> {
 	Feeless { origin: O, inner_weight: Weight },
 }
 
-#[derive(Decode)]
-struct AnnouncementRecord<AccountId, CallHash, BlockNumber> {
-	real: AccountId,
-	call_hash: CallHash,
-	height: BlockNumber,
-}
-
-impl<T, S> CheckFeeWrapper<T, S>
-where
-	T: Config + pallet_transaction_payment::Config + pallet_proxy::Config + pallet_utility::Config,
-	// Ensure the proxy pallet's call type is the same RuntimeCall as frame_system.
-	T: pallet_proxy::Config<RuntimeCall = RuntimeCallOf<T>>,
-	T: pallet_utility::Config<RuntimeCall = RuntimeCallOf<T>>,
-	RuntimeCallOf<T>: IsSubType<pallet_proxy::Call<T>> + IsSubType<pallet_utility::Call<T>>,
-{
-	// If the outer call is a proxy wrapper, unwrap to the effective inner call (recursing through
-	// nested proxy wrappers). Non-proxy calls return `None`.
-	fn unwrap_proxy(call: &RuntimeCallOf<T>) -> Option<&RuntimeCallOf<T>> {
-		if let Some(
-			pallet_proxy::Call::proxy { call, .. } |
-			pallet_proxy::Call::proxy_announced { call, .. },
-		) = <RuntimeCallOf<T> as IsSubType<pallet_proxy::Call<T>>>::is_sub_type(call)
-		{
-			return Some(Self::unwrap_proxy(call.as_ref()).unwrap_or(call.as_ref()));
-		}
-		None
-	}
-
-	pub(crate) fn validated_pool_key_context(
-		call: &RuntimeCallOf<T>,
-		signer: Option<T::AccountId>,
-	) -> (&RuntimeCallOf<T>, Option<T::AccountId>) {
-		let Some(signer) = signer else {
-			return (call, None);
-		};
-
-		if let Some(proxy_call) =
-			<RuntimeCallOf<T> as IsSubType<pallet_proxy::Call<T>>>::is_sub_type(call)
-		{
-			match proxy_call {
-				pallet_proxy::Call::proxy { real, force_proxy_type, call: inner_call } => {
-					let Ok(real) = T::Lookup::lookup(real.clone()) else {
-						return (call, Some(signer));
-					};
-
-					return Self::validated_proxy_pool_key_context(
-						call,
-						Some(signer.clone()),
-						real,
-						signer,
-						false,
-						force_proxy_type.clone(),
-						inner_call.as_ref(),
-					);
-				},
-				pallet_proxy::Call::proxy_announced {
-					delegate,
-					real,
-					force_proxy_type,
-					call: inner_call,
-				} => {
-					let Ok(delegate) = T::Lookup::lookup(delegate.clone()) else {
-						return (call, Some(signer));
-					};
-					let Ok(real) = T::Lookup::lookup(real.clone()) else {
-						return (call, Some(signer));
-					};
-
-					return Self::validated_proxy_pool_key_context(
-						call,
-						Some(signer),
-						real,
-						delegate,
-						true,
-						force_proxy_type.clone(),
-						inner_call.as_ref(),
-					);
-				},
-				_ => {},
-			}
-		}
-
-		(call, Some(signer))
-	}
-
+impl<T: Config + pallet_transaction_payment::Config, S> CheckFeeWrapper<T, S> {
 	pub(crate) fn insert_pool_key(keys: &mut Vec<Vec<u8>>, key: Vec<u8>) {
 		if !keys.contains(&key) {
 			keys.push(key);
 		}
 	}
 
-	fn validate_freshness(
-		call: &RuntimeCallOf<T>,
-		signer: Option<T::AccountId>,
-	) -> Result<(), TransactionValidityError> {
-		let (call, signer) = Self::validated_pool_key_context(call, signer);
-
-		if let Some(utility_call) =
-			<RuntimeCallOf<T> as IsSubType<pallet_utility::Call<T>>>::is_sub_type(call)
-		{
-			let calls = match utility_call {
-				pallet_utility::Call::batch { calls } |
-				pallet_utility::Call::batch_all { calls } |
-				pallet_utility::Call::force_batch { calls } => Some(calls),
-				_ => None,
-			};
-
-			if let Some(calls) = calls {
-				for inner_call in calls.iter() {
-					Self::validate_freshness(inner_call, signer.clone())?;
-				}
-				return Ok(());
-			}
-		}
-
-		T::CallTxValidityProviders::validate(call, signer.as_ref())
-	}
-
-	fn validated_proxy_pool_key_context<'a>(
-		call: &'a RuntimeCallOf<T>,
-		fallback_signer: Option<T::AccountId>,
-		real: <T as frame_system::Config>::AccountId,
-		delegate: <T as frame_system::Config>::AccountId,
-		require_mature_announcement: bool,
-		force_proxy_type: Option<T::ProxyType>,
-		inner_call: &'a RuntimeCallOf<T>,
-	) -> (&'a RuntimeCallOf<T>, Option<T::AccountId>) {
-		let Ok(def) = pallet_proxy::Pallet::<T>::find_proxy(&real, &delegate, force_proxy_type)
-		else {
-			return (call, fallback_signer);
-		};
-		if require_mature_announcement &&
-			!Self::has_mature_announcement(&delegate, &real, inner_call, def.delay)
-		{
-			return (call, fallback_signer);
-		}
-		if (!require_mature_announcement && !def.delay.is_zero()) ||
-			!Self::proxy_call_is_allowed(&def, inner_call)
-		{
-			return (call, fallback_signer);
-		}
-
-		Self::validated_pool_key_context(inner_call, Some(real))
-	}
-
-	fn has_mature_announcement(
-		delegate: &T::AccountId,
-		real: &T::AccountId,
-		inner_call: &RuntimeCallOf<T>,
-		delay: <<T as pallet_proxy::Config>::BlockNumberProvider as sp_runtime::traits::BlockNumberProvider>::BlockNumber,
-	) -> bool {
-		let now = T::BlockNumberProvider::current_block_number();
-		let call_hash = T::CallHasher::hash_of(inner_call);
-		let (announcements, _) = pallet_proxy::Pallet::<T>::announcements(delegate.clone());
-
-		announcements.iter().any(|announcement| {
-			let Ok(announcement) = AnnouncementRecord::<
-				T::AccountId,
-				<T::CallHasher as Hash>::Output,
-				<<T as pallet_proxy::Config>::BlockNumberProvider as BlockNumberProvider>::BlockNumber,
-			>::decode(&mut &announcement.encode()[..]) else {
-				return false;
-			};
-
-			announcement.real == *real &&
-				announcement.call_hash == call_hash &&
-				now.saturating_sub(announcement.height) >= delay
-		})
-	}
-
-	fn proxy_call_is_allowed(
-		def: &pallet_proxy::ProxyDefinition<
-			T::AccountId,
-			T::ProxyType,
-			<<T as pallet_proxy::Config>::BlockNumberProvider as sp_runtime::traits::BlockNumberProvider>::BlockNumber,
-		>,
-		call: &RuntimeCallOf<T>,
-	) -> bool {
-		// Mirror pallet_proxy::do_proxy authorization so tx-pool key derivation only treats a
-		// wrapped call as coming from `real` when pallet_proxy would actually allow it to dispatch.
-		match <RuntimeCallOf<T> as IsSubType<pallet_proxy::Call<T>>>::is_sub_type(call) {
-			Some(pallet_proxy::Call::add_proxy { proxy_type, .. }) |
-			Some(pallet_proxy::Call::remove_proxy { proxy_type, .. })
-				if !def.proxy_type.is_superset(proxy_type) =>
-				false,
-			Some(pallet_proxy::Call::remove_proxies { .. }) |
-			Some(pallet_proxy::Call::kill_pure { .. })
-				if def.proxy_type != T::ProxyType::default() =>
-				false,
-			_ => def.proxy_type.filter(call),
-		}
-	}
-
 	fn fee_control_weight(call: &RuntimeCallOf<T>) -> Weight {
-		let effective_call = Self::unwrap_proxy(call).unwrap_or(call);
-		let refund_weight = CallFeeRefundWeightsOf::<T>::refund_fee_on_success(effective_call);
-
 		<T as Config>::WeightInfo::regular()
-			.saturating_add(Self::call_weight(call))
-			.saturating_add(CallTxPoolKeyWeightsOf::<T>::key_for(effective_call))
-			// At most two tags: general plus feeless/sponsor. This benchmark measures
-			// two insertions, each into a list already containing one tag.
+			.saturating_add(T::CallFilter::weight(call))
 			.saturating_add(<T as Config>::WeightInfo::pool_key_insertion(1))
 			.saturating_add(T::FeelessCallWeights::is_feeless(call))
-			.saturating_add(refund_weight)
-			// The origin is not available to `weight`, so reserve the post-dispatch event path.
+			// The origin is unavailable here; reserve the post-dispatch event path.
 			.saturating_add(<T as Config>::WeightInfo::post_event())
-	}
-
-	/// Compose recursive proxy authorization and the two freshness checks.
-	fn call_weight(call: &RuntimeCallOf<T>) -> Weight {
-		// The outer extension charges regular() once; recursive costs must remain additive.
-		if let Some(
-			proxy_call @ (pallet_proxy::Call::proxy { call: inner_call, .. } |
-			pallet_proxy::Call::proxy_announced { call: inner_call, .. }),
-		) = <RuntimeCallOf<T> as IsSubType<pallet_proxy::Call<T>>>::is_sub_type(call)
-		{
-			let calls = match <RuntimeCallOf<T> as IsSubType<pallet_utility::Call<T>>>::is_sub_type(
-				inner_call,
-			) {
-				Some(
-					pallet_utility::Call::batch { calls } |
-					pallet_utility::Call::batch_all { calls } |
-					pallet_utility::Call::force_batch { calls },
-				) => calls.len() as u32,
-				_ => 1,
-			};
-			let filter_weight = <T as Config>::WeightInfo::proxy(calls.max(1));
-			let weight = if matches!(proxy_call, pallet_proxy::Call::proxy_announced { .. }) {
-				// The size benchmark uses an unrestricted proxy; also cover call-list filters.
-				<T as Config>::WeightInfo::proxy_announced(inner_call.encoded_size() as u32)
-					.saturating_add(
-						filter_weight.saturating_sub(<T as Config>::WeightInfo::proxy(1)),
-					)
-			} else {
-				filter_weight
-			};
-			return weight.saturating_add(Self::call_weight(inner_call));
-		}
-
-		if let Some(
-			pallet_utility::Call::batch { calls } |
-			pallet_utility::Call::batch_all { calls } |
-			pallet_utility::Call::force_batch { calls },
-		) = <RuntimeCallOf<T> as IsSubType<pallet_utility::Call<T>>>::is_sub_type(call)
-		{
-			let mut weight = <T as Config>::WeightInfo::batch(calls.len() as u32);
-			for call in calls {
-				weight = weight.saturating_add(Self::call_weight(call));
-			}
-			return weight;
-		}
-
-		CallTxValidityWeightsOf::<T>::validate(call).saturating_mul(2)
 	}
 }
 
 type RuntimeCallOf<T> = <T as frame_system::Config>::RuntimeCall;
-type CallTxPoolKeyWeightsOf<T> = <<T as Config>::CallTxPoolKeyProviders as CallTxPoolKeyProvider<
-	RuntimeCallOf<T>,
-	<T as frame_system::Config>::AccountId,
->>::Weights;
-type CallTxValidityWeightsOf<T> =
-	<<T as Config>::CallTxValidityProviders as CallTxValidityProvider<
-		RuntimeCallOf<T>,
-		<T as frame_system::Config>::AccountId,
-	>>::Weights;
-type CallFeeRefundWeightsOf<T> =
-	<<T as Config>::CallFeeRefundProviders as CallFeeRefundProvider<RuntimeCallOf<T>>>::Weights;
-
-impl<T,S> TransactionExtension<RuntimeCallOf<T>> for CheckFeeWrapper<T, S>
+impl<T, S> TransactionExtension<RuntimeCallOf<T>> for CheckFeeWrapper<T, S>
 where
-    T: Config + pallet_transaction_payment::Config + pallet_proxy::Config + pallet_utility::Config + Send + Sync,
-    T: pallet_proxy::Config<RuntimeCall = RuntimeCallOf<T>>,
-    T: pallet_utility::Config<RuntimeCall = RuntimeCallOf<T>>,
-    RuntimeCallOf<T>: CheckIfFeeless<Origin = OriginFor<T>>
-        + Dispatchable<Info = DispatchInfo, PostInfo = PostDispatchInfo>
-        + IsSubType<pallet_proxy::Call<T>>
-        + IsSubType<pallet_utility::Call<T>>,
-    <<T as pallet_transaction_payment::Config>::OnChargeTransaction as OnChargeTransaction<T>>::Balance:
-        EncodeLike<T::Balance> + From<T::Balance> + Into<T::Balance>,
-    S: TransactionExtension<RuntimeCallOf<T>, Pre = pallet_transaction_payment::Pre<T>, Val = pallet_transaction_payment::Val<T>>,
-    <T as pallet_prelude::frame_system::Config>::RuntimeOrigin: pallet_prelude::Debug {
+	T: Config + pallet_transaction_payment::Config + Send + Sync,
+	RuntimeCallOf<T>: CheckIfFeeless<Origin = OriginFor<T>>
+		+ Dispatchable<Info = DispatchInfo, PostInfo = PostDispatchInfo>,
+	<<T as pallet_transaction_payment::Config>::OnChargeTransaction as OnChargeTransaction<T>>::Balance:
+		EncodeLike<T::Balance> + From<T::Balance> + Into<T::Balance>,
+	S: TransactionExtension<RuntimeCallOf<T>, Pre = pallet_transaction_payment::Pre<T>, Val = pallet_transaction_payment::Val<T>>,
+	<T as pallet_prelude::frame_system::Config>::RuntimeOrigin: pallet_prelude::Debug,
+{
 
-    // From the outside this extension should be "invisible", because it just extends the wrapped
-    // extension with an extra check in `pre_dispatch` and `post_dispatch`. Thus, we should forward
-    // the identifier of the wrapped extension to let wallets see this extension as it would only be
-    // the wrapped extension itself.
-    const IDENTIFIER: &'static str = S::IDENTIFIER;
-    type Implicit = S::Implicit;
+	// From the outside this extension should be "invisible", because it just extends the wrapped
+	// extension with an extra check in `pre_dispatch` and `post_dispatch`. Thus, we should forward
+	// the identifier of the wrapped extension to let wallets see this extension as it would only be
+	// the wrapped extension itself.
+	const IDENTIFIER: &'static str = S::IDENTIFIER;
+	type Implicit = S::Implicit;
 
-    fn implicit(&self) -> Result<Self::Implicit, TransactionValidityError> {
-        self.0.implicit()
-    }
+	fn implicit(&self) -> Result<Self::Implicit, TransactionValidityError> {
+		self.0.implicit()
+	}
 
-    fn metadata() -> Vec<traits::TransactionExtensionMetadata> {
-        S::metadata()
-    }
-    type Val = Intermediate<S::Val, DispatchOriginOf<RuntimeCallOf<T>>, Option<TxSponsor<<T as frame_system::Config>::AccountId, T::Balance>>>;
-    type Pre = Intermediate<S::Pre, DispatchOriginOf<RuntimeCallOf<T>>, Option<TxSponsor<<T as frame_system::Config>::AccountId, T::Balance>>>;
+	fn metadata() -> Vec<traits::TransactionExtensionMetadata> {
+		S::metadata()
+	}
+	type Val = Intermediate<S::Val, DispatchOriginOf<RuntimeCallOf<T>>, Option<TxSponsor<<T as frame_system::Config>::AccountId, T::Balance>>>;
+	type Pre = Intermediate<S::Pre, DispatchOriginOf<RuntimeCallOf<T>>, Option<TxSponsor<<T as frame_system::Config>::AccountId, T::Balance>>>;
 
-    fn weight(&self, call: &RuntimeCallOf<T>) -> Weight {
+	fn weight(&self, call: &RuntimeCallOf<T>) -> Weight {
 		self.0.weight(call).saturating_add(Self::fee_control_weight(call))
-    }
+	}
 
-    fn validate(
-        &self,
-        origin: DispatchOriginOf<RuntimeCallOf<T>>,
-        call: &RuntimeCallOf<T>,
-        info: &DispatchInfoOf<RuntimeCallOf<T>>,
-        len: usize,
-        self_implicit: S::Implicit,
-        inherited_implication: &impl Implication,
-        source: TransactionSource,
+	fn validate(
+		&self,
+		origin: DispatchOriginOf<RuntimeCallOf<T>>,
+		call: &RuntimeCallOf<T>,
+		info: &DispatchInfoOf<RuntimeCallOf<T>>,
+		len: usize,
+		self_implicit: S::Implicit,
+		inherited_implication: &impl Implication,
+		source: TransactionSource,
 	) -> ValidateResult<Self::Val, RuntimeCallOf<T>> {
-		let unwrapped_proxy_call = Self::unwrap_proxy(call);
-		let inner_call = unwrapped_proxy_call.unwrap_or(call);
-		let signer = origin.as_signer().cloned();
-		Self::validate_freshness(call, signer.clone())?;
-		// A batch can skip or roll back its children; it must not reserve their standalone tags.
-		let (pool_call, pool_signer) = Self::validated_pool_key_context(call, signer);
-		let general_pool_key = T::CallTxPoolKeyProviders::key_for(pool_call, pool_signer.as_ref());
+		let signer = origin.as_signer();
+		T::CallFilter::ensure_fresh(call, signer)?;
+		let general_pool_key = T::CallFilter::pool_key(call, signer);
 		if call.is_feeless(&origin) {
 			let synthetic_fee =
 				pallet_transaction_payment::Pallet::<T>::compute_fee(len as u32, info, Zero::zero());
@@ -421,20 +154,12 @@ where
 		} else {
 			let mut delegated_origin = origin.clone();
 			let mut tx_sponsor = None;
-			// Runtime refund policies are evaluated on the effective call after proxy unwrapping.
+			// The injected policy owns the transaction shapes eligible for a refund.
 			let refund_fee_on_success =
-				T::CallFeeRefundProviders::refund_fee_on_success(inner_call);
+				T::CallFilter::refund_fee_on_success(call);
 
 			if let Some(signer) = origin.as_signer() {
-				let sponsor_for_outer_call =
-					T::TransactionSponsorProviders::get_transaction_sponsor(signer, call);
-				let sponsor = if let Some(sponsor) = sponsor_for_outer_call {
-					Some(sponsor)
-				} else {
-					unwrapped_proxy_call.and_then(|inner_call| {
-						T::TransactionSponsorProviders::get_transaction_sponsor(signer, inner_call)
-					})
-				};
+				let sponsor = T::CallFilter::sponsor(signer, call);
 
 				if let Some(sponsor) = sponsor {
 					log::debug!("fee sponsor detected: payer={:?}", sponsor.payer);
@@ -486,15 +211,15 @@ where
 		}
 	}
 
-    fn prepare(
-        self,
-        val: Self::Val,
-        origin: &DispatchOriginOf<RuntimeCallOf<T>>,
-        call: &RuntimeCallOf<T>,
-        info: &DispatchInfoOf<RuntimeCallOf<T>>,
-        len: usize,
-    ) -> Result<Self::Pre, TransactionValidityError> {
-		Self::validate_freshness(call, origin.as_signer().cloned())?;
+	fn prepare(
+		self,
+		val: Self::Val,
+		origin: &DispatchOriginOf<RuntimeCallOf<T>>,
+		call: &RuntimeCallOf<T>,
+		info: &DispatchInfoOf<RuntimeCallOf<T>>,
+		len: usize,
+	) -> Result<Self::Pre, TransactionValidityError> {
+		T::CallFilter::ensure_fresh(call, origin.as_signer())?;
 
 		match val {
 			RequiresFee {
@@ -518,13 +243,13 @@ where
 				Ok(Feeless { origin, inner_weight })
 			},
 		}
-    }
+	}
 
-    fn post_dispatch_details(
-        pre: Self::Pre,
-        info: &DispatchInfoOf<RuntimeCallOf<T>>,
-        post_info: &PostDispatchInfoOf<RuntimeCallOf<T>>,
-        len: usize,
+	fn post_dispatch_details(
+		pre: Self::Pre,
+		info: &DispatchInfoOf<RuntimeCallOf<T>>,
+		post_info: &PostDispatchInfoOf<RuntimeCallOf<T>>,
+		len: usize,
 		result: &DispatchResult,
 	) -> Result<Weight, TransactionValidityError> {
 		match pre {

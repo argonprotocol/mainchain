@@ -20,6 +20,63 @@ pub enum SourceChain {
 	Ethereum,
 }
 
+#[derive(
+	Encode,
+	Decode,
+	DecodeWithMemTracking,
+	Copy,
+	Clone,
+	PartialEq,
+	Eq,
+	Debug,
+	TypeInfo,
+	MaxEncodedLen,
+)]
+/// Native assets eligible for transfers and withdrawal notices.
+pub enum AssetKind {
+	/// The Argon balance tracked in microgons.
+	Argon,
+	/// The Argonot balance tracked in micronots.
+	Argonot,
+}
+
+/// Cumulative confirmed gateway transfers for one mainchain wallet. Inbound totals count
+/// ordinary deposits and exclude swap-funded deliveries, regardless of purchase admission.
+#[derive(
+	Encode,
+	Decode,
+	DecodeWithMemTracking,
+	Clone,
+	Default,
+	PartialEq,
+	Eq,
+	Debug,
+	TypeInfo,
+	MaxEncodedLen,
+)]
+pub struct AccountTransferTotals<Balance> {
+	/// ARGON received, in microgons.
+	pub microgons_in: Balance,
+	/// ARGON principal sent, in microgons, excluding authority tips.
+	pub microgons_out: Balance,
+	/// Number of inbound ARGON transfers included in the total.
+	#[codec(compact)]
+	pub argon_transfers_in_count: u32,
+	/// Number of confirmed outgoing ARGON transfers.
+	#[codec(compact)]
+	pub argon_transfers_out_count: u32,
+	/// ARGONOT received, in micronots.
+	pub micronots_in: Balance,
+	/// ARGONOT principal sent, in micronots, excluding authority tips.
+	pub micronots_out: Balance,
+	/// Number of inbound ARGONOT transfers included in the total.
+	#[codec(compact)]
+	pub argonot_transfers_in_count: u32,
+	/// Number of confirmed outgoing ARGONOT transfers.
+	#[codec(compact)]
+	pub argonot_transfers_out_count: u32,
+}
+
 /// Monotonic position of one proven gateway activity for a source chain.
 pub type GatewayActivityNonce = u64;
 /// Highest council approval queue nonce the gateway has already absorbed into source-chain

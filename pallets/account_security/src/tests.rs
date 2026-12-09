@@ -1,9 +1,10 @@
 use crate::{
-	mock::{System, *},
+	mock::{AccountId, System, *},
 	*,
 };
-use argon_primitives::{AccountSecurityProvider, Signature};
+use argon_primitives::{OperationalRegistrationHook, Signature};
 use frame_support::{assert_noop, assert_ok};
+use pallet_multisig::{Call as MultisigCall, Config as MultisigConfig};
 use sp_runtime::DispatchError;
 
 type SecurityError = Error<Test>;
@@ -1183,6 +1184,7 @@ fn a_p256_approval_accepts_and_executes_without_a_funded_signer() {
 			quorum: configuration.quorum,
 			recovery_account: configuration.recovery_account,
 			recovery_delay: configuration.recovery_delay,
+			fee_wallets: Default::default(),
 			authorization: authorization(&signer),
 			approvals: Default::default(),
 		}
@@ -1426,5 +1428,195 @@ fn p256_ml_dsa_and_slh_dsa_authorize_one_exit_signer_together() {
 		assert_ok!(Executive::apply_extrinsic(signed(1, execute)).unwrap());
 		assert_eq!(NextNonce::<Test>::get(account(1)), 2);
 		assert_eq!(Balances::free_balance(account(4)), before + ARGON);
+	});
+}
+
+#[test]
+fn enrollment_does_not_claim_unsigned_fee_wallets() {
+	externalities().execute_with(|| {
+		register_proxy(account(1), account(7), ProxyType::Mining, 0);
+		enroll(1, 2, 3);
+		assert_eq!(AccountSecurity::default_account(&account(7)), account(7));
+		assert_eq!(AccountSecurity::linked_accounts(&account(1)), vec![account(1)]);
+	});
+}
+
+#[test]
+fn enrollment_accepts_only_consented_wallets_and_keeps_policy_keys_independent() {
+	externalities().execute_with(|| {
+		register_proxy(account(1), account(7), ProxyType::Mining, 0);
+		let mut register = registration_call(1, enrollment(2, 3));
+		let RuntimeCall::AccountSecurity(Call::register { fee_wallets, .. }) = &mut register else {
+			unreachable!()
+		};
+		fee_wallets.try_push(account(7)).unwrap();
+		assert_noop!(
+			sign_call(register.clone(), &[2, 3]).dispatch(RuntimeOrigin::signed(account(1))),
+			SecurityError::ApprovalRequired
+		);
+		assert!(!ManagedWalletOwnerByAccount::<Test>::contains_key(account(7)));
+		assert_ok!(sign_call(register, &[2, 3, 7]).dispatch(RuntimeOrigin::signed(account(1))));
+		assert_eq!(AccountSecurity::default_account(&account(7)), account(1));
+		assert_eq!(AccountSecurity::linked_accounts(&account(7)), vec![account(1), account(7)]);
+	});
+	externalities().execute_with(|| {
+		register_proxy(account(1), account(2), ProxyType::Mining, 0);
+		let mut register = registration_call(1, enrollment(2, 3));
+		let RuntimeCall::AccountSecurity(Call::register { fee_wallets, .. }) = &mut register else {
+			unreachable!()
+		};
+		fee_wallets.try_push(account(2)).unwrap();
+		assert_noop!(
+			sign_call(register, &[2, 3]).dispatch(RuntimeOrigin::signed(account(1))),
+			SecurityError::KeysNotIndependent
+		);
+		assert!(!ManagedWalletOwnerByAccount::<Test>::contains_key(account(2)));
+	});
+}
+
+#[test]
+fn fee_wallet_consent_works_without_security_and_cannot_be_replayed_or_substituted() {
+	externalities().execute_with(|| {
+		register_proxy(account(1), account(7), ProxyType::Mining, 0);
+		register_proxy(account(6), account(7), ProxyType::Mining, 0);
+		let call = sign_call(link_fee_wallets_call(1, &[7]), &[7]);
+		assert_noop!(
+			call.clone().dispatch(RuntimeOrigin::signed(account(6))),
+			SecurityError::ApprovalRequired
+		);
+		let mut substituted = call.clone();
+		let RuntimeCall::AccountSecurity(Call::link_fee_wallets {
+			account: owner,
+			authorization,
+			..
+		}) = &mut substituted
+		else {
+			unreachable!()
+		};
+		*owner = account(6);
+		authorization.group = account(6);
+		assert_noop!(
+			substituted.dispatch(RuntimeOrigin::signed(account(6))),
+			SecurityError::InvalidSignature
+		);
+		assert_ok!(call.clone().dispatch(RuntimeOrigin::signed(account(1))));
+		assert!(!Registrations::<Test>::contains_key(account(1)));
+		assert_eq!(NextNonce::<Test>::get(account(1)), 1);
+		assert_noop!(call.dispatch(RuntimeOrigin::signed(account(1))), SecurityError::InvalidNonce);
+		assert_noop!(
+			sign_call(link_fee_wallets_call(6, &[7]), &[7])
+				.dispatch(RuntimeOrigin::signed(account(6))),
+			SecurityError::ManagedWalletAlreadyLinked
+		);
+		enroll(1, 2, 3);
+		assert_eq!(NextNonce::<Test>::get(account(1)), 2);
+	});
+}
+
+#[test]
+fn linking_requires_current_roles_and_protected_owner_approval() {
+	externalities().execute_with(|| {
+		assert_noop!(
+			sign_call(link_fee_wallets_call(1, &[7]), &[7])
+				.dispatch(RuntimeOrigin::signed(account(1))),
+			SecurityError::NotFeeWallet
+		);
+		register_proxy(account(1), account(7), ProxyType::Mining, 0);
+		enroll(1, 2, 3);
+		assert_noop!(
+			sign_call(link_fee_wallets_call(1, &[7]), &[7])
+				.dispatch(RuntimeOrigin::signed(account(1))),
+			SecurityError::ApprovalRequired
+		);
+		assert_noop!(
+			sign_call(link_fee_wallets_call(1, &[7]), &[2])
+				.dispatch(RuntimeOrigin::signed(account(1))),
+			SecurityError::ApprovalRequired
+		);
+		assert_ok!(sign_call(link_fee_wallets_call(1, &[7]), &[2, 7])
+			.dispatch(RuntimeOrigin::signed(account(1))));
+		assert_eq!(AccountSecurity::default_account(&account(7)), account(1));
+	});
+}
+
+#[test]
+fn primary_linking_does_not_adopt_unsigned_fee_roles() {
+	externalities().execute_with(|| {
+		enroll(1, 2, 3);
+		register_proxy(account(6), account(7), ProxyType::Mining, 0);
+		assert_ok!(<AccountSecurity as OperationalRegistrationHook<AccountId>>::on_operational_registration(&account(6), &[account(1), account(6)]));
+		assert!(!ManagedWalletOwnerByAccount::<Test>::contains_key(account(7)));
+	});
+}
+
+#[test]
+fn unsigned_child_roles_do_not_make_a_fee_wallet_own_another_group() {
+	externalities().execute_with(|| {
+		register_proxy(account(1), account(7), ProxyType::Mining, 0);
+		register_proxy(account(7), account(8), ProxyType::Mining, 0);
+		assert_ok!(sign_call(link_fee_wallets_call(1, &[7]), &[7])
+			.dispatch(RuntimeOrigin::signed(account(1))));
+		assert_eq!(AccountSecurity::default_account(&account(7)), account(1));
+		assert_eq!(AccountSecurity::default_account(&account(8)), account(8));
+	});
+	externalities().execute_with(|| {
+		register_proxy(account(1), account(7), ProxyType::Mining, 0);
+		register_proxy(account(7), account(8), ProxyType::Mining, 0);
+		assert_ok!(sign_call(link_fee_wallets_call(7, &[8]), &[8])
+			.dispatch(RuntimeOrigin::signed(account(7))));
+		assert_noop!(
+			sign_call(link_fee_wallets_call(1, &[7]), &[7])
+				.dispatch(RuntimeOrigin::signed(account(1))),
+			SecurityError::ManagedWalletAlreadyLinked
+		);
+		assert_eq!(AccountSecurity::default_account(&account(8)), account(7));
+	});
+}
+
+#[test]
+fn call_count_limit_is_shared_across_batch_branches() {
+	externalities().execute_with(|| {
+		let remark = RuntimeCall::System(frame_system::Call::remark { remark: vec![] });
+		let batch = RuntimeCall::Utility(pallet_utility::Call::batch {
+			calls: vec![
+				RuntimeCall::Utility(pallet_utility::Call::batch {
+					calls: vec![remark.clone(); 62],
+				}),
+				RuntimeCall::Utility(pallet_utility::Call::batch {
+					calls: vec![remark.clone(); 63],
+				}),
+			],
+		});
+		// Three wrappers and 125 leaves fill the configured 128-call budget.
+		assert_ok!(AccountSecurity::ensure_authorized(&account(1), &batch));
+
+		let RuntimeCall::Utility(pallet_utility::Call::batch { mut calls }) = batch else {
+			unreachable!()
+		};
+		calls.push(remark);
+		let oversized = RuntimeCall::Utility(pallet_utility::Call::batch { calls });
+		assert_eq!(
+			Executive::apply_extrinsic(signed(1, oversized)),
+			Err(SecurityError::CallLimitExceeded.into()),
+		);
+		assert_eq!(System::account_nonce(account(1)), 0);
+	});
+}
+
+#[test]
+fn call_depth_limit_rejects_before_native_dispatch() {
+	externalities().execute_with(|| {
+		let mut call = RuntimeCall::System(frame_system::Call::remark { remark: vec![] });
+		for _ in 0..16 {
+			call = RuntimeCall::Utility(pallet_utility::Call::batch { calls: vec![call] });
+		}
+		assert_ok!(AccountSecurity::ensure_authorized(&account(1), &call));
+
+		let too_deep = RuntimeCall::Utility(pallet_utility::Call::batch { calls: vec![call] });
+		assert_eq!(
+			Executive::apply_extrinsic(signed(1, too_deep)),
+			Err(SecurityError::CallLimitExceeded.into()),
+		);
+		assert_eq!(System::account_nonce(account(1)), 0);
 	});
 }

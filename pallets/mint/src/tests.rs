@@ -13,7 +13,6 @@ use argon_primitives::{
 };
 use frame_support::traits::fungible::Unbalanced;
 use pallet_prelude::*;
-use pallet_treasury_positions::{CollectTotals, MiningMintIndex, PositionsByAccount};
 
 fn mining_issuance() -> Balance {
 	Balances::total_issuance().saturating_sub(MintedBitcoinMicrogons::<Test>::get())
@@ -206,14 +205,14 @@ fn it_calculates_per_miner_mint() {
 }
 
 #[test]
-fn expansion_mints_are_backed_before_collection() {
+fn completed_frame_funding_updates_mining_issuance_and_cohort_history() {
 	set_cpi(-1.0);
 
 	MinerRewardsAccounts::set(vec![(1, 1)]);
 
 	new_test_ext().execute_with(|| {
 		System::set_block_number(1);
-		assert_ok!(TreasuryPositions::prepare_collect());
+		assert_ok!(MockPositions::prepare_collect());
 		Balances::set_total_issuance(25_000);
 		ArgonCirculation::set(25_000);
 
@@ -237,9 +236,12 @@ fn expansion_mints_are_backed_before_collection() {
 		assert_eq!(MiningMintPerCohort::<Test>::get().get(&1), Some(&mint_amount));
 		assert_eq!(Balances::total_issuance(), 25_000 + mint_amount);
 		assert_eq!(Balances::free_balance(1), 0);
-		assert_ok!(TreasuryPositions::collect(RuntimeOrigin::signed(1)));
-		assert_eq!(Balances::free_balance(1), mint_amount);
-		assert_eq!(Balances::total_issuance(), 25_000 + mint_amount);
+		assert_eq!(MiningAllocations::get(), vec![(1, mint_amount, 1)]);
+		assert_eq!(
+			Balances::balance(&MiningFundingAccount::get()),
+			ExistentialDeposit::get() + mint_amount
+		);
+
 		assert_eq!(BlockMintAction::<Test>::get().1.argon_minted, mint_amount);
 	});
 }
@@ -261,11 +263,7 @@ fn small_mining_rewards_accrue_while_failed_bitcoin_mints_remain_pending() {
 		Mint::on_finalize(1);
 		assert_eq!(MiningMintPerCohort::<Test>::get().get(&1), Some(&amount));
 		assert_eq!(Balances::free_balance(1), 0);
-		assert_noop!(
-			TreasuryPositions::collect(RuntimeOrigin::signed(1)),
-			TokenError::BelowMinimum
-		);
-		assert_eq!(MiningMintIndex::<Test>::get().microgons_per_seat, amount);
+		assert_eq!(MiningAllocations::get(), vec![(1, amount, 1)]);
 
 		System::reset_events();
 		assert_ok!(Mint::request_mint(&1, 10, 9, 1));
@@ -301,7 +299,7 @@ fn it_cleans_old_cohorts() {
 			}
 		});
 		System::set_block_number(1);
-		assert_ok!(TreasuryPositions::prepare_collect());
+		assert_ok!(MockPositions::prepare_collect());
 		Balances::set_total_issuance(60_000);
 		ArgonCirculation::set(60_000);
 
@@ -559,19 +557,17 @@ fn it_pays_bitcoin_mints() {
 		assert_eq!(Balances::total_issuance(), amount + 6_200_050);
 
 		ArgonCirculation::set(100);
-		assert_ok!(TreasuryPositions::prepare_collect());
+		assert_ok!(MockPositions::prepare_collect());
 		set_issuance_sources(amount, MintedBitcoinMicrogons::<Test>::get());
 		IsNewFrameStart::set(Some(2));
 		CurrentFrameId::set(2);
 		MinerRewardsAccounts::set(vec![(10, 1)]);
-		assert_ok!(TreasuryPositions::mining_seats_changed(&10, 0, 1, 0, 0));
 		BlockMintAction::<Test>::kill();
 		Mint::on_finalize(3);
 		let miner_amount = 10;
 		assert_eq!(mining_issuance(), amount + miner_amount);
 		assert_eq!(Balances::free_balance(10), 0);
-		assert_ok!(TreasuryPositions::collect(RuntimeOrigin::signed(10)));
-		assert_eq!(Balances::free_balance(10), miner_amount);
+		assert_eq!(MiningAllocations::get().last(), Some(&(1, miner_amount, 1)));
 		assert_eq!(BlockMintAction::<Test>::get().1.argon_minted, miner_amount);
 		assert_eq!(BlockMintAction::<Test>::get().1.bitcoin_minted, 0);
 
@@ -846,85 +842,55 @@ fn it_ignores_zero_amount_pending_mints() {
 }
 
 #[test]
-fn frame_mint_settles_retiring_seats_before_new_seats_and_runs_once() {
+fn frame_mint_runs_once_and_still_advances_when_the_allocation_is_zero() {
 	set_cpi(-1.0);
 	ArgonCirculation::set(20);
 	MinerRewardsAccounts::set(vec![(1, 1), (1, 1)]);
 	new_test_ext().execute_with(|| {
 		System::set_block_number(1);
 		IsNewFrameStart::set(Some(2));
-		RetiredMiningAccounts::set(vec![1]);
-		ActivatedMiningAccounts::set(vec![2]);
 		Mint::on_finalize(1);
-		let owner = PositionsByAccount::<Test>::get(1).unwrap();
-		assert_eq!(owner.mining_seats, 1);
-		assert_eq!(owner.mining_cost_basis_microgons, 100);
-		assert_eq!(owner.collect_accrued.mining_mints, 20);
-		assert_eq!(PositionsByAccount::<Test>::get(2).unwrap().mining_mint_checkpoint, 10);
 		let issuance = Balances::total_issuance();
+		let events = System::events().len();
 		Mint::on_finalize(1);
 		assert_eq!(Balances::total_issuance(), issuance);
-		assert_eq!(PositionsByAccount::<Test>::get(2).unwrap().mining_seats, 1);
-		assert_eq!(TreasuryPositions::mining_cost_basis(&2), 100);
-
-		IsNewFrameStart::set(Some(3));
-		MinerRewardsAccounts::set(vec![(1, 1), (2, 2)]);
-		RetiredMiningAccounts::set(vec![]);
-		ActivatedMiningAccounts::set(vec![]);
-		Mint::on_finalize(2);
-		assert_ok!(TreasuryPositions::collect(RuntimeOrigin::signed(1)));
-		assert_ok!(TreasuryPositions::collect(RuntimeOrigin::signed(2)));
-		assert_eq!(Balances::balance(&1), 30);
-		assert_eq!(Balances::balance(&2), 10);
+		assert_eq!(System::events().len(), events);
+		assert_eq!(MiningAllocations::get(), vec![(1, 10, 2)]);
+		assert_eq!(MiningMintPerCohort::<Test>::get().get(&1), Some(&20));
 
 		set_cpi(0.0);
-		IsNewFrameStart::set(Some(4));
-		RetiredMiningAccounts::set(vec![1]);
-		ActivatedMiningAccounts::set(vec![3]);
-		let issuance = Balances::total_issuance();
-		Mint::on_finalize(3);
+		IsNewFrameStart::set(Some(3));
+		Mint::on_finalize(2);
+		assert_eq!(MiningAllocations::get(), vec![(1, 10, 2), (2, 0, 2)]);
 		assert_eq!(Balances::total_issuance(), issuance);
-		assert_eq!(MiningMintIndex::<Test>::get().last_processed_frame, Some(3));
-		assert_eq!(PositionsByAccount::<Test>::get(1).unwrap().mining_seats, 0);
-		assert_eq!(TreasuryPositions::mining_cost_basis(&1), 0);
-		assert_eq!(TreasuryPositions::mining_cost_basis(&3), 100);
-		assert_eq!(PositionsByAccount::<Test>::get(3).unwrap().mining_seats, 1);
+		assert_eq!(MiningMintPerCohort::<Test>::get().get(&1), Some(&20));
 	});
 }
 
 #[test]
-fn failed_mining_funding_does_not_block_finalization_or_reward_replacement_seats() {
+fn failed_frame_funding_keeps_mint_totals_unchanged_and_the_next_frame_can_succeed() {
 	set_cpi(-1.0);
 	ArgonCirculation::set(20);
 	MinerRewardsAccounts::set(vec![(1, 1)]);
 	new_test_ext().execute_with(|| {
 		System::set_block_number(1);
-		assert_ok!(TreasuryPositions::prepare_collect());
-		Balances::mint_into(&99, u128::MAX - Balances::total_issuance()).unwrap();
 		IsNewFrameStart::set(Some(2));
-		RetiredMiningAccounts::set(vec![1]);
-		ActivatedMiningAccounts::set(vec![2]);
-
+		RejectMiningFunding::set(true);
+		let issuance = Balances::total_issuance();
 		Mint::on_finalize(1);
-		let index = MiningMintIndex::<Test>::get();
-		assert_eq!(index.last_processed_frame, Some(1));
-		assert_eq!(index.microgons_per_seat, 0);
-		assert_eq!(CollectTotals::<Test>::get().funded.mining_mints, 0);
-		assert_eq!(PositionsByAccount::<Test>::get(1).unwrap().mining_seats, 0);
-		assert_eq!(PositionsByAccount::<Test>::get(2).unwrap().mining_seats, 1);
+		Mint::on_finalize(1);
+		assert_eq!(MiningAllocations::get(), vec![(1, 20, 1)]);
+		assert_eq!(Balances::total_issuance(), issuance);
 		assert!(MiningMintPerCohort::<Test>::get().is_empty());
-		Mint::on_finalize(1);
-		assert_eq!(PositionsByAccount::<Test>::get(2).unwrap().mining_seats, 1);
+		assert_eq!(BlockMintAction::<Test>::get().1.argon_minted, 0);
 
-		Balances::burn_from(&99, 100, Preservation::Expendable, Precision::Exact, Fortitude::Force)
-			.unwrap();
+		RejectMiningFunding::set(false);
 		IsNewFrameStart::set(Some(3));
 		MinerRewardsAccounts::set(vec![(2, 2)]);
-		RetiredMiningAccounts::set(vec![]);
-		ActivatedMiningAccounts::set(vec![]);
 		Mint::on_finalize(2);
-		assert_ok!(TreasuryPositions::collect(RuntimeOrigin::signed(2)));
-		assert_eq!(Balances::balance(&2), 20);
-		assert_eq!(Balances::balance(&1), 0);
+		assert_eq!(MiningAllocations::get(), vec![(1, 20, 1), (2, 20, 1)]);
+		assert_eq!(MiningMintPerCohort::<Test>::get().get(&2), Some(&20));
+		assert!(!MiningMintPerCohort::<Test>::get().contains_key(&1));
+		assert_eq!(BlockMintAction::<Test>::get().1.argon_minted, 20);
 	});
 }

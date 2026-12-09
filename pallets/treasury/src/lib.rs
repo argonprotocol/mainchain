@@ -2499,6 +2499,47 @@ pub mod pallet {
 		type Balance = T::Balance;
 		type Weights = weights::ProviderWeightAdapter<T>;
 
+		fn return_withheld_rewards(amounts: &CollectAmounts<T::Balance>) -> DispatchResult {
+			ensure!(amounts.mining_micronots.is_zero(), DispatchError::Unavailable);
+			ensure!(amounts.mining_earnings.is_zero(), DispatchError::Unavailable);
+			ensure!(amounts.mining_mints.is_zero(), DispatchError::Unavailable);
+
+			let liquidity_buys = amounts
+				.stabilizer_buy_earnings
+				.checked_add(&amounts.liquid_repayment_earnings)
+				.and_then(|total| total.checked_add(&amounts.vault_earnings))
+				.ok_or(ArithmeticError::Overflow)?;
+			let mut reserves = RewardReserves::<T>::get();
+			let mut total = T::Balance::zero();
+			for (amount, reserve) in [
+				(amounts.bond_earnings, &mut reserves.argon_bonds),
+				(amounts.stake_earnings, &mut reserves.argonot_stakes),
+				(amounts.bitcoin_earnings, &mut reserves.bitcoin_liquids),
+				(amounts.stabilizer_pool_earnings, &mut reserves.stabilizer_pools),
+				(liquidity_buys, &mut reserves.liquidity_buys),
+			] {
+				*reserve = reserve.checked_add(&amount).ok_or(ArithmeticError::Overflow)?;
+				total = total.checked_add(&amount).ok_or(ArithmeticError::Overflow)?;
+			}
+			if total.is_zero() {
+				return Ok(())
+			}
+
+			let custody =
+				T::PositionProvider::collect_account().ok_or(DispatchError::Unavailable)?;
+			let burned = T::Currency::burn_from(
+				&custody,
+				total,
+				Preservation::Preserve,
+				Precision::Exact,
+				Fortitude::Force,
+			)?;
+			T::BurnEventHandler::on_argon_burn(&burned);
+			RewardReserves::<T>::put(&reserves);
+			Self::deposit_event(Event::RewardReservesUpdated { reserves });
+			Ok(())
+		}
+
 		fn available_budget() -> T::Balance {
 			RewardReserves::<T>::get().liquidity_buys
 		}

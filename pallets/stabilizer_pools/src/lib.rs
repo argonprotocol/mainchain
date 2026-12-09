@@ -1416,6 +1416,38 @@ pub mod pallet {
 	impl<T: Config> EarningsSettlementProvider<T::AccountId> for Pallet<T> {
 		type Weights = weights::PositionProviderWeights<T>;
 
+		fn uncollected_earnings(account: &T::AccountId) -> Result<Balance, DispatchError> {
+			let current_frame = T::MiningFrameTransitionProvider::get_current_frame_id();
+			let mut total: Balance = 0;
+			for position in PositionIdsByAccount::<T>::get(account) {
+				let checkpoint = PositionCheckpoints::<T>::get(
+					position.position_manager,
+					position.uniswap_nft_id,
+				)
+				.ok_or(Error::<T>::PositionNotEnrolled)?;
+				ensure!(&checkpoint.beneficiary == account, Error::<T>::NotBeneficiary);
+
+				let continuation = PositionContinuations::<T>::get(position);
+				let enrollment = match StabilizerPoolRegistrations::<T>::get(position) {
+					Some(StabilizerPoolRegistration::Enrolled(enrollment)) => enrollment,
+					_ => match &continuation.reported_enrollment {
+						Some(report) => report.enrollment,
+						None => continue,
+					},
+				};
+				let (_, claims) = Self::calculate_position_earnings(
+					&checkpoint,
+					&enrollment,
+					&continuation,
+					current_frame,
+				)?;
+				for claim in claims {
+					total = total.checked_add(claim.amount).ok_or(ArithmeticError::Overflow)?;
+				}
+			}
+			Ok(total)
+		}
+
 		fn settle_account(account: &T::AccountId) -> DispatchResult {
 			for position in PositionIdsByAccount::<T>::get(account) {
 				let checkpoint = PositionCheckpoints::<T>::get(

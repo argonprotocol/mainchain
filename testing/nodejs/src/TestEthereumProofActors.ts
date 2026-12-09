@@ -276,6 +276,12 @@ export class EthereumProofE2eHarness {
       }
     }
 
+    // Period zero can retain an update proving the empty genesis checkpoint, rather than a
+    // finalized beacon header. Start where full finality proofs are available for catch-up.
+    await waitForFinalizedBeaconExecutionAtOrAbove(this.ethereum, 0n, {
+      minimumFinalizedSlot: MINIMAL_BOOTSTRAP_FINALIZED_SLOT,
+    });
+
     calls.push(
       await getEthereumBeaconSyncBootstrapTx(this.mainchainClient, this.endpoints.beaconApiUrl, {
         executionRpcUrl: this.endpoints.executionRpcUrl,
@@ -296,8 +302,9 @@ export class EthereumProofE2eHarness {
     return this.forceSetBalance(burnAccount, amount);
   }
 
+  // Failed proof attempts pay fees; successful proofs also need the fee available upfront.
   async fundProofRelayer(
-    amount = this.mainchainClient.consts.balances.existentialDeposit.toBigInt() + 1_000_000n,
+    amount = this.mainchainClient.consts.balances.existentialDeposit.toBigInt() + 1_000_000_000n,
   ) {
     return this.submit(
       this.mainchainClient.tx.balances.transferAllowDeath(this.proofRelayer.address, amount),

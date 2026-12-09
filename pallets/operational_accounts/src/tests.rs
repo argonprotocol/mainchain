@@ -1,12 +1,13 @@
 use crate::{
-	AccessCodeReadyAccounts, Error, IsOperationalAccountInviteOnly, OpaqueEncryptionPubkey,
-	OperationalAccount, OperationalAccountBySubAccount, OperationalAccountName,
-	OperationalAccounts, OperationalProgressPatch, Registration, UpstreamAccessProof,
-	MINING_ACCOUNT_PROOF_MESSAGE_KEY, UPSTREAM_ACCESS_PROOF_MESSAGE_KEY,
+	AccessCodeReadyAccounts, ActivationRewardByAccount, Error, IsOperationalAccountInviteOnly,
+	OpaqueEncryptionPubkey, OperationalAccount, OperationalAccountBySubAccount,
+	OperationalAccountName, OperationalAccounts, OperationalProgressPatch, Registration,
+	UpstreamAccessProof, MINING_ACCOUNT_PROOF_MESSAGE_KEY, UPSTREAM_ACCESS_PROOF_MESSAGE_KEY,
 	VAULT_ACCOUNT_PROOF_MESSAGE_KEY,
 };
 use argon_primitives::{
-	OnNewSlot, OperationalAccountProvider, OperationalAccountsHook, Signature, MICROGONS_PER_ARGON,
+	AccountCommitmentsProvider, OnNewSlot, OperationalAccountProvider, OperationalAccountsHook,
+	Signature, MICROGONS_PER_ARGON,
 };
 use frame_support::{assert_noop, assert_ok};
 use pallet_prelude::*;
@@ -22,7 +23,7 @@ use crate::mock::{
 	MinimumBitcoin, MinimumBonds, MinimumUniswapTransfer, MiningSeatsPerAccessCode,
 	OperationalAccounts as OperationalAccountsPallet, OperationalCertificationReward,
 	OperationalCertificationsPerBonusReward, OperationalMinimumUniswapTransfer,
-	OperationalMinimumVaultSecuritization, RuntimeOrigin, Test, TestAccountId,
+	OperationalMinimumVaultSecuritization, ReferralRewards, RuntimeOrigin, Test, TestAccountId,
 };
 
 #[test]
@@ -423,6 +424,10 @@ fn test_register_allows_vault_and_mining_account_to_alias() {
 		let account = OperationalAccounts::<Test>::get(&account_set.owner).expect("account");
 		assert_eq!(account.vault_account, account_set.vault);
 		assert_eq!(account.mining_account, account_set.vault);
+
+		let mut wallets = vec![account_set.owner, account_set.vault.clone()];
+		wallets.sort_unstable();
+		assert_eq!(OperationalAccountsPallet::linked_accounts(&account_set.vault), wallets);
 	});
 }
 
@@ -1199,6 +1204,111 @@ fn test_activation_skips_only_upstream_rewards_when_minimums_are_not_met() {
 			assert_eq!(account.rewards_collected_amount, MICROGONS_PER_ARGON);
 		});
 	}
+}
+
+#[test]
+fn claims_pay_the_original_activation_grant_before_referrals_and_bonuses() {
+	new_test_ext().execute_with(|| {
+		let argon = MICROGONS_PER_ARGON;
+		assert_ok!(OperationalAccountsPallet::set_reward_config(
+			RuntimeOrigin::root(),
+			6 * argon,
+			10 * argon,
+		));
+		let upstream = make_account_set(101, 102, 103);
+		register_account(&upstream, None);
+		satisfy_and_activate(&upstream);
+		ClaimableTreasuryBalance::set(40 * argon);
+		assert_ok!(OperationalAccountsPallet::claim_rewards(
+			RuntimeOrigin::signed(upstream.owner.clone()),
+			2 * argon,
+		));
+		assert!(ReferralRewards::get().is_empty());
+
+		assert_ok!(OperationalAccountsPallet::set_reward_config(
+			RuntimeOrigin::root(),
+			4 * argon,
+			10 * argon,
+		));
+		for index in 0..5 {
+			let seed = 151 + index * 3;
+			let downstream = make_account_set(seed, seed + 1, seed + 2);
+			let proof = make_access_proof(&upstream.owner, 101, &downstream.owner);
+			register_account(&downstream, Some(proof));
+			satisfy_and_activate(&downstream);
+			if index == 0 {
+				assert_ok!(OperationalAccountsPallet::claim_rewards(
+					RuntimeOrigin::signed(downstream.mining),
+					4 * argon,
+				));
+				assert!(ReferralRewards::get().is_empty());
+			}
+		}
+
+		// Four ARGON of the original six-ARGON grant are still unpaid.
+		assert_eq!(
+			OperationalAccountsPallet::unclaimed_activation_grant(&upstream.vault),
+			4 * argon
+		);
+		assert_eq!(
+			OperationalAccountsPallet::non_wallet_balances(&[
+				upstream.owner.clone(),
+				upstream.vault.clone(),
+				upstream.mining.clone(),
+			])
+			.unwrap()
+			.microgons,
+			4 * argon
+		);
+		assert_ok!(OperationalAccountsPallet::claim_rewards(
+			RuntimeOrigin::signed(upstream.mining.clone()),
+			10 * argon,
+		));
+		assert_eq!(ReferralRewards::get(), vec![(upstream.mining.clone(), 6 * argon)]);
+		assert_eq!(OperationalAccountsPallet::unclaimed_activation_grant(&upstream.owner), 0);
+		assert_eq!(
+			OperationalAccountsPallet::non_wallet_balances(&[upstream.owner.clone()])
+				.unwrap()
+				.microgons,
+			0
+		);
+
+		// Five referrals and the milestone earned 30 ARGON in total.
+		assert_ok!(OperationalAccountsPallet::claim_rewards(
+			RuntimeOrigin::signed(upstream.vault.clone()),
+			24 * argon,
+		));
+		assert_eq!(
+			ReferralRewards::get(),
+			vec![(upstream.mining, 6 * argon), (upstream.vault, 24 * argon)]
+		);
+	});
+}
+
+#[test]
+fn historical_grants_use_the_network_amount_after_the_reward_rate_changes() {
+	new_test_ext().execute_with(|| {
+		let upstream = make_account_set(101, 102, 103);
+		register_account(&upstream, None);
+		satisfy_and_activate(&upstream);
+		assert!(!ActivationRewardByAccount::<Test>::contains_key(&upstream.owner));
+
+		let argon = MICROGONS_PER_ARGON;
+		assert_ok!(OperationalAccountsPallet::set_reward_config(RuntimeOrigin::root(), argon, 0));
+		let downstream = make_account_set(151, 152, 153);
+		let proof = make_access_proof(&upstream.owner, 101, &downstream.owner);
+		register_account(&downstream, Some(proof));
+		satisfy_and_activate(&downstream);
+		ClaimableTreasuryBalance::set(argon);
+		assert_ok!(OperationalAccountsPallet::claim_rewards(
+			RuntimeOrigin::signed(upstream.mining.clone()),
+			argon
+		));
+		assert_eq!(
+			ReferralRewards::get(),
+			vec![(upstream.mining, argon - OperationalCertificationReward::get())]
+		);
+	});
 }
 
 #[test]

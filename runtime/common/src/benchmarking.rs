@@ -1,7 +1,9 @@
 //! Benchmark-only runtime stubs and helpers.
 
+use alloc::{vec, vec::Vec};
 use core::{hint::black_box, marker::PhantomData};
 use polkadot_sdk::{
+	frame_benchmarking::account,
 	sp_core::{H160, H256},
 	sp_runtime::{
 		traits::{AtLeast32BitUnsigned, Get, SaturatedConversion},
@@ -28,12 +30,13 @@ use argon_primitives::{
 		CosignerGuarantee, LostBitcoinCompensation, RegistrationVaultData,
 		ReserveSecuritizationRequest, VaultError,
 	},
-	Balance, BitcoinFissionLockError, BitcoinFissionLockProvider, BitcoinFissionMinting,
-	BitcoinFissionsProvider, EthereumVerifyProvider, MiningSlotProvider, Moment,
+	AccountSecurityProvider, AccountTransferTotals, Balance, BitcoinFissionLockError,
+	BitcoinFissionLockProvider, BitcoinFissionMinting, BitcoinFissionsProvider,
+	CrosschainTransferProvider, EthereumVerifyProvider, MiningSlotProvider, Moment,
 	OperationalAccountProvider, RValueHighWaterMark, StabilizerPoolPriceSource,
-	StabilizerPoolPriceSourceProvider, TreasuryPoolProvider, UniswapPoolIdentity,
-	UniswapTransferProvider, VaultId,
+	StabilizerPoolPriceSourceProvider, TreasuryPoolProvider, UniswapPoolIdentity, VaultId,
 };
+use pallet_account_security::AccountCallFilter;
 use pallet_bitcoin_locks::BitcoinVerifier;
 pub use pallet_prelude::benchmarking::{
 	benchmark_operational_accounts_provider_state, benchmark_operational_rewards_provider_state,
@@ -413,6 +416,10 @@ impl<AccountId> MiningSlotProvider<AccountId>
 {
 	type Weights = ();
 
+	fn has_outstanding_bids(_: &[AccountId]) -> bool {
+		false
+	}
+
 	fn has_active_rewards_account_seat(_account_id: &AccountId) -> bool {
 		let mut state = benchmark_operational_accounts_provider_state();
 		state.call_counters.has_active_rewards_account_seat =
@@ -464,6 +471,35 @@ where
 		let result = state.is_eligible;
 		set_benchmark_operational_accounts_provider_state(state);
 		result
+	}
+}
+
+pub struct BenchmarkAccountSecurityProvider<T>(PhantomData<T>);
+
+impl<T: pallet_account_security::Config> AccountSecurityProvider<T::AccountId>
+	for BenchmarkAccountSecurityProvider<T>
+{
+	type Weights = ();
+
+	fn max_linked_accounts() -> u32 {
+		T::CallFilter::max_primary_accounts().saturating_mul(1 + T::CallFilter::max_fee_accounts())
+	}
+
+	fn default_account(account: &T::AccountId) -> T::AccountId {
+		account.clone()
+	}
+	fn register_account_group(_: &T::AccountId) -> DispatchResult {
+		Ok(())
+	}
+	fn update_account_group(_: &T::AccountId, _: &[T::AccountId]) -> DispatchResult {
+		Ok(())
+	}
+
+	fn linked_accounts(default_account: &T::AccountId) -> Vec<T::AccountId> {
+		let mut wallets = vec![default_account.clone()];
+		wallets
+			.extend((1..Self::max_linked_accounts()).map(|i| account("commitment-linked", i, 0)));
+		wallets
 	}
 }
 
@@ -537,10 +573,10 @@ where
 	}
 }
 
-pub struct BenchmarkOperationalAccountsUniswapTransferProvider;
+pub struct BenchmarkOperationalAccountsCrosschainTransferProvider;
 
-impl<AccountId> UniswapTransferProvider<AccountId>
-	for BenchmarkOperationalAccountsUniswapTransferProvider
+impl<AccountId> CrosschainTransferProvider<AccountId>
+	for BenchmarkOperationalAccountsCrosschainTransferProvider
 {
 	type Weights = ();
 	type Balance = u128;
@@ -554,13 +590,13 @@ impl<AccountId> UniswapTransferProvider<AccountId>
 		result
 	}
 
-	fn account_uniswap_argon_transfers_in_amount(_account_id: &AccountId) -> Self::Balance {
+	fn account_transfer_totals(_account_id: &AccountId) -> AccountTransferTotals<Self::Balance> {
 		let mut state = benchmark_operational_accounts_provider_state();
 		state.call_counters.account_uniswap_argon_transfers_in_amount =
 			state.call_counters.account_uniswap_argon_transfers_in_amount.saturating_add(1);
-		let result = state.account_uniswap_argon_transfers_in_amount;
+		let microgons_in = state.account_uniswap_argon_transfers_in_amount;
 		set_benchmark_operational_accounts_provider_state(state);
-		result
+		AccountTransferTotals { microgons_in, ..Default::default() }
 	}
 }
 

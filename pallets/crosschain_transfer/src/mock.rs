@@ -17,11 +17,11 @@ use argon_primitives::{
 		LostBitcoinCompensation, RegistrationVaultData, ReserveSecuritizationRequest,
 		VaultArgonotSecuritization, VaultError,
 	},
-	EthereumAccountStorageProof, EthereumAccountStorageWitnessRef, EthereumBlockNumber,
+	AssetKind, EthereumAccountStorageProof, EthereumAccountStorageWitnessRef, EthereumBlockNumber,
 	EthereumExecutionBlockProof, EthereumLog, EthereumProofBlock, EthereumReceiptLogProofBatch,
-	EthereumStorageSlotProof, EthereumVerifyError, EthereumVerifyProvider, OperationalAccountsHook,
-	PriceProvider, TickProvider, TreasuryPoolProvider, UniswapPurchase, UniswapPurchaseProvider,
-	VaultId, VotingSchedule,
+	EthereumStorageSlotProof, EthereumVerifyError, EthereumVerifyProvider, GatewayTransferObserver,
+	GatewayTransferObserverWeightInfo, OperationalAccountsHook, PriceProvider, TickProvider,
+	TreasuryPoolProvider, UniswapPurchase, UniswapPurchaseProvider, VaultId, VotingSchedule,
 };
 use frame_support::traits::{StorageInstance, StorageMapShim};
 use pallet_prelude::*;
@@ -82,9 +82,14 @@ parameter_types! {
 	pub static LowestMicrogonsPerArgonot: Option<Balance> = None;
 	pub static ProofVerificationAllowed: bool = true;
 	pub static RejectPurchaseAdmission: bool = false;
+	pub static RejectTransferIn: bool = false;
 	pub static ProofVerificationRejectedTransactionIndexes: Vec<u64> = Vec::new();
 	pub static LatestExecutionBlockNumber: Option<EthereumBlockNumber> = Some(1_000);
 	pub static LatestExecutionBlockTimestamp: Option<u64> = Some(0);
+	pub static ReceivedTransfers: Vec<(TestAccountId, AssetKind, Balance)> = Vec::new();
+	pub static RequestedTransfers: Vec<H256> = Vec::new();
+	pub static FinalizedTransfers: Vec<H256> = Vec::new();
+	pub static RefundedTransfers: Vec<H256> = Vec::new();
 	pub static ArgonFlowUpdates: Vec<(TestAccountId, Balance)> = Vec::new();
 pub static RegistrationVaultDataByOperator:
 	BTreeMap<TestAccountId, RegistrationVaultData<Balance>> = BTreeMap::new();
@@ -255,6 +260,56 @@ impl TickProvider<Block> for MockTickProvider {
 
 	fn blocks_at_tick(_tick: Tick) -> Vec<<Block as sp_runtime::traits::Block>::Hash> {
 		Vec::new()
+	}
+}
+
+pub struct MockGatewayTransferObserver;
+impl GatewayTransferObserverWeightInfo for MockGatewayTransferObserver {
+	fn on_transfer_in() -> Weight {
+		Weight::from_parts(1, 0)
+	}
+	fn on_transfer_out_requested() -> Weight {
+		Weight::from_parts(2, 0)
+	}
+	fn on_transfer_out_finalized() -> Weight {
+		Weight::from_parts(3, 0)
+	}
+	fn on_transfer_out_refunded() -> Weight {
+		Weight::from_parts(7, 0)
+	}
+}
+
+impl GatewayTransferObserver<TestAccountId, Balance> for MockGatewayTransferObserver {
+	type Weights = Self;
+
+	fn on_transfer_in(
+		recipient: &TestAccountId,
+		asset: AssetKind,
+		amount: Balance,
+	) -> DispatchResult {
+		if RejectTransferIn::get() {
+			return Err(DispatchError::Other("investment accounting unavailable"))
+		}
+		ReceivedTransfers::mutate(|transfers| transfers.push((recipient.clone(), asset, amount)));
+		Ok(())
+	}
+
+	fn on_transfer_out_requested(id: H256) {
+		RequestedTransfers::mutate(|ids| ids.push(id));
+	}
+
+	fn on_transfer_out_finalized(id: H256) {
+		FinalizedTransfers::mutate(|ids| ids.push(id));
+	}
+
+	fn on_transfer_out_refunded(
+		id: H256,
+		_: &TestAccountId,
+		_: AssetKind,
+		_: Balance,
+	) -> DispatchResult {
+		RefundedTransfers::mutate(|ids| ids.push(id));
+		Ok(())
 	}
 }
 
@@ -581,6 +636,106 @@ impl UniswapPurchaseProvider<TestAccountId> for MockPurchaseProvider {
 	}
 }
 
+// Nonzero cleanup weights let proof tests exercise FRAME block-weight reclamation.
+pub struct TestWeightInfo;
+
+impl crate::weights::WeightInfo for TestWeightInfo {
+	fn count_expiring_transfers(_: u32) -> Weight {
+		Weight::zero()
+	}
+	fn refund_transfer_with_shared_authorities() -> Weight {
+		Weight::from_parts(10_000_000, 1_000)
+	}
+	fn refund_transfer_with_distinct_authorities() -> Weight {
+		Weight::from_parts(10_000_000, 1_000)
+	}
+
+	fn provider_last_state_by_chain() -> Weight {
+		Weight::zero()
+	}
+	fn provider_tx_pool_key() -> Weight {
+		Weight::zero()
+	}
+
+	fn provider_validate_transaction() -> Weight {
+		Weight::zero()
+	}
+	fn set_chain_config() -> Weight {
+		Weight::zero()
+	}
+
+	fn force_set_global_issuance_council() -> Weight {
+		Weight::zero()
+	}
+
+	fn register_council_signer() -> Weight {
+		Weight::zero()
+	}
+
+	fn pause_gateway() -> Weight {
+		Weight::zero()
+	}
+
+	fn unpause_gateway() -> Weight {
+		Weight::zero()
+	}
+
+	fn register_minting_authority() -> Weight {
+		Weight::zero()
+	}
+
+	fn deactivate_minting_authority() -> Weight {
+		Weight::zero()
+	}
+
+	fn approve_queue_entries(_approvals: u32) -> Weight {
+		Weight::zero()
+	}
+
+	fn prove_gateway_activity(_activities: u32) -> Weight {
+		Weight::zero()
+	}
+
+	fn prove_gateway_activity_storage(_activities: u32) -> Weight {
+		Weight::zero()
+	}
+
+	fn prove_gateway_purchase(_: u32) -> Weight {
+		Weight::zero()
+	}
+	fn prove_gateway_purchase_storage(_: u32) -> Weight {
+		Weight::zero()
+	}
+
+	fn schedule_global_issuance_council_rotation() -> Weight {
+		Weight::zero()
+	}
+
+	fn activate_global_issuance_council_signers() -> Weight {
+		Weight::zero()
+	}
+
+	fn transfer_out() -> Weight {
+		Weight::zero()
+	}
+
+	fn collateralize_transfer() -> Weight {
+		Weight::zero()
+	}
+
+	fn provider_is_crosschain_activated() -> Weight {
+		Weight::zero()
+	}
+
+	fn provider_account_uniswap_argon_transfers_in_amount() -> Weight {
+		Weight::zero()
+	}
+
+	fn provider_has_overdue_collect_blocker() -> Weight {
+		Weight::zero()
+	}
+}
+
 impl pallet_crosschain_transfer::Config for Test {
 	type UniswapPurchaseProvider = MockPurchaseProvider;
 	type Balance = Balance;
@@ -589,6 +744,7 @@ impl pallet_crosschain_transfer::Config for Test {
 	type OwnershipCurrency = Ownership;
 	type RuntimeHoldReason = RuntimeHoldReason;
 	type EthereumVerifier = MockEthereumVerifier;
+	type GatewayTransferObserver = MockGatewayTransferObserver;
 	type OperationalAccountsHook = MockOperationalAccountsHook;
 	type VaultProvider = MockVaultProvider;
 	type TreasuryPoolProvider = MockTreasuryPoolProvider;
@@ -609,7 +765,7 @@ impl pallet_crosschain_transfer::Config for Test {
 	type DefaultMinimumMintingAuthorityMicrogonValue = DefaultMinimumMintingAuthorityMicrogonValue;
 	type MaxPendingTransferOutsPerDestinationChain = MaxPendingTransferOutsPerDestinationChain;
 	type CouncilRotationFrames = CouncilRotationFrames;
-	type WeightInfo = ();
+	type WeightInfo = TestWeightInfo;
 }
 
 pub fn new_test_ext() -> TestState {
@@ -625,10 +781,15 @@ pub fn new_test_ext() -> TestState {
 	LowestMicrogonsPerArgonot::set(None);
 	ProofVerificationAllowed::set(true);
 	RejectPurchaseAdmission::set(false);
+	RejectTransferIn::set(false);
 	ProofVerificationRejectedTransactionIndexes::set(Vec::new());
 	LatestExecutionBlockNumber::set(Some(1_000));
 	LatestExecutionBlockTimestamp::set(Some(0));
 	ArgonFlowUpdates::set(Vec::new());
+	ReceivedTransfers::set(Vec::new());
+	RequestedTransfers::set(Vec::new());
+	FinalizedTransfers::set(Vec::new());
+	RefundedTransfers::set(Vec::new());
 	RegistrationVaultDataByOperator::set(BTreeMap::new());
 	ArgonotSecuritizationByOperator::set(BTreeMap::new());
 	ActiveBondAmountsByVaultAndAccount::set(BTreeMap::new());

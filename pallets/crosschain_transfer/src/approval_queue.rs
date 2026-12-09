@@ -300,15 +300,16 @@ impl<T: Config> Pallet<T> {
 		Ok(())
 	}
 
+	/// Rebuild the quote floor and return the number of approval slots read.
 	pub(crate) fn refresh_destination_chain_queue_tracking(
 		destination_chain: SourceChain,
-	) -> DispatchResult {
+	) -> Result<u32, DispatchError> {
 		let Some(active_council_hash) =
 			ActiveGlobalIssuanceCouncilByDestinationChain::<T>::get(destination_chain)
 		else {
 			LatestQueuedCouncilHashByDestinationChain::<T>::remove(destination_chain);
 			TransferOutQuoteMicrogonsPerArgonotByDestinationChain::<T>::remove(destination_chain);
-			return Ok(());
+			return Ok(0);
 		};
 		let mut latest_queued_council_hash = active_council_hash;
 		let mut quoted_microgons_per_argonot =
@@ -318,7 +319,9 @@ impl<T: Config> Pallet<T> {
 			.map_or(1, |state| state.argon_approvals_nonce.saturating_add(1));
 		let last_queued_nonce =
 			NextCouncilApprovalQueueNonceByDestinationChain::<T>::get(destination_chain);
+		let mut visited = 0u32;
 		for queue_nonce in first_unresolved_nonce..=last_queued_nonce {
+			visited = visited.saturating_add(1);
 			let Some(entry) = CouncilApprovalQueueByDestinationChainAndNonce::<T>::get(
 				destination_chain,
 				queue_nonce,
@@ -349,7 +352,7 @@ impl<T: Config> Pallet<T> {
 			destination_chain,
 			quoted_microgons_per_argonot,
 		);
-		Ok(())
+		Ok(visited)
 	}
 
 	pub(crate) fn roll_active_global_issuance_council(

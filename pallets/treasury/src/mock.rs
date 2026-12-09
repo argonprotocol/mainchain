@@ -6,14 +6,14 @@ use argon_primitives::{
 	providers::BitcoinMintedProvider,
 	treasury::{
 		EarningsSettlementProvider, StabilizerPoolFrameClaim, StabilizerPoolRewardProvider,
-		TreasuryPositionProvider,
+		TreasuryPositionProvider, VaultEarningsProvider,
 	},
 	vault::{
 		TreasuryBonusApprovalProof, TreasuryVaultProvider, VaultError, VaultParticipationCapacity,
 		VaultSecuritization, TREASURY_BONUS_APPROVAL_PROOF_MESSAGE_KEY,
 	},
-	ArgonCPI, MiningFrameProvider, OperationalAccountsHook, PriceProvider, Signature,
-	TreasuryPoolProvider, MICROGONS_PER_ARGON,
+	AccountCommitmentsProvider, ArgonCPI, MiningFrameProvider, OperationalAccountsHook,
+	PriceProvider, Signature, TreasuryPoolProvider, MICROGONS_PER_ARGON,
 };
 use frame_support::traits::{
 	fungible::{Credit, Unbalanced},
@@ -25,7 +25,7 @@ use pallet_prelude::{
 	*,
 };
 use sp_core::{blake2_256, crypto::AccountId32, sr25519, Pair};
-use sp_runtime::{traits::IdentifyAccount, MultiSigner};
+use sp_runtime::{traits::IdentifyAccount, ArithmeticError, MultiSigner};
 use std::collections::{BTreeMap, HashMap};
 
 type Block = frame_system::mocking::MockBlock<Test>;
@@ -35,14 +35,35 @@ pub struct TestOperationalAccountsHook;
 
 parameter_types! {
 	pub static CirculatingArgon: Balance = 0;
+	pub static CollectRewardShare: Permill = Permill::one();
 	pub static CollectClaimFrames: Vec<StabilizerPoolFrameClaim> = Vec::new();
 	pub storage SettledClaimFrame: u64 = 0;
 	pub storage BurnedArgons: Balance = 0;
 }
 
+impl AccountCommitmentsProvider<TestAccountId, RuntimeCall> for CollectRewardShare {
+	type Weights = ();
+	fn reward_share(_: &TestAccountId) -> Permill {
+		Self::get()
+	}
+
+	fn on_referral_reward_paid(_: &TestAccountId, _: Balance) -> DispatchResult {
+		Ok(())
+	}
+}
+
 pub struct MockStabilizerPoolSettlement;
 impl EarningsSettlementProvider<TestAccountId> for MockStabilizerPoolSettlement {
 	type Weights = ();
+
+	fn uncollected_earnings(_: &TestAccountId) -> Result<Balance, DispatchError> {
+		if SettledClaimFrame::get() > 0 {
+			return Ok(0)
+		}
+		CollectClaimFrames::get().iter().try_fold(0u128, |total, claim| {
+			total.checked_add(claim.amount).ok_or(ArithmeticError::Overflow.into())
+		})
+	}
 
 	fn settle_account(account: &TestAccountId) -> DispatchResult {
 		let claims = CollectClaimFrames::get();
@@ -245,6 +266,14 @@ pub(crate) fn insert_vault(vault_id: VaultId, vault: TestVault) {
 }
 
 pub struct StaticTreasuryVaultProvider;
+impl VaultEarningsProvider<TestAccountId, Balance> for StaticTreasuryVaultProvider {
+	type Weights = ();
+
+	fn collect_earnings(_: &TestAccountId, _: Balance, _: Balance) -> Result<bool, DispatchError> {
+		Ok(true)
+	}
+}
+
 impl TreasuryVaultProvider for StaticTreasuryVaultProvider {
 	type Currency = Balances;
 	type Weights = ();
@@ -494,6 +523,7 @@ impl pallet_treasury::Config for Test {
 
 pub(crate) fn new_test_ext() -> TestState {
 	CurrentFrameId::set(1);
+	CollectRewardShare::set(Permill::one());
 	CollectClaimFrames::set(Vec::new());
 	ExistentialDeposit::set(1);
 	NewlyStartedFrameId::set(None);
@@ -527,14 +557,17 @@ pub(crate) fn new_test_ext() -> TestState {
 }
 
 impl pallet_treasury_positions::Config for Test {
-	type BurnEventHandler = ();
+	type AccountCommitments = CollectRewardShare;
+	type RewardReserves = Treasury;
+	type BurnEventHandler = TestBurnEventHandler;
 	type OwnershipCurrency = Ownership;
 	type BlockRewardAccountsProvider = ();
 	type BitcoinPositionProvider = ();
 	type TreasuryPoolProvider = Treasury;
 	type EarningsSettlementProvider = MockStabilizerPoolSettlement;
-	type VaultEarningsProvider = ();
+	type VaultEarningsProvider = StaticTreasuryVaultProvider;
 	type MiningFrameTransitionProvider = StaticMiningFrameTransitionProvider;
+	type FramesPerMiningTerm = ConstU32<10>;
 	type MaxEarningChangesPerCall = ConstU32<32>;
 	type Currency = Balances;
 	type PalletId = TreasuryPositionsPalletId;

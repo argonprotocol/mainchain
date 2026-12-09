@@ -72,11 +72,14 @@ impl polkadot_sdk::pallet_balances::Config for Test {
 
 #[cfg(test)]
 impl pallet_treasury_positions::Config for Test {
+	type AccountCommitments = ();
+	type RewardReserves = ();
 	type BurnEventHandler = ();
 	type OwnershipCurrency = Balances;
 	type BlockRewardAccountsProvider = ();
 	type Balance = Balance;
 	type MiningFrameTransitionProvider = CurrentFrame;
+	type FramesPerMiningTerm = ConstU32<10>;
 	type MaxEarningChangesPerCall = ConstU32<32>;
 	type Currency = Balances;
 	type PalletId = TreasuryPositionsPalletId;

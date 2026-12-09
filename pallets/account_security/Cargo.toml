@@ -17,7 +17,7 @@ targets = ["x86_64-unknown-linux-gnu"]
 argon-primitives = { workspace = true }
 codec = { workspace = true }
 scale-info = { workspace = true }
-polkadot-sdk = { workspace = true, features = ["frame-support", "frame-system", "pallet-proxy", "pallet-multisig", "pallet-utility", "sp-runtime"] }
+polkadot-sdk = { workspace = true, features = ["frame-support", "frame-system", "sp-runtime"] }
 pallet-prelude = { workspace = true }
 p256 = { workspace = true, features = ["ecdsa"], optional = true }
 libcrux-ml-dsa = { workspace = true, optional = true }
@@ -29,9 +29,11 @@ hex = { workspace = true, optional = true }
 libcrux-ml-dsa = { workspace = true }
 fips205 = { workspace = true }
 rand_chacha = { workspace = true }
+# native_multisig_cannot_hide_execution_after_an_earlier_vote_in_the_same_batch covers native vote dispatch.
+argon-call-access = { workspace = true, default-features = true }
 p256 = { workspace = true, features = ["ecdsa"] }
 pallet-prelude = { workspace = true, features = ["test"], default-features = true }
-polkadot-sdk = { workspace = true, features = ["frame-executive", "frame-metadata-hash-extension", "pallet-balances", "sp-io"], default-features = true }
+polkadot-sdk = { workspace = true, features = ["frame-executive", "frame-metadata-hash-extension", "pallet-balances", "pallet-proxy", "pallet-multisig", "pallet-utility", "sp-io"], default-features = true }
 
 [features]
 default = [ "std" ]
@@ -56,6 +58,9 @@ runtime-benchmarks = [
 	"pallet-prelude/runtime-benchmarks",
 	"polkadot-sdk/frame-benchmarking",
 	"polkadot-sdk/pallet-balances",
+	"polkadot-sdk/pallet-multisig",
+	"polkadot-sdk/pallet-proxy",
+	"polkadot-sdk/pallet-utility",
 	"polkadot-sdk/runtime-benchmarks",
 	"polkadot-sdk/sp-io",
 ]

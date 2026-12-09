@@ -288,11 +288,14 @@ impl MiningFrameTransitionProvider for TestProvider {
 	}
 }
 impl pallet_treasury_positions::Config for Test {
+	type AccountCommitments = ();
+	type RewardReserves = ();
 	type BurnEventHandler = ();
 	type Balance = Balance;
 	type Currency = Balances;
 	type OwnershipCurrency = Ownership;
 	type PalletId = CollectPalletId;
+	type FramesPerMiningTerm = ConstU32<10>;
 	type MaxEarningChangesPerCall = ConstU32<32>;
 	type MiningFrameTransitionProvider = TestProvider;
 	type BlockRewardAccountsProvider = ();

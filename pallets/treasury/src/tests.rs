@@ -43,7 +43,7 @@ use frame_support::{
 	},
 };
 use pallet_prelude::*;
-use pallet_treasury_positions::{CollectTotals, PositionsByAccount};
+use pallet_treasury_positions::PositionsByAccount;
 use sp_runtime::{ArithmeticError, FixedU128, Permill, TokenError};
 
 mod bonds;

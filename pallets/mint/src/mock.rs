@@ -1,13 +1,16 @@
-use frame_support::traits::GetStorageVersion;
-use pallet_balances::{AccountData, Instance2};
+use pallet_balances::AccountData;
 use pallet_prelude::*;
 
 use crate as pallet_mint;
 use crate::{MintIndex, MintedBitcoinMicrogons, PendingBitcoinMint, PendingBitcoinMintsByIndex};
 use argon_primitives::{
-	treasury::TreasuryPositionProvider, BlockRewardAccountsProvider, PriceProvider,
+	treasury::{
+		BitcoinLockPosition, NetworkPositionQuantities, PositionQuantities, PositionQuantity,
+		TreasuryPositionProvider, UpstreamPosition,
+	},
+	BlockRewardAccountsProvider, PriceProvider, VaultId,
 };
-use frame_support::traits::{fungible::Unbalanced, StorageMapShim};
+use frame_support::traits::fungible::Unbalanced;
 use pallet_prelude::argon_primitives::{MiningFrameProvider, MiningFrameTransitionProvider};
 
 type Block = frame_system::mocking::MockBlock<Test>;
@@ -18,8 +21,6 @@ frame_support::construct_runtime!(
 	{
 		System: frame_system,
 		Balances: pallet_balances,
-		Ownership: pallet_balances::<Instance2>,
-		TreasuryPositions: pallet_treasury_positions,
 		Mint: pallet_mint
 	}
 );
@@ -59,9 +60,11 @@ parameter_types! {
 	pub static ArgonPricePerUsd: Option<FixedU128> = Some(FixedU128::from_float(1.00));
 	pub static ArgonCPI: Option<argon_primitives::ArgonCPI> = Some(FixedI128::from_float(-1.00));
 	pub static AverageCPI: argon_primitives::ArgonCPI = FixedI128::from_float(-1.00);
+	pub const MiningFundingAccount: u64 = 98;
+	pub storage MiningAllocations: Vec<(FrameId, Balance, u32)> = vec![];
+	pub storage LastMiningAllocationFrame: Option<FrameId> = None;
+	pub static RejectMiningFunding: bool = false;
 	pub static MinerRewardsAccounts: Vec<(u64, FrameId)> = vec![];
-	pub static RetiredMiningAccounts: Vec<u64> = vec![];
-	pub static ActivatedMiningAccounts: Vec<u64> = vec![];
 	pub static ArgonCirculation: Balance = 100_000;
 	pub static CurrentFrameId: FrameId = 1;
 	pub static IsNewFrameStart: Option<u64> = None;
@@ -134,22 +137,13 @@ impl BlockRewardAccountsProvider<u64> for StaticBlockRewardAccountsProvider {
 	fn get_mint_rewards_accounts() -> Vec<(u64, FrameId)> {
 		MinerRewardsAccounts::get()
 	}
-	fn get_mining_seat_changes() -> (Vec<(u64, Balance)>, Vec<(u64, Balance)>) {
-		(
-			RetiredMiningAccounts::get().into_iter().map(|account| (account, 100)).collect(),
-			ActivatedMiningAccounts::get()
-				.into_iter()
-				.map(|account| (account, 100))
-				.collect(),
-		)
-	}
 	fn is_compute_block_eligible_for_rewards() -> bool {
 		todo!()
 	}
 }
 
 impl pallet_mint::Config for Test {
-	type PositionProvider = TreasuryPositions;
+	type PositionProvider = MockPositions;
 	type WeightInfo = MintWeights;
 	type Currency = Balances;
 	type Balance = Balance;
@@ -182,18 +176,8 @@ impl crate::weights::WeightInfo for MintWeights {
 }
 
 pub fn new_test_ext() -> TestState {
-	{
-		RetiredMiningAccounts::set(vec![]);
-		ActivatedMiningAccounts::set(vec![]);
-		let mut ext = new_test_with_genesis::<Test>(|_t| {});
-		ext.execute_with(|| {
-			TreasuryPositions::in_code_storage_version().put::<TreasuryPositions>();
-			for (account, _) in MinerRewardsAccounts::get() {
-				TreasuryPositions::mining_seats_changed(&account, 0, 1, 0, 100).unwrap();
-			}
-		});
-		ext
-	}
+	RejectMiningFunding::set(false);
+	new_test_with_genesis::<Test>(|_t| {})
 }
 
 pub(crate) fn pending_mints() -> Vec<(MintIndex, PendingBitcoinMint<Test>)> {
@@ -212,28 +196,73 @@ pub(crate) fn set_cpi(value: f64) {
 	AverageCPI::set(FixedI128::from_float(value));
 }
 
-#[derive_impl(pallet_balances::config_preludes::TestDefaultConfig)]
-impl pallet_balances::Config<Instance2> for Test {
-	type Balance = Balance;
-	type ExistentialDeposit = ExistentialDeposit;
-	type AccountStore =
-		StorageMapShim<pallet_balances::Account<Test, Instance2>, u64, AccountData<Balance>>;
-}
-parameter_types! { pub const CollectPalletId: PalletId = PalletId(*b"arg/colt"); }
-impl pallet_treasury_positions::Config for Test {
-	type BurnEventHandler = Mint;
-	type Balance = Balance;
-	type Currency = Balances;
-	type OwnershipCurrency = Ownership;
-	type PalletId = CollectPalletId;
-	type MaxEarningChangesPerCall = ConstU32<32>;
-	type MiningFrameTransitionProvider = StaticMiningFrameProvider;
-	type BlockRewardAccountsProvider = StaticBlockRewardAccountsProvider;
-	type BitcoinPositionProvider = ();
-	type TreasuryPoolProvider = ();
-	type EarningsSettlementProvider = ();
-	type VaultEarningsProvider = ();
-	type OperationalAccountProvider = ();
-	type WeightInfo = ();
-	type PriceProvider = StaticPriceProvider;
+/// The funding contract Mint consumes, without account positions or Collect behavior.
+pub struct MockPositions;
+impl TreasuryPositionProvider<u64, Balance> for MockPositions {
+	type Weights = ();
+
+	fn allocate_mining_mint(
+		frame: FrameId,
+		per_seat: Balance,
+		seats: u32,
+	) -> Result<bool, DispatchError> {
+		if LastMiningAllocationFrame::get() == Some(frame) {
+			return Ok(false)
+		}
+		LastMiningAllocationFrame::set(&Some(frame));
+		let mut allocations = MiningAllocations::get();
+		allocations.push((frame, per_seat, seats));
+		MiningAllocations::set(&allocations);
+		ensure!(!RejectMiningFunding::get(), DispatchError::Unavailable);
+		Self::prepare_collect()?;
+		Balances::mint_into(&MiningFundingAccount::get(), per_seat * u128::from(seats))?;
+		Ok(true)
+	}
+	fn prepare_collect() -> DispatchResult {
+		let missing = ExistentialDeposit::get()
+			.saturating_sub(Balances::balance(&MiningFundingAccount::get()));
+		Balances::mint_into(&MiningFundingAccount::get(), missing)?;
+		Ok(())
+	}
+
+	fn operational_account_registered(_: &u64) -> DispatchResult {
+		unreachable!()
+	}
+	fn bond_principal(_: &u64) -> Balance {
+		unreachable!()
+	}
+	fn account_quantities(_: &u64) -> PositionQuantities<Balance> {
+		unreachable!()
+	}
+	fn network_totals() -> NetworkPositionQuantities<Balance> {
+		unreachable!()
+	}
+	fn account_quantity_updated<Amount: Into<u128>>(
+		_: &u64,
+		_: PositionQuantity,
+		_: Amount,
+		_: Amount,
+	) -> DispatchResult {
+		unreachable!()
+	}
+	fn network_securitized_satoshis_updated(_: u128, _: u128) -> DispatchResult {
+		unreachable!()
+	}
+	fn upstream_position(_: &u64) -> Option<UpstreamPosition<Balance>> {
+		unreachable!()
+	}
+	fn set_upstream_position(_: &u64, _: Option<UpstreamPosition<Balance>>) {
+		unreachable!()
+	}
+	fn bitcoin_position_updated(
+		_: &u64,
+		_: VaultId,
+		_: BitcoinLockPosition<Balance>,
+		_: BitcoinLockPosition<Balance>,
+	) -> DispatchResult {
+		unreachable!()
+	}
+	fn bond_position_updated(_: &u64, _: VaultId, _: Balance, _: Balance) -> DispatchResult {
+		unreachable!()
+	}
 }

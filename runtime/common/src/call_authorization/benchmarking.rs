@@ -1,6 +1,6 @@
 //! Business-policy fixtures live with the runtime rules, not in the generic security pallet.
 
-use alloc::{vec, vec::Vec};
+use alloc::vec::Vec;
 use argon_primitives::{
 	bitcoin::{CompressedBitcoinPubkey, H256Le, UtxoRef},
 	vault::{
@@ -13,19 +13,20 @@ use codec::{Decode, Encode, MaxEncodedLen};
 use core::marker::PhantomData;
 use frame_benchmarking::{account, v2::*};
 use pallet_account_security::{
-	AuthorizationContext, Config, NextNonce, Pallet as AccountSecurity, Policy, Registration,
-	Registrations, RuntimeCallOf,
+	AccountCallFilter, Config, NextNonce, Policy, Registration, Registrations, RuntimeCallOf,
 };
 use pallet_bitcoin_fissions::{Call as FissionsCall, Fission, FissionByOwnerAndId};
 use pallet_bitcoin_locks::{Call as LocksCall, LockedBitcoin, LocksById};
 use pallet_operational_accounts::{
-	AccountOwnershipProof, Call as OperationalCall, OperationalAccount,
-	OperationalAccountBySubAccount, OperationalAccounts, Registration as OperationalRegistration,
-	RegistrationV1,
+	AccountOwnershipProof, Call as OperationalCall, OperationalAccountBySubAccount,
+	OperationalAccounts, Registration as OperationalRegistration, RegistrationV1,
 };
 use pallet_vaults::{VaultIdByOperator, VaultsById};
 use polkadot_sdk::{
-	frame_support::{instances::Instance1, traits::Get},
+	frame_support::{
+		instances::Instance1,
+		traits::{Get, IsType},
+	},
 	frame_system::pallet_prelude::BlockNumberFor,
 	pallet_balances, pallet_proxy,
 	sp_arithmetic::FixedU128,
@@ -47,7 +48,8 @@ type Pallet<T> = PolicyBenchmarks<T>;
 			+ pallet_operational_accounts::Config<Balance = u128>
 			+ pallet_bitcoin_locks::Config<Balance = u128>
 			+ pallet_bitcoin_fissions::Config<Balance = u128>
-			+ pallet_vaults::Config<Balance = u128>,
+			+ pallet_vaults::Config<Balance = u128>
+			+ pallet_proxy::Config<RuntimeCall: IsType<RuntimeCallOf<T>>>,
 		RuntimeCallOf<T>: From<pallet_balances::Call<T, Instance1>>
 			+ From<pallet_proxy::Call<T>> + From<OperationalCall<T>>
 			+ From<LocksCall<T>> + From<FissionsCall<T>>,
@@ -197,29 +199,54 @@ where
 	T: pallet_operational_accounts::Config<AccountId = AccountId32, Balance = u128>,
 {
 	let owner = AccountId32::new((b"security-owner", member).using_encoded(blake2_256));
-	let mut record = OperationalAccount::<T>::decode(&mut TrailingZeroInput::zeroes()).unwrap();
-	record.vault_account = default_account.clone();
-	record.mining_account = member.clone();
-	record.upstream_account = Some(account("security-upstream", 0, 0));
-	record.name = Some(vec![0xff; 18].try_into().unwrap());
-	record.last_name_change_tick = Some(u64::MAX);
-	record.uniswap_argon_transfers_in_amount = u128::MAX;
-	record.account_bitcoin_amount = u128::MAX;
-	record.account_vault_bond_amount = u128::MAX;
-	record.vault_bitcoin_accrual = u128::MAX;
-	record.vault_bitcoin_applied_total = u128::MAX;
-	record.mining_seat_accrual = u32::MAX;
-	record.mining_seat_applied_total = u32::MAX;
-	record.operational_certifications_count = u32::MAX;
-	record.available_access_codes = u32::MAX;
-	record.rewards_earned_count = u32::MAX;
-	record.rewards_earned_amount = u128::MAX;
-	record.rewards_collected_amount = u128::MAX;
-	// The derived bound uses u32's width for five Compact<u32> fields. SCALE's
-	// maximum compact representation is one byte wider for each of them.
-	assert_eq!(record.encoded_size(), OperationalAccount::<T>::max_encoded_len() + 5);
+	let record = pallet_operational_accounts::benchmarking::full_operational_account::<T>(
+		default_account.clone(),
+		member.clone(),
+		account("security-upstream", 0, 0),
+	);
 	OperationalAccounts::<T>::insert(&owner, record);
 	OperationalAccountBySubAccount::<T>::insert(member, owner);
+}
+
+/// A fee wallet can have its own unsigned delegate/proxy roles. Resolve all of them when
+/// checking for accepted child wallets; permission alone must not prevent financial linking.
+pub fn prepare_fee_account<T>(
+	wallet: &AccountId32,
+	index: u32,
+	proxy_type: <T as pallet_proxy::Config>::ProxyType,
+) where
+	T: Config<AccountId = AccountId32>
+		+ pallet_operational_accounts::Config<Balance = u128>
+		+ pallet_vaults::Config<Balance = u128>
+		+ pallet_proxy::Config,
+{
+	let record = pallet_operational_accounts::benchmarking::full_operational_account::<T>(
+		wallet.clone(),
+		wallet.clone(),
+		account("fee-upstream", index, 0),
+	);
+	OperationalAccounts::<T>::insert(wallet, record);
+	let vault_id = index + 1;
+	VaultIdByOperator::<T>::insert(wallet, vault_id);
+	let delegate = account("fee-unaccepted-delegate", index, 0);
+	prepare_account::<T>(&delegate, &delegate);
+	VaultsById::<T>::insert(vault_id, full_vault(wallet.clone(), Some(delegate)));
+
+	let mut proxies: Vec<_> = (0..u32::from(T::MaxProxies::get()))
+		.map(|i| {
+			let delegate = account("fee-unaccepted-proxy", index, i);
+			prepare_account::<T>(&delegate, &delegate);
+			pallet_proxy::ProxyDefinition {
+				delegate,
+				proxy_type: proxy_type.clone(),
+				delay: Default::default(),
+			}
+		})
+		.collect();
+	proxies.sort_unstable();
+	pallet_proxy::Proxies::<T>::mutate(wallet, |(definitions, _)| {
+		*definitions = proxies.try_into().unwrap();
+	});
 }
 
 fn protected_account<T>(index: u32) -> (AccountId32, AccountId32)
@@ -245,19 +272,15 @@ where
 }
 
 fn inspect<T: Config>(member: &T::AccountId, call: RuntimeCallOf<T>, group: T::AccountId) {
-	let context = AuthorizationContext {
-		account: member.clone(),
-		authorized_group: Some(group),
-		executes: true,
-	};
-	AccountSecurity::<T>::ensure_call_authorized(&call, &context).unwrap();
+	T::CallFilter::ensure_allowed(member, &call, Some(&group)).unwrap();
 }
 
 fn bitcoin_account<T>() -> (AccountId32, AccountId32, AccountId32)
 where
 	T: Config<AccountId = AccountId32>
 		+ pallet_operational_accounts::Config<Balance = u128>
-		+ pallet_vaults::Config<Balance = u128>,
+		+ pallet_vaults::Config<Balance = u128>
+		+ pallet_proxy::Config<RuntimeCall: IsType<RuntimeCallOf<T>>>,
 {
 	let (member, group) = protected_account::<T>(0);
 	let upstream = account("security-upstream", 0, 0);
@@ -268,9 +291,17 @@ where
 	OperationalAccounts::<T>::insert(&upstream, upstream_record);
 	VaultIdByOperator::<T>::insert(&group, u32::MAX - 1);
 	VaultIdByOperator::<T>::insert(&upstream_vault, 1);
+	VaultsById::<T>::insert(1, full_vault(upstream_vault.clone(), Some(member.clone())));
+	(member, group, upstream_vault)
+}
+
+pub fn full_vault(
+	operator: AccountId32,
+	delegate: Option<AccountId32>,
+) -> Vault<AccountId32, u128> {
 	let mut vault = Vault::<AccountId32, u128>::decode(&mut TrailingZeroInput::zeroes()).unwrap();
-	vault.operator_account_id = upstream_vault.clone();
-	vault.delegate_account_id = Some(member.clone());
+	vault.operator_account_id = operator;
+	vault.delegate_account_id = delegate;
 	vault.securitization = u128::MAX;
 	vault.securitization_target = u128::MAX;
 	vault.securitization_locked = u128::MAX;
@@ -303,12 +334,13 @@ where
 	// Ten compact scalar fields, two fields in each of the current/pending terms,
 	// and four fields per schedule entry each need one byte beyond their scalar width.
 	let compact_growth = 10 + 4 + 4 * MAX_SECURITIZATION_RELEASE_SCHEDULE_ENTRIES as usize;
+	let absent_delegate_bytes =
+		if vault.delegate_account_id.is_none() { AccountId32::max_encoded_len() } else { 0 };
 	assert_eq!(
 		vault.encoded_size(),
-		Vault::<AccountId32, u128>::max_encoded_len() + compact_growth
+		Vault::<AccountId32, u128>::max_encoded_len() + compact_growth - absent_delegate_bytes
 	);
-	VaultsById::<T>::insert(1, vault);
-	(member, group, upstream_vault)
+	vault
 }
 
 fn production_vault_reads<T: pallet_vaults::Config>(upstream_vault: &T::AccountId) {

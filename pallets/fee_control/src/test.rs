@@ -28,6 +28,7 @@ use pallet_prelude::{
 	argon_primitives::CurrentTransactionFeeProvider, frame_support::traits::Currency,
 };
 use pallet_transaction_payment::ChargeTransactionPayment;
+use polkadot_sdk::sp_core::hashing::blake2_256;
 use sp_runtime::{
 	traits::{DispatchTransaction, Hash, TransactionExtension},
 	transaction_validity::{InvalidTransaction, TransactionSource, TransactionValidityError},
@@ -455,6 +456,60 @@ fn rollback_batches_do_not_claim_standalone_keys_or_skip_fees() {
 			assert!(DispatchedPoolKeys::<Test>::contains_key(7));
 		});
 	}
+}
+
+#[test]
+fn multisig_wrappers_keep_child_pool_keys_and_sponsors_private() {
+	new_test_ext().execute_with(|| {
+		System::set_block_number(1);
+		FeeUnbalancedAmount::set(0);
+		set_argons(0, 1_000_000_000_000);
+		set_argons(9, 1_000_000_000_000);
+		OneUseCodes::<Test>::insert(7, (9, 1_000_000_000_000));
+		let child = RuntimeCall::DummyPallet(Call::<Test>::sponsored_pooled { key: 7 });
+		let call_hash = blake2_256(&child.encode());
+		let multisig = crate::mock::Multisig::multi_account_id(&[0, 1], 2);
+		let call = RuntimeCall::Multisig(pallet_multisig::Call::<Test>::as_multi {
+			threshold: 2,
+			other_signatories: vec![1],
+			maybe_timepoint: None,
+			max_weight: child.get_dispatch_info().call_weight,
+			call: Box::new(child),
+		});
+		let wrapper = CheckFeeWrapper::<Test, ChargeTransactionPayment<Test>>::from(
+			ChargeTransactionPayment::<Test>::from(0),
+		);
+		let (validity, _, _) = wrapper
+			.validate_only(
+				Some(0).into(),
+				&call,
+				&call.get_dispatch_info(),
+				call.encoded_size(),
+				TransactionSource::External,
+				0,
+			)
+			.unwrap();
+		assert!(validity.provides.is_empty());
+
+		let payer_before = Balances::free_balance(0);
+		let sponsor_before = Balances::free_balance(9);
+		let result = wrapper
+			.test_run(
+				Some(0).into(),
+				&call,
+				&call.get_dispatch_info(),
+				call.encoded_size(),
+				0,
+				|origin| call.clone().dispatch(origin),
+			)
+			.unwrap();
+		assert_ok!(result);
+		let pending = pallet_multisig::Multisigs::<Test>::get(multisig, call_hash).unwrap();
+		assert_eq!(pending.approvals.as_slice(), &[0]);
+		assert!(FeeUnbalancedAmount::get() > 0);
+		assert!(Balances::free_balance(0) < payer_before);
+		assert_eq!(Balances::free_balance(9), sponsor_before);
+	});
 }
 
 #[test]

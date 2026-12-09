@@ -500,7 +500,7 @@ impl<T: Config> Pallet<T> {
 		H256::from(encoded_slot)
 	}
 
-	fn decode_gateway_activity_locator_range_slot(
+	pub(crate) fn decode_gateway_activity_locator_range_slot(
 		value: H256,
 	) -> (u64, GatewayActivityNonce, GatewayActivityNonce) {
 		let bytes = value.as_bytes();

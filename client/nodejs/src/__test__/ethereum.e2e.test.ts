@@ -375,20 +375,20 @@ describe.skipIf(SKIP_E2E || !TestEthereum.isInstalled())('Ethereum proof e2e', (
       }
 
       const activeHarness = harness;
+      const transfer = activeHarness.mainchainClient.tx.crosschainTransfer.transferOut(
+        'Ethereum',
+        'Argon',
+        ethereumRecipient.address,
+        TRANSFER_AMOUNT_RUNTIME_UNITS,
+      );
+      const { partialFee } = await transfer.paymentInfo(outboundSender);
       const outboundSenderFunding =
         TRANSFER_AMOUNT_RUNTIME_UNITS +
         activeHarness.mainchainClient.consts.balances.existentialDeposit.toBigInt() +
+        partialFee.toBigInt() +
         10_000n;
       await activeHarness.forceSetBalance(outboundSender.address, outboundSenderFunding);
-      await activeHarness.submit(
-        activeHarness.mainchainClient.tx.crosschainTransfer.transferOut(
-          'Ethereum',
-          'Argon',
-          ethereumRecipient.address,
-          TRANSFER_AMOUNT_RUNTIME_UNITS,
-        ),
-        outboundSender,
-      );
+      await activeHarness.submit(transfer, outboundSender);
 
       const collateralizedTransfer = await authorityActor.collateralizeFirstPendingTransferOut();
       transferId = collateralizedTransfer.transferId;
@@ -509,13 +509,16 @@ describe.skipIf(SKIP_E2E || !TestEthereum.isInstalled())('Ethereum proof e2e', (
       );
 
       // Capture finalized witnesses before Argon has an anchor that can authenticate them.
-      await activeHarness.waitForExecutionFinalizedAfter(secondReturnTransferReceipt.blockNumber);
+      const finalizedReceipt = await activeHarness.waitForExecutionFinalizedAfter(
+        secondReturnTransferReceipt.blockNumber,
+      );
       const proofOptions = {
         executionRpcUrl: activeHarness.endpoints.executionRpcUrl,
         gatewayAddress: gateway.gatewayAddress,
       };
       const finalizedExecutionBlock = await activeHarness.publicClient.getBlock({
-        blockTag: 'finalized',
+        // The execution client's finalized tag can lag the beacon's confirmed checkpoint.
+        blockNumber: finalizedReceipt.blockNumber,
       });
       const locators = await discoverMissingGatewayActivityLocators({
         ...proofOptions,
@@ -848,7 +851,16 @@ describe.skipIf(SKIP_E2E || !TestEthereum.isInstalled())('Ethereum proof e2e', (
       });
       const bob = new Keyring({ type: 'sr25519' }).createFromUri('//Bob');
 
-      await waitForExecutionBlockAtOrAbove(harness.publicClient, 73n);
+      const client = harness.mainchainClient;
+      const initialRoot = await client.query.ethereumVerifier.latestFinalizedBlockRoot();
+      const initialState = (
+        await client.query.ethereumVerifier.finalizedBeaconState(initialRoot)
+      ).unwrap();
+      const slotsPerCommitteePeriod = 64n;
+      await waitForExecutionBlockAtOrAbove(
+        harness.publicClient,
+        initialState.slot.toBigInt() + slotsPerCommitteePeriod,
+      );
 
       const burnReceipt = await gateway.startTransferToArgon({
         account: harness.deployer,
@@ -859,6 +871,14 @@ describe.skipIf(SKIP_E2E || !TestEthereum.isInstalled())('Ethereum proof e2e', (
 
       await harness.waitForExecutionFinalizedAfter(burnBlockNumber);
       await harness.syncVerifierThrough(burnBlockNumber);
+      const finalRoot = await client.query.ethereumVerifier.latestFinalizedBlockRoot();
+      const finalState = (
+        await client.query.ethereumVerifier.finalizedBeaconState(finalRoot)
+      ).unwrap();
+      expect(finalState.slot.toBigInt() / slotsPerCommitteePeriod).toBeGreaterThan(
+        initialState.slot.toBigInt() / slotsPerCommitteePeriod,
+      );
+
       await harness.fundBurnAccount(TRANSFER_AMOUNT_RUNTIME_UNITS);
       await harness.fundProofRelayer();
 

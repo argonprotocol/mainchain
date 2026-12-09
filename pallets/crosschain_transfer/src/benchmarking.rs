@@ -17,9 +17,9 @@ use argon_primitives::{
 		MAX_ETHEREUM_RECEIPT_PROOF_NODE_REFS,
 	},
 	vault::{Vault, VaultTerms},
-	CallTxPoolKeyProvider, CallTxValidityProvider, EthereumAccountStorageProof, EthereumLog,
-	EthereumReceiptLog, EthereumStorageSlotProof, TreasuryPoolProvider, UniswapTransferProvider,
-	VaultId,
+	CallTxPoolKeyProvider, CallTxValidityProvider, CrosschainTransferProvider,
+	EthereumAccountStorageProof, EthereumLog, EthereumReceiptLog, EthereumStorageSlotProof,
+	TreasuryPoolProvider, VaultId,
 };
 use pallet_prelude::benchmarking::{
 	reset_benchmark_bitcoin_vault_provider_state, reset_benchmark_mining_clock,
@@ -29,7 +29,7 @@ use pallet_prelude::benchmarking::{
 };
 use polkadot_sdk::{
 	frame_benchmarking::v2::*,
-	frame_support::{traits::fungible::Mutate, BoundedBTreeMap},
+	frame_support::{storage::with_storage_layer, traits::fungible::Mutate, BoundedBTreeMap},
 	frame_system::RawOrigin,
 	sp_arithmetic::FixedU128,
 	sp_core::ecdsa::KeccakSignature,
@@ -531,7 +531,7 @@ mod benchmarks {
 		let caller: T::AccountId = whitelisted_caller();
 		let incoming_amount = 1_000_000_000u128;
 		let initial_circulation = incoming_amount * u128::from(a);
-		seed_gateway_activity_transfers::<T>(a, initial_circulation)?;
+		seed_gateway_activity_transfers::<T>(a.saturating_add(1), initial_circulation)?;
 
 		let logs = (0..a)
 			.map(|index| {
@@ -552,14 +552,18 @@ mod benchmarks {
 				}
 			})
 			.collect::<Vec<_>>();
-		let proof_blocks = logs
-			.chunks(T::MaxActivitiesPerReceiptProof::get() as usize)
-			.enumerate()
-			.map(|(index, logs)| GatewayActivityReceiptProofBlock::<T> {
-				target_block_number: (index * T::MaxActivitiesPerReceiptProof::get() as usize +
-					logs.len()) as u64,
-				receipt_proof: dummy_receipt_proof(),
-				receipt_logs: logs.to_vec().try_into().expect("bounded chunk"),
+		// Spread the activities across as many blocks as the proof permits. A sparse batch
+		// still scans the full pending queue once per source block before the final expiry.
+		let block_count = a.min(T::MaxReceiptProofsPerExtrinsic::get());
+		let proof_blocks = (0..block_count)
+			.map(|index| {
+				let first = (index * a / block_count) as usize;
+				let end = ((index + 1) * a / block_count) as usize;
+				GatewayActivityReceiptProofBlock::<T> {
+					target_block_number: end as u64,
+					receipt_proof: dummy_receipt_proof(),
+					receipt_logs: logs[first..end].to_vec().try_into().expect("bounded chunk"),
+				}
 			})
 			.collect::<Vec<_>>();
 		let proof_batch = GatewayActivityReceiptProofBatch::<T> {
@@ -582,7 +586,10 @@ mod benchmarks {
 				.gateway_activity_nonce,
 			u64::from(a)
 		);
-		assert_eq!(TransferOutById::<T>::iter().count(), 0);
+		assert_eq!(
+			TransferOutById::<T>::iter().count(),
+			T::MaxPendingTransferOutsPerDestinationChain::get() as usize,
+		);
 		Ok(())
 	}
 
@@ -599,7 +606,7 @@ mod benchmarks {
 		let caller: T::AccountId = whitelisted_caller();
 		let incoming_amount = 1_000_000_000u128;
 		let initial_argon_circulation = incoming_amount.saturating_mul(u128::from(a));
-		seed_gateway_activity_transfers::<T>(a, initial_argon_circulation)?;
+		seed_gateway_activity_transfers::<T>(a.saturating_add(1), initial_argon_circulation)?;
 
 		let activity_logs: BoundedVec<EthereumLog, T::MaxActivitiesPerGatewayProof> = (0..a)
 			.map(|index| {
@@ -690,10 +697,13 @@ mod benchmarks {
 				.gateway_activity_nonce,
 			u64::from(a),
 		);
-		assert_eq!(TransferOutById::<T>::iter().count(), 0);
+		assert_eq!(
+			TransferOutById::<T>::iter().count(),
+			T::MaxPendingTransferOutsPerDestinationChain::get() as usize,
+		);
 		assert_eq!(
 			NonTerminalTransferOutCountByDestinationChain::<T>::get(BENCHMARK_DESTINATION_CHAIN),
-			0,
+			T::MaxPendingTransferOutsPerDestinationChain::get(),
 		);
 		Ok(())
 	}
@@ -708,7 +718,7 @@ mod benchmarks {
 		let caller: T::AccountId = whitelisted_caller();
 		let incoming_amount = 1_000_000_000u128;
 		let initial_circulation = incoming_amount * u128::from(a);
-		seed_gateway_activity_transfers::<T>(a, initial_circulation)?;
+		seed_gateway_activity_transfers::<T>(a.saturating_add(1), initial_circulation)?;
 
 		let logs = (0..a)
 			.map(|index| {
@@ -729,14 +739,18 @@ mod benchmarks {
 				}
 			})
 			.collect::<Vec<_>>();
-		let proof_blocks = logs
-			.chunks(T::MaxActivitiesPerReceiptProof::get() as usize)
-			.enumerate()
-			.map(|(index, logs)| GatewayActivityReceiptProofBlock::<T> {
-				target_block_number: (index * T::MaxActivitiesPerReceiptProof::get() as usize +
-					logs.len()) as u64,
-				receipt_proof: dummy_receipt_proof(),
-				receipt_logs: logs.to_vec().try_into().expect("bounded chunk"),
+		// Spread the activities across as many blocks as the proof permits. A sparse batch
+		// still scans the full pending queue once per source block before the final expiry.
+		let block_count = a.min(T::MaxReceiptProofsPerExtrinsic::get());
+		let proof_blocks = (0..block_count)
+			.map(|index| {
+				let first = (index * a / block_count) as usize;
+				let end = ((index + 1) * a / block_count) as usize;
+				GatewayActivityReceiptProofBlock::<T> {
+					target_block_number: end as u64,
+					receipt_proof: dummy_receipt_proof(),
+					receipt_logs: logs[first..end].to_vec().try_into().expect("bounded chunk"),
+				}
 			})
 			.collect::<Vec<_>>();
 		let proof_batch = GatewayActivityReceiptProofBatch::<T> {
@@ -759,7 +773,10 @@ mod benchmarks {
 				.gateway_activity_nonce,
 			u64::from(a)
 		);
-		assert_eq!(TransferOutById::<T>::iter().count(), 0);
+		assert_eq!(
+			TransferOutById::<T>::iter().count(),
+			T::MaxPendingTransferOutsPerDestinationChain::get() as usize,
+		);
 		Ok(())
 	}
 
@@ -776,7 +793,7 @@ mod benchmarks {
 		let caller: T::AccountId = whitelisted_caller();
 		let incoming_amount = 1_000_000_000u128;
 		let initial_argon_circulation = incoming_amount.saturating_mul(u128::from(a));
-		seed_gateway_activity_transfers::<T>(a, initial_argon_circulation)?;
+		seed_gateway_activity_transfers::<T>(a.saturating_add(1), initial_argon_circulation)?;
 
 		let activity_logs: BoundedVec<EthereumLog, T::MaxActivitiesPerGatewayProof> = (0..a)
 			.map(|index| {
@@ -867,10 +884,13 @@ mod benchmarks {
 				.gateway_activity_nonce,
 			u64::from(a),
 		);
-		assert_eq!(TransferOutById::<T>::iter().count(), 0);
+		assert_eq!(
+			TransferOutById::<T>::iter().count(),
+			T::MaxPendingTransferOutsPerDestinationChain::get() as usize,
+		);
 		assert_eq!(
 			NonTerminalTransferOutCountByDestinationChain::<T>::get(BENCHMARK_DESTINATION_CHAIN),
-			0,
+			T::MaxPendingTransferOutsPerDestinationChain::get(),
 		);
 		Ok(())
 	}
@@ -1038,6 +1058,137 @@ mod benchmarks {
 		Ok(())
 	}
 
+	#[benchmark(extra)]
+	fn refund_transfer_with_shared_authorities() -> Result<(), BenchmarkError> {
+		reset_crosschain_benchmark_state();
+		seed_gateway_activity_transfers::<T>(1, T::NativeCurrency::minimum_balance().into())?;
+
+		let id = TransferOutById::<T>::iter_keys()
+			.last()
+			.ok_or(BenchmarkError::Stop("missing cleanup request"))?;
+		let mut cleanup_operations = 0;
+
+		#[block]
+		{
+			cleanup_operations += with_storage_layer(|| {
+				Pallet::<T>::cancel_transfer_out_from_gateway(BENCHMARK_DESTINATION_CHAIN, id)
+			})
+			.map_err(|_| BenchmarkError::Stop("shared-authority expiry failed"))?;
+		}
+
+		assert_eq!(cleanup_operations, 1);
+		let remaining = T::MaxPendingTransferOutsPerDestinationChain::get() - 1;
+		assert_eq!(TransferOutById::<T>::iter().count(), remaining as usize);
+		let increment: u128 = T::MinTransferCollateralIncrement::get().into();
+		let reserved = T::Balance::from(increment * u128::from(remaining));
+		assert!(MintingAuthoritiesBySigner::<T>::iter_values().all(|authority| {
+			authority.active_pending_transfer_ids.len() == remaining as usize &&
+				authority.pending_reserved_micronot_collateral == reserved
+		}));
+		Ok(())
+	}
+
+	#[benchmark(extra)]
+	fn refund_transfer_with_distinct_authorities() -> Result<(), BenchmarkError> {
+		reset_crosschain_benchmark_state();
+		seed_gateway_activity_transfers::<T>(1, T::NativeCurrency::minimum_balance().into())?;
+		for signer in MintingAuthoritiesBySigner::<T>::iter_keys().collect::<Vec<_>>() {
+			MintingAuthoritiesBySigner::<T>::remove(signer);
+		}
+
+		// There is no global authority cap. Each request may reserve a disjoint set, which
+		// maximizes distinct storage keys rather than repeated reads of shared authority rows.
+		for (transfer_index, (id, mut transfer)) in
+			TransferOutById::<T>::iter().collect::<Vec<_>>().into_iter().enumerate()
+		{
+			let mut collateral = BoundedBTreeMap::new();
+			for (authority_index, reservation) in
+				transfer.minting_authority_collateral_by_signer.values().enumerate()
+			{
+				let index =
+					transfer_index as u32 * T::MaxCouncilMembers::get() + authority_index as u32;
+				let mut signer = [0x81u8; 20];
+				signer[16..].copy_from_slice(&index.to_be_bytes());
+				let signer = H160::from(signer);
+				let owner: T::AccountId = account("distinct-expiry-authority", index, 0);
+				seed_active_minting_authority::<T>(
+					owner,
+					signer,
+					1,
+					reservation.microgon_collateral,
+				)?;
+				MintingAuthoritiesBySigner::<T>::mutate(signer, |entry| {
+					let authority = entry.as_mut().unwrap();
+					authority.gateway_remaining_micronot_collateral =
+						reservation.micronot_collateral;
+					authority.pending_reserved_microgon_collateral =
+						reservation.microgon_collateral;
+					authority.pending_reserved_micronot_collateral =
+						reservation.micronot_collateral;
+					authority.active_pending_transfer_ids.try_push(id).unwrap();
+				});
+				collateral.try_insert(signer, reservation.clone()).unwrap();
+			}
+			transfer.minting_authority_collateral_by_signer = collateral;
+			TransferOutById::<T>::insert(id, transfer);
+		}
+
+		assert_eq!(
+			MintingAuthoritiesBySigner::<T>::iter_values()
+				.filter(|authority| authority.pending_reserved_micronot_collateral !=
+					T::Balance::default())
+				.count(),
+			(T::MaxPendingTransferOutsPerDestinationChain::get() * T::MaxCouncilMembers::get())
+				as usize,
+		);
+
+		let id = TransferOutById::<T>::iter_keys()
+			.last()
+			.ok_or(BenchmarkError::Stop("missing cleanup request"))?;
+		let mut cleanup_operations = 0;
+
+		#[block]
+		{
+			cleanup_operations += with_storage_layer(|| {
+				Pallet::<T>::cancel_transfer_out_from_gateway(BENCHMARK_DESTINATION_CHAIN, id)
+			})
+			.map_err(|_| BenchmarkError::Stop("distinct-authority expiry failed"))?;
+		}
+
+		assert_eq!(cleanup_operations, 1);
+		assert_eq!(
+			TransferOutById::<T>::iter().count(),
+			(T::MaxPendingTransferOutsPerDestinationChain::get() - 1) as usize
+		);
+		assert_eq!(
+			MintingAuthoritiesBySigner::<T>::iter_values()
+				.filter(|authority| authority.active_pending_transfer_ids.is_empty() &&
+					authority.pending_reserved_micronot_collateral == T::Balance::default())
+				.count(),
+			T::MaxCouncilMembers::get() as usize
+		);
+		Ok(())
+	}
+
+	#[benchmark]
+	fn count_expiring_transfers(
+		n: Linear<1, { T::MaxReceiptProofsPerExtrinsic::get() + 1 }>,
+	) -> Result<(), BenchmarkError> {
+		reset_crosschain_benchmark_state();
+		seed_gateway_activity_transfers::<T>(1, T::NativeCurrency::minimum_balance().into())?;
+
+		let mut count = 0;
+		#[block]
+		{
+			for _ in 0..n {
+				count += Pallet::<T>::count_expiring_transfers(BENCHMARK_DESTINATION_CHAIN, 1);
+			}
+		}
+
+		assert_eq!(count, n * T::MaxPendingTransferOutsPerDestinationChain::get());
+		Ok(())
+	}
+
 	#[benchmark]
 	fn provider_is_crosschain_activated() -> Result<(), BenchmarkError> {
 		reset_crosschain_benchmark_state();
@@ -1046,7 +1197,7 @@ mod benchmarks {
 		#[block]
 		{
 			assert!(
-				<CrosschainTransferPallet<T> as UniswapTransferProvider<T::AccountId>>::is_crosschain_activated()
+				<CrosschainTransferPallet<T> as CrosschainTransferProvider<T::AccountId>>::is_crosschain_activated()
 			);
 		}
 
@@ -1069,7 +1220,7 @@ mod benchmarks {
 		#[block]
 		{
 			assert!(
-				<CrosschainTransferPallet<T> as UniswapTransferProvider<T::AccountId>>::account_uniswap_argon_transfers_in_amount(&account_id) > 0u128.into()
+				<CrosschainTransferPallet<T> as CrosschainTransferProvider<T::AccountId>>::account_transfer_totals(&account_id).microgons_in > 0u128.into()
 			);
 		}
 
@@ -1196,7 +1347,7 @@ mod benchmarks {
 }
 
 fn seed_gateway_activity_transfers<T: Config>(
-	proof_blocks: u32,
+	last_activity_block: u32,
 	initial_argon_circulation: u128,
 ) -> Result<(), BenchmarkError>
 where
@@ -1204,29 +1355,23 @@ where
 	[u8; 32]: From<T::AccountId>,
 {
 	let council_account: T::AccountId = account("prove-gateway-council", 0, 0);
-	let authority_account: T::AccountId = account("prove-gateway-authority", 0, 0);
-	let authority_signer = benchmark_signer(10);
 	let burn_account = CrosschainTransferPallet::<T>::burn_account(BENCHMARK_DESTINATION_CHAIN);
 	let max_transfers = T::MaxPendingTransferOutsPerDestinationChain::get();
-	let transfer_amount_u128: u128 = T::MinTransferCollateralIncrement::get().into();
+	let increment: u128 = T::MinTransferCollateralIncrement::get().into();
+	let attached_collateral_u128 = increment * u128::from(T::MaxCouncilMembers::get());
+	let transfer_amount_u128 = attached_collateral_u128 * 2;
 	let transfer_amount: T::Balance = transfer_amount_u128.into();
 	let authority_collateral: T::Balance =
-		transfer_amount_u128.saturating_mul(u128::from(max_transfers)).into();
+		increment.saturating_mul(u128::from(max_transfers)).into();
 
 	seed_chain_config::<T>(0x21);
 	seed_benchmark_vault::<T>(&council_account, 8, 50_000u128);
 	let _ = seed_active_council::<T>(&council_account, benchmark_signer(7), 50_000u128.into())?;
-	seed_active_minting_authority::<T>(
-		authority_account.clone(),
-		authority_signer,
-		1,
-		authority_collateral,
-	)?;
 	T::NativeCurrency::mint_into(&burn_account, initial_argon_circulation.into())
 		.map_err(|_| BenchmarkError::Stop("failed to fund benchmark burn account"))?;
 
-	// Fill the ready queue. Receipt batches stagger cleanup over their proof blocks; storage
-	// proofs use the final block and expire the entire queue after settling the locator.
+	// Keep the queue alive until its expiry block. ARGONOT refunds also exercise Ownership
+	// account storage, in addition to the System accounts used by ARGON refunds.
 	for transfer_index in 0..max_transfers {
 		let quote: T::Balance = argon_primitives::MICROGONS_PER_ARGON
 			.saturating_sub(u128::from(transfer_index))
@@ -1238,42 +1383,72 @@ where
 		let user: T::AccountId = account("prove-gateway-expired-user", transfer_index, 0);
 		T::NativeCurrency::mint_into(&user, transfer_amount_u128.saturating_add(100_000).into())
 			.map_err(|_| BenchmarkError::Stop("failed to fund benchmark expired transfer user"))?;
+		T::OwnershipCurrency::mint_into(&user, transfer_amount_u128.saturating_add(100_000).into())
+			.map_err(|_| BenchmarkError::Stop("failed to fund benchmark ARGONOT transfer"))?;
 		Pallet::<T>::do_transfer_out(
 			user.clone(),
 			BENCHMARK_DESTINATION_CHAIN,
-			AssetKind::Argon,
+			AssetKind::Argonot,
 			h160(0x45),
 			transfer_amount,
 		)
 		.map_err(|_| BenchmarkError::Stop("failed to seed benchmark expired transfer"))?;
-		let transfer_id = TransferOutById::<T>::iter()
-			.find_map(|(transfer_id, transfer)| {
-				(transfer.argon_account_id == user && transfer.argon_transfer_nonce == 1)
-					.then_some(transfer_id)
-			})
-			.ok_or(BenchmarkError::Stop("benchmark expired transfer id missing"))?;
-
+	}
+	// Every request can reserve collateral from every authority. Fill both dimensions so
+	// proof execution measures the complete expiry refund, including repeated authority updates.
+	let ids = TransferOutById::<T>::iter_keys().collect::<Vec<_>>();
+	let first = *ids.first().ok_or(BenchmarkError::Stop("missing expiry request"))?;
+	for index in 0..T::MaxCouncilMembers::get() {
+		let owner: T::AccountId = account("expiry-authority", index, 0);
+		let mut signer = [0x80u8; 20];
+		signer[16..].copy_from_slice(&index.to_be_bytes());
+		let signer = H160::from(signer);
+		seed_active_minting_authority::<T>(owner.clone(), signer, 1, T::Balance::default())?;
+		MintingAuthoritiesBySigner::<T>::mutate(signer, |entry| {
+			entry.as_mut().unwrap().gateway_remaining_micronot_collateral = authority_collateral;
+		});
 		let signature = benchmark_transfer_collateral_signature::<T>(
-			authority_signer,
-			transfer_id,
-			transfer_amount,
+			signer,
+			first,
 			T::Balance::default(),
+			increment.into(),
 		)?;
 		Pallet::<T>::do_collateralize_transfer(
-			authority_account.clone(),
-			transfer_id,
+			owner,
+			first,
 			signature,
-			transfer_amount,
 			T::Balance::default(),
+			increment.into(),
 		)
-		.map_err(|_| BenchmarkError::Stop("failed to fully collateralize benchmark transfer"))?;
-		TransferOutById::<T>::mutate(transfer_id, |maybe_transfer| {
-			let transfer = maybe_transfer
-				.as_mut()
-				.expect("benchmark transfer should stay present during expiry setup");
-			transfer.valid_until_ethereum_block = u64::from(transfer_index % proof_blocks);
+		.map_err(|_| BenchmarkError::Stop("failed to seed full expiry collateral"))?;
+	}
+	let collateral = TransferOutById::<T>::get(first)
+		.ok_or(BenchmarkError::Stop("missing collateralized expiry request"))?
+		.minting_authority_collateral_by_signer;
+	for (signer, mut authority) in MintingAuthoritiesBySigner::<T>::iter().collect::<Vec<_>>() {
+		authority.pending_reserved_micronot_collateral = authority_collateral;
+		authority.active_pending_transfer_ids = ids
+			.clone()
+			.try_into()
+			.map_err(|_| BenchmarkError::Stop("expiry request list exceeded authority bound"))?;
+		MintingAuthoritiesBySigner::<T>::insert(signer, authority);
+	}
+	for id in ids {
+		TransferOutById::<T>::mutate(id, |entry| {
+			let transfer = entry.as_mut().unwrap();
+			transfer.minting_authority_collateral_by_signer = collateral.clone();
+			transfer.total_attached_collateral = attached_collateral_u128.into();
+			transfer.valid_until_ethereum_block = u64::from(last_activity_block.saturating_sub(1));
 		});
 	}
+	PendingCollateralizationRequestsByChain::<T>::mutate(BENCHMARK_DESTINATION_CHAIN, |requests| {
+		for request in requests {
+			request.remaining_collateral = attached_collateral_u128.into();
+			let tip: u128 = Pallet::<T>::transfer_out_tip(transfer_amount).into();
+			request.remaining_minting_authority_tip = (tip / 2).into();
+		}
+	});
+
 	Ok(())
 }
 

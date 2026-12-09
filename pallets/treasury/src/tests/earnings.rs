@@ -1,5 +1,67 @@
 use super::*;
-use crate::mock::BurnedArgons;
+use crate::mock::{BurnedArgons, CollectRewardShare};
+use argon_primitives::treasury::CollectSource;
+use pallet_treasury_positions::{CollectTotals, PositionsByAccount};
+
+#[test]
+fn commitment_reductions_burn_issued_backing_and_restore_the_source_reserves() {
+	new_test_ext().execute_with(|| {
+		let beneficiary = account(99);
+		CollectRewardShare::set(Permill::from_percent(50));
+		assert_ok!(TreasuryPositions::mining_seats_changed(&beneficiary, 0, 1, 0, 0));
+		for source in [
+			CollectSource::Bonds,
+			CollectSource::Stakes,
+			CollectSource::BitcoinLiquidity,
+			CollectSource::StabilizerPools,
+			CollectSource::StabilizerBuys,
+			CollectSource::LiquidRepayments,
+			CollectSource::Vaults,
+			CollectSource::MiningEarnings,
+		] {
+			assert_ok!(TreasuryPositions::fund(source, 40));
+			assert_ok!(TreasuryPositions::accrue(&beneficiary, source, 40));
+		}
+		assert_ok!(TreasuryPositions::mint_mining_reward(
+			&beneficiary,
+			CollectSource::MiningArgonots,
+			10
+		));
+		CurrentFrameId::set(2);
+		assert_ok!(TreasuryPositions::allocate_mining_mint(1, 40, 1));
+		let before = RewardReserves::<Test>::get();
+		let issuance = Balances::total_issuance();
+		let micronot_issuance = Ownership::total_issuance();
+		let burned = BurnedArgons::get();
+		let wallet = Balances::balance(&beneficiary);
+		assert_ok!(TreasuryPositions::collect(RuntimeOrigin::signed(beneficiary.clone())));
+		assert_eq!(Balances::balance(&beneficiary), wallet + 180);
+		assert_eq!(Ownership::balance(&beneficiary), 5);
+		assert_eq!(Balances::total_issuance(), issuance - 180);
+		assert_eq!(Ownership::total_issuance(), micronot_issuance - 5);
+		// Only the 140 non-mining microgons restored to reserves reach the generic burn handler.
+		assert_eq!(BurnedArgons::get(), burned + 140);
+		let after = RewardReserves::<Test>::get();
+		assert_eq!(after.argon_bonds, before.argon_bonds + 20);
+		assert_eq!(after.argonot_stakes, before.argonot_stakes + 20);
+		assert_eq!(after.bitcoin_liquids, before.bitcoin_liquids + 20);
+		assert_eq!(after.stabilizer_pools, before.stabilizer_pools + 20);
+		assert_eq!(after.liquidity_buys, before.liquidity_buys + 60);
+		assert_eq!(after.marketing, before.marketing);
+		let totals = CollectTotals::<Test>::get();
+		assert_eq!(totals.funded.total_argons(), 360);
+		assert_eq!(totals.collected.total_argons(), 180);
+		assert_eq!(totals.withheld.total_argons(), 180);
+		assert_eq!(totals.withheld.mining_micronots, 5);
+		assert_eq!(
+			PositionsByAccount::<Test>::get(&beneficiary).unwrap().withheld.mining_micronots,
+			5
+		);
+		assert_ok!(TreasuryPositions::collect(RuntimeOrigin::signed(beneficiary)));
+		assert_eq!(RewardReserves::<Test>::get(), after);
+		assert_eq!(CollectTotals::<Test>::get().withheld.mining_micronots, 5);
+	});
+}
 
 #[test]
 fn pool_proofs_fund_once_and_collect_transfers_existing_issuance() {
@@ -478,10 +540,7 @@ fn bitcoin_earnings_send_unfilled_allocations_to_stabilizer_buys() {
 				RewardReserves::<Test>::get().bitcoin_liquids,
 				reserve.saturating_sub(earned)
 			);
-			assert_eq!(
-				pallet_treasury_positions::CollectTotals::<Test>::get().funded.bitcoin_earnings,
-				earned
-			);
+			assert_eq!(CollectTotals::<Test>::get().funded.bitcoin_earnings, earned);
 			assert_ok!(TreasuryPositions::collect(origin(2)));
 			assert_ok!(TreasuryPositions::collect(origin(2)));
 			assert_eq!(Balances::balance(&account(2)), earned);

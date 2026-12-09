@@ -3,7 +3,8 @@ pub(super) use alloy_primitives::Address as AlloyAddress;
 pub(super) use alloy_sol_types::SolEvent;
 pub(super) use argon_ethereum_contracts::minting_gateway as ethereum_contracts;
 pub(super) use argon_primitives::{
-	Balance, CallTxPoolKeyProvider, CallTxValidityProvider, CollectBlockerProvider, EthereumLog,
+	AccountCommitmentsProvider, Balance, CallTxPoolKeyProvider, CallTxValidityProvider,
+	CollectBlockerProvider, EthereumLog,
 };
 pub(super) use frame_support::{
 	assert_noop, assert_ok,
@@ -860,7 +861,7 @@ pub(super) fn activate_test_minting_authority(
 		previous_gateway_activity_nonce,
 		decoded_activity,
 	) {
-		Ok(gateway_state) => gateway_state,
+		Ok((gateway_state, _)) => gateway_state,
 		Err(_) => panic!("activation proof should succeed"),
 	};
 	GatewayStateBySourceChain::<Test>::insert(SourceChain::Ethereum, gateway_state);
@@ -973,6 +974,10 @@ fn outstanding_quotes_preserve_the_cap_without_holding_up_new_quotes() {
 		}
 		let first = transfer_out_id(&user, 1);
 		let second = transfer_out_id(&user, 2);
+		assert_eq!(
+			CrosschainTransfer::exempt_wallet_balances(&[user.clone()]).unwrap().microgons,
+			2 * CrosschainTransfer::transfer_out_tip(20_000)
+		);
 		assert_ok!(CrosschainTransfer::collateralize_transfer(
 			RuntimeOrigin::signed(authority),
 			second,
@@ -1008,6 +1013,10 @@ fn outstanding_quotes_preserve_the_cap_without_holding_up_new_quotes() {
 		assert_eq!(NextCouncilApprovalQueueNonceByDestinationChain::<Test>::get(chain), 1);
 
 		assert_ok!(CrosschainTransfer::cancel_transfer_out_from_gateway(chain, first));
+		assert_eq!(
+			CrosschainTransfer::exempt_wallet_balances(&[user.clone()]).unwrap().microgons,
+			2 * CrosschainTransfer::transfer_out_tip(20_000)
+		);
 		assert_eq!(
 			PendingTransferOutQuoteCountsByDestinationChain::<Test>::get(chain)
 				.last_key_value()

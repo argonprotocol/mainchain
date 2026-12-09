@@ -123,13 +123,19 @@ macro_rules! inject_common_apis {
                 call: RuntimeCall,
                 len: u32,
             ) -> pallet_transaction_payment::RuntimeDispatchInfo<Balance> {
-                TransactionPayment::query_call_info(call, len)
+                let info = TransactionalCall::from(call).get_dispatch_info();
+                pallet_transaction_payment::RuntimeDispatchInfo {
+                    weight: info.total_weight(),
+                    class: info.class,
+                    partial_fee: TransactionPayment::compute_fee(len, &info, 0),
+                }
             }
             fn query_call_fee_details(
                 call: RuntimeCall,
                 len: u32,
             ) -> pallet_transaction_payment::FeeDetails<Balance> {
-                TransactionPayment::query_call_fee_details(call, len)
+                let info = TransactionalCall::from(call).get_dispatch_info();
+                TransactionPayment::compute_fee_details(len, &info, 0)
             }
             fn query_weight_to_fee(weight: Weight) -> Balance {
                 TransactionPayment::weight_to_fee(weight)

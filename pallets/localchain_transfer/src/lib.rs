@@ -23,14 +23,22 @@ pub mod pallet {
 	use argon_primitives::{
 		notary::NotaryProvider,
 		notebook::{ChainTransfer, NotebookHeader},
-		BurnEventHandler, ChainTransferLookup, NotebookEventHandler, NotebookProvider,
-		TickProvider, TransferToLocalchainId,
+		AccountCommitmentsProvider, AssetKind, BurnEventHandler, ChainTransferLookup,
+		LocalchainTransferObserver, LocalchainTransferObserverWeightInfo, NotebookEventHandler,
+		NotebookProvider, TickProvider, TransferToLocalchainId,
 	};
 
+	use frame_support::{storage::with_storage_layer, traits::IsSubType};
 	use sp_core::crypto::AccountId32;
 	use sp_runtime::traits::AccountIdConversion;
 
 	use sp_core::Get;
+	type TransferObserverWeights<T> =
+		<<T as Config>::TransferObserver as LocalchainTransferObserver<
+			<T as frame_system::Config>::AccountId,
+			<T as Config>::Balance,
+		>>::Weights;
+
 	const STORAGE_VERSION: StorageVersion = StorageVersion::new(1);
 
 	#[pallet::pallet]
@@ -67,6 +75,11 @@ pub mod pallet {
 		type NotaryProvider: NotaryProvider<Self::Block, <Self as frame_system::Config>::AccountId>;
 		type TickProvider: TickProvider<Self::Block>;
 		type EventHandler: BurnEventHandler<<Self as Config>::Balance>;
+		/// Reports accepted transfers and their finalized or refunded outcome.
+		type TransferObserver: LocalchainTransferObserver<
+			Self::AccountId,
+			<Self as Config>::Balance,
+		>;
 		#[pallet::constant]
 		type PalletId: Get<PalletId>;
 
@@ -201,7 +214,10 @@ pub mod pallet {
 		[u8; 32]: From<<T as frame_system::Config>::AccountId>,
 	{
 		#[pallet::call_index(0)]
-		#[pallet::weight(T::WeightInfo::send_to_localchain())]
+		#[pallet::weight(
+			T::WeightInfo::send_to_localchain()
+				.saturating_add(TransferObserverWeights::<T>::on_requested())
+		)]
 		pub fn send_to_localchain(
 			origin: OriginFor<T>,
 			#[pallet::compact] amount: <T as Config>::Balance,
@@ -242,6 +258,7 @@ pub mod pallet {
 			ExpiringTransfersOutByNotary::<T>::try_append(notary_id, expiration_tick, transfer_id)
 				.map_err(|_| Error::<T>::MaxBlockTransfersExceeded)?;
 
+			T::TransferObserver::on_requested(transfer_id);
 			Self::deposit_event(Event::TransferToLocalchain {
 				account_id: who,
 				amount,
@@ -256,10 +273,27 @@ pub mod pallet {
 	impl<T: Config> NotebookEventHandler for Pallet<T> {
 		fn notebook_submitted_weight(header: &NotebookHeader) -> Weight {
 			let chain_transfer_count = header.chain_transfers.len() as u32;
-			// Worst case: one full tick of expired transfers per notebook
-			let max_expired = T::MaxPendingTransfersOutPerBlock::get();
+			// A delayed notebook can expire several ticks. Charge every queued refund.
+			let mut expiring_transfers = 0u32;
+			let mut expiration_buckets = 0u64;
+			for (tick, transfers) in
+				ExpiringTransfersOutByNotary::<T>::iter_prefix(header.notary_id)
+			{
+				expiration_buckets.saturating_accrue(1);
+				if tick < header.tick {
+					expiring_transfers = expiring_transfers.saturating_add(transfers.len() as u32);
+				}
+			}
 			T::WeightInfo::notebook_submitted_event_handler(chain_transfer_count)
-				.saturating_add(T::WeightInfo::process_expired_transfers(max_expired))
+				.saturating_add(T::WeightInfo::process_expired_transfers(expiring_transfers))
+				.saturating_add(T::DbWeight::get().reads(expiration_buckets.saturating_add(1)))
+				.saturating_add(
+					TransferObserverWeights::<T>::on_settled()
+						.max(TransferObserverWeights::<T>::on_transfer_in())
+						.saturating_mul(u64::from(
+							chain_transfer_count.saturating_add(expiring_transfers),
+						)),
+				)
 		}
 
 		fn notebook_submitted(header: &NotebookHeader) {
@@ -293,6 +327,7 @@ pub mod pallet {
 					},
 					ChainTransfer::ToLocalchain { transfer_id } => {
 						if let Some(transfer) = PendingTransfersOut::<T>::take(transfer_id) {
+							T::TransferObserver::on_finalized(*transfer_id);
 							ExpiringTransfersOutByNotary::<T>::mutate_exists(
 								transfer.notary_id,
 								transfer.expiration_tick,
@@ -351,44 +386,67 @@ pub mod pallet {
 					.filter(|tick| *tick < header.tick)
 					.collect();
 
-			for tick in expiring_ticks.into_iter() {
+			for tick in expiring_ticks {
 				let expiring = ExpiringTransfersOutByNotary::<T>::take(notary_id, tick);
-				for transfer_id in expiring.into_iter() {
-					let Some(transfer) = PendingTransfersOut::<T>::take(transfer_id) else {
-						continue;
+				let mut retry = expiring.clone();
+				retry.clear();
+				for transfer_id in expiring {
+					let Some(transfer) = PendingTransfersOut::<T>::get(transfer_id) else {
+						continue
 					};
-					match T::Argon::transfer(
-						&Self::notary_account_id(transfer.notary_id),
-						&transfer.account_id,
-						transfer.amount,
-						Preservation::Expendable,
-					) {
-						Ok(_) => {
-							Self::deposit_event(Event::TransferToLocalchainExpired {
-								account_id: transfer.account_id,
-								transfer_id,
-								notary_id: transfer.notary_id,
-							});
-						},
-						Err(e) => {
-							// can't panic here or chain will get stuck
-							log::warn!(
-								"Failed to return pending Localchain transfer to account {:?} (amount={:?}): {:?}",
-								&transfer.account_id,
-								transfer.amount,
-								e
-							);
-							Self::deposit_event(Event::TransferToLocalchainRefundError {
-								account_id: transfer.account_id,
-								notebook_number: header.notebook_number,
-								transfer_id,
-								notary_id: transfer.notary_id,
-								error: e,
-							});
-						},
+					// The notebook handler catches refund failures. Keep the token refund and
+					// entitlement restoration atomic so the original request can be retried.
+					let result = with_storage_layer(|| -> DispatchResult {
+						T::Argon::transfer(
+							&Self::notary_account_id(transfer.notary_id),
+							&transfer.account_id,
+							transfer.amount,
+							Preservation::Expendable,
+						)?;
+						T::TransferObserver::on_refunded(
+							transfer_id,
+							&transfer.account_id,
+							transfer.amount,
+						)?;
+						PendingTransfersOut::<T>::remove(transfer_id);
+						Ok(())
+					});
+					if let Err(error) = result {
+						// Each retry came from this same bounded bucket, so it still fits.
+						let _ = retry.try_push(transfer_id);
+						Self::deposit_event(Event::TransferToLocalchainRefundError {
+							account_id: transfer.account_id,
+							notebook_number: header.notebook_number,
+							transfer_id,
+							notary_id: transfer.notary_id,
+							error,
+						});
+					} else {
+						Self::deposit_event(Event::TransferToLocalchainExpired {
+							account_id: transfer.account_id,
+							transfer_id,
+							notary_id: transfer.notary_id,
+						});
 					}
 				}
+				if !retry.is_empty() {
+					ExpiringTransfersOutByNotary::<T>::insert(notary_id, tick, retry);
+				}
 			}
+		}
+	}
+
+	impl<T: Config> AccountCommitmentsProvider<T::AccountId, T::RuntimeCall> for Pallet<T>
+	where
+		T::RuntimeCall: IsSubType<Call<T>>,
+	{
+		type Weights = ();
+
+		fn get_call_transfer_asset_and_amount(
+			call: &T::RuntimeCall,
+		) -> Option<(AssetKind, Balance)> {
+			let Call::send_to_localchain { amount, .. } = call.is_sub_type()? else { return None };
+			Some((AssetKind::Argon, (*amount).into()))
 		}
 	}
 
@@ -397,6 +455,13 @@ pub mod pallet {
 		for Pallet<T>
 	{
 		type Weights = crate::weights::ProviderWeightAdapter<T>;
+
+		fn pending_transfer_to_localchain(
+			id: TransferToLocalchainId,
+		) -> Option<(T::AccountId, T::Balance)> {
+			let transfer = PendingTransfersOut::<T>::get(id)?;
+			Some((transfer.account_id, transfer.amount))
+		}
 
 		fn is_valid_transfer_to_localchain(
 			notary_id: NotaryId,
@@ -431,13 +496,17 @@ pub mod pallet {
 				) >= amount,
 				Error::<T>::InsufficientNotarizedFunds
 			);
-			T::Argon::transfer(
-				notary_pallet_account_id,
-				account_id,
-				amount,
-				Preservation::Expendable,
-			)?;
-			Ok(())
+			// Notebook processing catches delivery errors. Keep the payment and its investment
+			// accounting together so a failed callback leaves the escrow available for retry.
+			with_storage_layer(|| {
+				T::Argon::transfer(
+					notary_pallet_account_id,
+					account_id,
+					amount,
+					Preservation::Expendable,
+				)?;
+				T::TransferObserver::on_transfer_in(account_id, amount)
+			})
 		}
 
 		pub fn notary_account_id(notary_id: NotaryId) -> <T as frame_system::Config>::AccountId {

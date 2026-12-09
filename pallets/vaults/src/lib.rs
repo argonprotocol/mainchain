@@ -49,9 +49,9 @@ pub mod pallet {
 			VaultParticipationCapacity, VaultSecuritization, VaultTerms,
 			VaultTreasuryFrameEarnings,
 		},
-		AmountRankKey, BurnEventHandler, CollectBlockerProvider, MiningFrameProvider, OnNewSlot,
-		OperationalAccountProvider, OperationalAccountsHook, OperationalAccountsHookWeightInfo,
-		TickProvider, TreasuryPoolProvider,
+		AccountSecurityProvider, AmountRankKey, BurnEventHandler, CollectBlockerProvider,
+		MiningFrameProvider, OnNewSlot, OperationalAccountProvider, OperationalAccountsHook,
+		OperationalAccountsHookWeightInfo, TickProvider, TreasuryPoolProvider,
 	};
 	use core::iter::Sum;
 	use frame_support::traits::Incrementable;
@@ -67,6 +67,8 @@ pub mod pallet {
 	#[pallet::config]
 	pub trait Config: polkadot_sdk::frame_system::Config {
 		type WeightInfo: WeightInfo;
+		/// Checks whether an explicitly linked fee wallet can leave when its delegate role changes.
+		type AccountSecurity: AccountSecurityProvider<Self::AccountId>;
 
 		type Currency: MutateHold<Self::AccountId, Reason = Self::RuntimeHoldReason, Balance = Self::Balance>
 			+ Mutate<Self::AccountId, Balance = Self::Balance>
@@ -295,10 +297,13 @@ pub mod pallet {
 			frame_id: FrameId,
 			amount: T::Balance,
 		},
-		/// The vault collected revenue and cosigned all pending bitcoin locks
+		/// The vault cleared its revenue for this collection.
 		VaultCollected {
 			vault_id: VaultId,
-			revenue: T::Balance,
+			/// Vault revenue paid to the recipient under the current commitment.
+			collected_revenue_microgons: T::Balance,
+			/// Vault revenue the recipient could have collected at a 100% reward share.
+			gross_revenue_microgons: T::Balance,
 		},
 		SecuritizationReserved {
 			vault_id: VaultId,
@@ -750,11 +755,15 @@ pub mod pallet {
 		) -> DispatchResult {
 			let who = ensure_signed(origin)?;
 			let vault_id = VaultIdByOperator::<T>::get(&who).ok_or(Error::<T>::VaultNotFound)?;
+			let previous =
+				VaultsById::<T>::get(vault_id).and_then(|vault| vault.delegate_account_id);
+
 			VaultsById::<T>::try_mutate(vault_id, |vault| {
 				let vault = vault.as_mut().ok_or::<Error<T>>(Error::<T>::VaultNotFound)?;
 				vault.delegate_account_id = delegate_account_id.clone();
 				Ok::<(), Error<T>>(())
 			})?;
+			T::AccountSecurity::update_account_group(&who, previous.as_slice())?;
 			Ok(())
 		}
 
@@ -1298,10 +1307,11 @@ pub mod pallet {
 
 		fn collect_earnings(
 			account: &T::AccountId,
-			amount: T::Balance,
+			gross_revenue_microgons: T::Balance,
+			collected_revenue_microgons: T::Balance,
 		) -> Result<bool, DispatchError> {
 			let Some(vault_id) = VaultIdByOperator::<T>::get(account) else {
-				ensure!(amount.is_zero(), Error::<T>::VaultNotFound);
+				ensure!(gross_revenue_microgons.is_zero(), Error::<T>::VaultNotFound);
 				return Ok(false)
 			};
 			match Self::ensure_collect_allowed(account, vault_id) {
@@ -1321,7 +1331,10 @@ pub mod pallet {
 				vault_id,
 				|revenue| -> Result<bool, DispatchError> {
 					let Some(revenue) = revenue else {
-						ensure!(amount.is_zero(), Error::<T>::VaultRevenueMismatch);
+						ensure!(
+							gross_revenue_microgons.is_zero(),
+							Error::<T>::VaultRevenueMismatch
+						);
 						return Ok(true);
 					};
 
@@ -1334,7 +1347,7 @@ pub mod pallet {
 					let available = revenue.iter().fold(T::Balance::zero(), |sum, frame| {
 						sum.saturating_add(frame.uncollected_revenue)
 					});
-					ensure!(available == amount, Error::<T>::VaultRevenueMismatch);
+					ensure!(available == gross_revenue_microgons, Error::<T>::VaultRevenueMismatch);
 					for frame in revenue {
 						frame.collect();
 					}
@@ -1343,8 +1356,12 @@ pub mod pallet {
 			)?;
 			if collected {
 				LastCollectFrameByVaultId::<T>::insert(vault_id, current_frame);
-				if !amount.is_zero() {
-					Self::deposit_event(Event::VaultCollected { vault_id, revenue: amount });
+				if !gross_revenue_microgons.is_zero() {
+					Self::deposit_event(Event::VaultCollected {
+						vault_id,
+						collected_revenue_microgons,
+						gross_revenue_microgons,
+					});
 				}
 			}
 			Ok(collected)

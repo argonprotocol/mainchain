@@ -1,4 +1,5 @@
 use super::*;
+use argon_primitives::treasury::VaultEarningsProvider;
 use frame_support::traits::tokens::Imbalance;
 
 #[test]
@@ -23,6 +24,27 @@ fn collecting_mining_earnings_keeps_an_empty_vault_out_of_the_revenue_index() {
 		assert!(RevenuePerFrameByVault::<Test>::contains_key(1));
 		assert_eq!(RevenuePerFrameByVaultCount::<Test>::get(), 1);
 		assert_eq!(RevenuePerFrameByVault::<Test>::iter_keys().count(), 1);
+	});
+}
+
+#[test]
+fn vault_collection_clears_gross_revenue_and_reports_the_commitment_payout() {
+	new_test_ext().execute_with(|| {
+		System::set_block_number(1);
+		set_argons(1, 1_000_000);
+		assert_ok!(Vaults::create(RuntimeOrigin::signed(1), default_vault()));
+		record_vault_earnings(1, 100);
+
+		assert_eq!(Vaults::collect_earnings(&1, 100, 60), Ok(true));
+		assert_eq!(RevenuePerFrameByVault::<Test>::get(1)[0].uncollected_revenue, 0);
+		System::assert_has_event(
+			Event::<Test>::VaultCollected {
+				vault_id: 1,
+				collected_revenue_microgons: 60,
+				gross_revenue_microgons: 100,
+			}
+			.into(),
+		);
 	});
 }
 

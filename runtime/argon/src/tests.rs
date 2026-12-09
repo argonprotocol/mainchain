@@ -587,10 +587,13 @@ fn deferred_repayment_preserves_principal_and_backs_bonuses_for_collect() {
 				.collect_accrued;
 			assert_eq!(accrued.stabilizer_buy_earnings, ordinary_reward);
 			assert_eq!(accrued.liquid_repayment_earnings, repayment_reward);
+			let share = AccountCommitments::reward_share(&owner);
+			let paid_ordinary_reward = share.mul_floor(ordinary_reward);
+			let paid_repayment_reward = share.mul_floor(repayment_reward);
 			assert_ok!(TreasuryPositions::collect(RuntimeOrigin::signed(owner.clone())));
 			assert_eq!(
 				Balances::free_balance(&owner),
-				expected_refund - held_refund + ordinary_reward + repayment_reward
+				expected_refund - held_refund + paid_ordinary_reward + paid_repayment_reward
 			);
 			assert_eq!(
 				pallet_mint::MintedBitcoinMicrogons::<Runtime>::get(),
@@ -598,12 +601,13 @@ fn deferred_repayment_preserves_principal_and_backs_bonuses_for_collect() {
 			);
 			assert_eq!(
 				Balances::total_issuance(),
-				issuance - expected_burn + ordinary_reward + repayment_reward
+				issuance - expected_burn + paid_ordinary_reward + paid_repayment_reward
 			);
 			if reward_bid.is_some() {
 				assert_eq!(
 					RewardReserves::<Runtime>::get().liquidity_buys,
-					treasury_budget - ordinary_reward
+					treasury_budget - paid_ordinary_reward + repayment_reward -
+						paid_repayment_reward
 				);
 			}
 			assert_eq!(
@@ -625,71 +629,101 @@ fn gateway_proof_weight_includes_each_authoritys_collateral_work() {
 		GatewayActivityState, MintingAuthorityCollateral, TransferOutOfArgonFinalized,
 	};
 	use argon_primitives::{
-		EthereumAccountStorageProof, TreasuryPoolProvider, TreasuryPoolProviderWeightInfo,
+		vault::{BitcoinVaultProvider, BitcoinVaultProviderWeightInfo},
+		EthereumAccountStorageProof, GatewayTransferObserver, GatewayTransferObserverWeightInfo,
+		TreasuryPoolProvider, TreasuryPoolProviderWeightInfo,
 	};
 	use frame_support::dispatch::GetDispatchInfo;
-	use pallet_crosschain_transfer::GatewayActivityStorageProof;
+	use pallet_crosschain_transfer::{Config as GatewayConfig, GatewayActivityStorageProof};
 
-	let mut weights = Vec::new();
-	for rows in 0..=2 {
-		let event = TransferOutOfArgonFinalized {
-			transferId: alloy_primitives::B256::ZERO,
-			token: alloy_primitives::Address::repeat_byte(1),
-			amount: 1,
-			mintingCollateral: (0..rows)
-				.map(|index| MintingAuthorityCollateral {
-					signingKey: alloy_primitives::Address::repeat_byte(index + 1),
-					microgonCollateral: 1,
-					micronotCollateral: 1,
-				})
-				.collect(),
-			gatewayState: GatewayActivityState {
-				gatewayActivityNonce: 1,
-				argonApprovalsNonce: 0,
-				argonCirculation: 0,
-				argonotCirculation: 0,
-			},
-		};
-		let proof = GatewayActivityStorageProof {
-			locator_index: 0,
-			activity_root_seed: H256::zero(),
-			storage_proof: EthereumAccountStorageProof {
-				execution_block_proof: EthereumExecutionBlockProof {
-					anchor_block_hash: H256::zero(),
-					target_to_anchor_header_chain: Default::default(),
+	let mut ext =
+		sp_io::TestExternalities::new(RuntimeGenesisConfig::default().build_storage().unwrap());
+	ext.execute_with(|| {
+		let mut weights = Vec::new();
+		for rows in 0..=2 {
+			let event = TransferOutOfArgonFinalized {
+				transferId: alloy_primitives::B256::ZERO,
+				token: alloy_primitives::Address::repeat_byte(1),
+				amount: 1,
+				mintingCollateral: (0..rows)
+					.map(|index| MintingAuthorityCollateral {
+						signingKey: alloy_primitives::Address::repeat_byte(index + 1),
+						microgonCollateral: 1,
+						micronotCollateral: 1,
+					})
+					.collect(),
+				gatewayState: GatewayActivityState {
+					gatewayActivityNonce: 1,
+					argonApprovalsNonce: 0,
+					argonCirculation: 0,
+					argonotCirculation: 0,
 				},
-				account_proof: Default::default(),
-				storage_proof: Default::default(),
-				slots: Default::default(),
-			},
-			activity_logs: vec![EthereumLog {
-				address: H160::repeat_byte(2),
-				topics: vec![H256::from(TransferOutOfArgonFinalized::SIGNATURE_HASH.0)]
-					.try_into()
-					.unwrap(),
-				data: event.encode_data().try_into().unwrap(),
-			}]
-			.try_into()
-			.unwrap(),
-		};
-		let call = pallet_crosschain_transfer::Call::<Runtime>::prove_gateway_activity_storage {
-			source_chain: SourceChain::Ethereum,
-			previous_gateway_activity_nonce: 0,
-			proof,
-		};
-		weights.push(call.get_dispatch_info().call_weight);
-	}
+			};
+			let proof = GatewayActivityStorageProof {
+				locator_index: 0,
+				activity_root_seed: H256::zero(),
+				storage_proof: EthereumAccountStorageProof {
+					execution_block_proof: EthereumExecutionBlockProof {
+						anchor_block_hash: H256::zero(),
+						target_to_anchor_header_chain: Default::default(),
+					},
+					account_proof: Default::default(),
+					storage_proof: Default::default(),
+					slots: Default::default(),
+				},
+				activity_logs: vec![EthereumLog {
+					address: H160::repeat_byte(2),
+					topics: vec![H256::from(TransferOutOfArgonFinalized::SIGNATURE_HASH.0)]
+						.try_into()
+						.unwrap(),
+					data: event.encode_data().try_into().unwrap(),
+				}]
+				.try_into()
+				.unwrap(),
+			};
+			let call =
+				pallet_crosschain_transfer::Call::<Runtime>::prove_gateway_activity_storage {
+					source_chain: SourceChain::Ethereum,
+					previous_gateway_activity_nonce: 0,
+					proof,
+				};
+			weights.push(call.get_dispatch_info().call_weight);
+		}
 
-	type TreasuryWeights = <<Runtime as pallet_crosschain_transfer::Config>::TreasuryPoolProvider as TreasuryPoolProvider<AccountId>>::Weights;
-	let first_authority = weights[1].saturating_sub(weights[0]);
-	assert!(first_authority.all_gte(TreasuryWeights::burn_encumbered_bond_microgons()));
-	assert!(first_authority.ref_time() > 0);
-	assert_eq!(weights[2].saturating_sub(weights[1]), first_authority);
+		type TreasuryWeights =
+			<<Runtime as GatewayConfig>::TreasuryPoolProvider as TreasuryPoolProvider<AccountId>>::Weights;
+		type VaultWeights =
+			<<Runtime as GatewayConfig>::VaultProvider as BitcoinVaultProvider>::Weights;
+		type ObserverWeights =
+			<<Runtime as GatewayConfig>::GatewayTransferObserver as GatewayTransferObserver<
+				AccountId,
+				Balance,
+			>>::Weights;
+		let notification = ObserverWeights::on_transfer_out_finalized();
+		let proof_weight = weights[0].saturating_sub(notification);
+		let burn = TreasuryWeights::burn_encumbered_bond_microgons()
+			.saturating_add(VaultWeights::burn_encumbered_argonots());
+		let release = TreasuryWeights::release_encumbered_bond_microgons()
+			.saturating_add(VaultWeights::release_encumbered_argonots());
+
+		// Local settlement includes one notification; external consumption burns each row.
+		// Whichever branch dominates, every authority's complete collateral work is covered.
+		for (rows, weight) in weights.into_iter().enumerate() {
+			let burn_path = proof_weight.saturating_add(burn.saturating_mul(rows as u64));
+			assert!(weight.all_gte(burn_path));
+
+			let release_path = proof_weight
+				.saturating_add(release.saturating_mul(rows as u64))
+				.saturating_add(notification);
+			assert!(weight.all_gte(release_path));
+		}
+	});
 }
 
 #[test]
 fn closed_stabilizer_value_finalizes_after_treasury_funds_the_frame() {
 	use argon_primitives::treasury::StabilizerPoolRewardProvider;
+	use pallet_account_commitments::CirculationAtFrameStart;
 	use pallet_stabilizer_pools::{ClosedFrameRewardValue, PendingFrameRewardValue};
 	use pallet_treasury::{StabilizerPoolRewardFrame, StabilizerPoolRewardFrames};
 
@@ -707,7 +741,12 @@ fn closed_stabilizer_value_finalizes_after_treasury_funds_the_frame() {
 		));
 
 		type SlotEvents = <Runtime as pallet_mining_slot::Config>::SlotEvents;
+		let issuance_before_settlement = Balances::total_issuance();
 		SlotEvents::on_frame_start(7);
+		let issuance_after_settlement = Balances::total_issuance();
+		assert!(issuance_after_settlement < issuance_before_settlement);
+		assert_eq!(CirculationAtFrameStart::<Runtime>::get(), Some(issuance_after_settlement));
+
 		// Supply the frozen value independently of this fixture's absent Uniswap prices.
 		PendingFrameRewardValue::<Runtime>::put(ClosedFrameRewardValue {
 			frame_id: 6,

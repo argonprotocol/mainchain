@@ -12,6 +12,7 @@ mod mock;
 mod test;
 pub mod weights;
 
+use argon_primitives::TxSponsor;
 pub use check_fee_wrapper::*;
 use core::marker::PhantomData;
 use frame_support::traits::OriginTrait;
@@ -19,13 +20,47 @@ pub use pallet::*;
 use pallet_prelude::*;
 pub use weights::*;
 
+/// Runtime-owned fee access for a complete submission. Native dispatch keeps its authority;
+/// this filter only selects fee treatment and rejects requests already satisfied on chain.
+pub trait FeeCallFilter<T: Config> {
+	/// Reject requests already satisfied on chain; repeated immediately before charging.
+	fn ensure_fresh(
+		call: &T::RuntimeCall,
+		signer: Option<&T::AccountId>,
+	) -> Result<(), TransactionValidityError>;
+	/// Select a whole-submission pool key without reserving skipped children's keys.
+	fn pool_key(call: &T::RuntimeCall, signer: Option<&T::AccountId>) -> Option<Vec<u8>>;
+	/// Select an explicitly authorized fee payer without changing the dispatch origin.
+	fn sponsor(
+		signer: &T::AccountId,
+		call: &T::RuntimeCall,
+	) -> Option<TxSponsor<T::AccountId, T::Balance>>;
+	/// Whether successful outer dispatch qualifies for a transaction-fee refund.
+	fn refund_fee_on_success(call: &T::RuntimeCall) -> bool;
+	/// Full inspection cost, including the inclusion-time freshness recheck.
+	fn weight(call: &T::RuntimeCall) -> Weight;
+
+	#[cfg(feature = "runtime-benchmarks")]
+	fn benchmark_sponsor_call(
+		_signer: &T::AccountId,
+		_real: &T::AccountId,
+		_calls: u32,
+	) -> Option<T::RuntimeCall> {
+		None
+	}
+	#[cfg(feature = "runtime-benchmarks")]
+	fn benchmark_refund_call(_calls: u32) -> Option<T::RuntimeCall> {
+		None
+	}
+}
+
 #[frame_support::pallet]
 pub mod pallet {
 	use super::*;
 	use pallet_prelude::argon_primitives::{
-		CallFeeRefundProvider, CallTxPoolKeyProvider, CallTxValidityProvider,
-		CurrentTransactionFeeProvider, CurrentTransactionFeeProviderWeightInfo,
-		FeelessCallTxPoolKeyProvider, FeelessCallWeightInfo, TransactionSponsorProvider,
+		CallTxPoolKeyProvider, CallTxValidityProvider, CurrentTransactionFeeProvider,
+		CurrentTransactionFeeProviderWeightInfo, FeelessCallTxPoolKeyProvider,
+		FeelessCallWeightInfo,
 	};
 
 	#[pallet::config]
@@ -51,24 +86,14 @@ pub mod pallet {
 		/// to prevent multiple instances from entering the tx pool
 		type FeelessCallTxPoolKeyProviders: FeelessCallTxPoolKeyProvider<Self::RuntimeCall>;
 
-		/// Provides call-level tx pool keys for requests that should be mutually exclusive in the
-		/// pool even when they are not statically feeless or sponsor delegated.
+		/// Owning pallets that supply pool keys after the call filter resolves native wrappers.
 		type CallTxPoolKeyProviders: CallTxPoolKeyProvider<Self::RuntimeCall, Self::AccountId>;
 
-		/// Provides best-state-aware stale checks for calls that should be rejected before
-		/// inclusion once another transaction has already satisfied the same logical request.
+		/// Owning pallets that check freshness after the call filter resolves native wrappers.
 		type CallTxValidityProviders: CallTxValidityProvider<Self::RuntimeCall, Self::AccountId>;
 
-		/// Provides transaction sponsors for transactions
-		type TransactionSponsorProviders: TransactionSponsorProvider<
-			Self::AccountId,
-			Self::RuntimeCall,
-			Self::Balance,
-		>;
-
-		/// Provides runtime-owned call combinations that should refund their fee after successful
-		/// dispatch.
-		type CallFeeRefundProviders: CallFeeRefundProvider<Self::RuntimeCall>;
+		/// Resolve fee access through the runtime's shared call traversal.
+		type CallFilter: FeeCallFilter<Self>;
 	}
 
 	#[pallet::pallet]

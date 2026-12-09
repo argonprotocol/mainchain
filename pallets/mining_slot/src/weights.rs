@@ -5,7 +5,7 @@ use argon_primitives::{
 		OperationalAccountProvider, OperationalAccountProviderWeightInfo, PriceProviderWeightInfo,
 		TickProvider, TickProviderWeightInfo,
 	},
-	PriceProvider,
+	AccountCommitmentsProviderWeightInfo, PriceProvider,
 };
 use core::marker::PhantomData;
 use pallet_prelude::*;
@@ -56,6 +56,7 @@ pub trait WeightInfo {
 	// Event handlers
 	fn block_seal_read_vote() -> Weight;
 	fn provider_has_active_rewards_account_seat() -> Weight;
+	fn provider_has_outstanding_bids(b: u32, a: u32) -> Weight;
 	fn provider_get_block_rewards_account() -> Weight;
 	fn provider_is_compute_block_eligible_for_rewards() -> Weight;
 }
@@ -254,6 +255,10 @@ where
 		Base::provider_has_active_rewards_account_seat()
 	}
 
+	fn provider_has_outstanding_bids(b: u32, a: u32) -> Weight {
+		Base::provider_has_outstanding_bids(b, a)
+	}
+
 	fn provider_get_block_rewards_account() -> Weight {
 		Base::provider_get_block_rewards_account()
 	}
@@ -276,9 +281,23 @@ impl<T: crate::Config> MiningFrameTransitionProviderWeightInfo for ProviderWeigh
 	}
 }
 
+impl<T: crate::Config> AccountCommitmentsProviderWeightInfo for ProviderWeightAdapter<T> {
+	fn ensure_principal_exit_allowed(accounts: u32) -> Weight {
+		<Self as MiningSlotProviderWeightInfo>::has_outstanding_bids(accounts)
+	}
+}
+
 impl<T: crate::Config> MiningSlotProviderWeightInfo for ProviderWeightAdapter<T> {
 	fn has_active_rewards_account_seat() -> Weight {
 		T::WeightInfo::provider_has_active_rewards_account_seat()
+	}
+
+	fn has_outstanding_bids(accounts: u32) -> Weight {
+		let batches = T::BidRevealBlocks::get().saturating_add(1);
+		T::WeightInfo::provider_has_outstanding_bids(
+			batches.saturating_mul(T::MaxBidsPerBlock::get()),
+			accounts,
+		)
 	}
 }
 
@@ -303,6 +322,10 @@ impl<T: crate::Config> BlockRewardAccountsProviderWeightInfo for ProviderWeightA
 
 // For backwards compatibility and tests.
 impl WeightInfo for () {
+	fn provider_has_outstanding_bids(_: u32, _: u32) -> Weight {
+		Weight::zero()
+	}
+
 	fn live_auction_with_unfunded_openings() -> Weight {
 		Weight::zero()
 	}

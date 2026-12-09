@@ -115,12 +115,12 @@ impl pallet_utility::Config for Test {
 }
 
 impl Config for Test {
+	type CallDispatcher = ();
+	type AccountCommitments = ();
 	type CurrentTick = CurrentTick;
-	type CallAuthorizationPolicy = TestPolicy;
+	type CallFilter = TestPolicy;
 	type Signature = ApprovalSignature;
 	type SigningPayload = SigningPayload;
-	type MaxCallDepth = ConstU32<16>;
-	type MaxCalls = ConstU32<128>;
 	type MaxSigners = ConstU32<8>;
 	type MaxApprovals = ConstU32<26>;
 	type MaxApprovalLifetime = ConstU64<100>;
@@ -161,11 +161,113 @@ impl ApprovalPayloadProvider<RuntimeCall> for SigningPayload {
 /// Argon's business rules and linked-account lookups are tested against the real runtimes.
 pub struct TestPolicy;
 
-impl AccountSecurityPolicy<Test> for TestPolicy {
-	fn inspection_weight(_: &RuntimeCall) -> Weight {
+impl AccountCallFilter<Test> for TestPolicy {
+	fn ensure_allowed(
+		account: &AccountId,
+		call: &RuntimeCall,
+		authorization_group: Option<&AccountId>,
+	) -> Result<(), Error<Test>> {
+		use argon_call_access::{CallTraversal, InspectionError};
+		let mut inspection = AuthorizationInspection::default();
+		CallTraversal::new(16, 128)
+			.inspect::<Test, _>(
+				call,
+				account,
+				true,
+				0,
+				&mut |call, account, executes, depth, structure| {
+					let context = AuthorizationContext {
+						account: account.clone(),
+						authorized_group: authorization_group.cloned(),
+						executes,
+					};
+					let mut requirements = Self::requirements(call, &context)?;
+					if let Some(voter) = structure.voting_account(account) {
+						requirements.insert(0, CallRequirement::ChangesMultisigApprovals(voter));
+					}
+					AccountSecurity::check_call_requirements(
+						call,
+						&context,
+						depth,
+						structure.is_leaf(),
+						requirements,
+						&mut inspection,
+					)
+				},
+			)
+			.map_err(|error| match error {
+				InspectionError::CallLimitExceeded => Error::<Test>::CallLimitExceeded,
+				InspectionError::InvalidLookup => Error::<Test>::InvalidProxy,
+				InspectionError::Policy(error) => error,
+			})?;
+		AccountSecurity::ensure_inspection_authorized(&inspection)
+	}
+	fn weight(_: &RuntimeCall) -> Weight {
+		Weight::zero()
+	}
+	fn primary_account(account: &AccountId) -> AccountId {
+		account.clone()
+	}
+
+	fn primary_accounts(account: &AccountId) -> Vec<AccountId> {
+		vec![account.clone()]
+	}
+
+	fn fee_accounts(owner: &AccountId) -> Vec<AccountId> {
+		pallet_proxy::Proxies::<Test>::get(owner)
+			.0
+			.into_iter()
+			.filter(|proxy| proxy.proxy_type == ProxyType::Mining)
+			.map(|proxy| proxy.delegate)
+			.collect()
+	}
+
+	fn max_primary_accounts() -> u32 {
+		1
+	}
+
+	fn max_fee_accounts() -> u32 {
+		8
+	}
+
+	fn primary_account_weight() -> Weight {
 		Weight::zero()
 	}
 
+	fn primary_accounts_weight() -> Weight {
+		Weight::zero()
+	}
+
+	fn fee_accounts_weight() -> Weight {
+		Weight::zero()
+	}
+
+	#[cfg(feature = "runtime-benchmarks")]
+	fn prepare_benchmark_fee_account(_: &AccountId, _: u32) {}
+
+	#[cfg(feature = "runtime-benchmarks")]
+	fn prepare_benchmark_fee_roles(owner: &AccountId, wallets: &[AccountId]) {
+		use pallet_proxy::{Proxies, ProxyDefinition};
+
+		let mut proxies = wallets
+			.iter()
+			.map(|wallet| ProxyDefinition {
+				delegate: wallet.clone(),
+				proxy_type: ProxyType::Mining,
+				delay: 0,
+			})
+			.collect::<Vec<_>>();
+		proxies.sort_unstable();
+		Proxies::<Test>::mutate(owner, |(definitions, _)| {
+			*definitions = proxies.try_into().unwrap();
+		});
+	}
+
+	#[cfg(feature = "runtime-benchmarks")]
+	fn prepare_benchmark_account(_: &AccountId, _: &AccountId) {}
+}
+
+impl TestPolicy {
 	fn requirements(
 		call: &RuntimeCall,
 		context: &AuthorizationContext<Test>,
@@ -187,13 +289,6 @@ impl AccountSecurityPolicy<Test> for TestPolicy {
 			_ => vec![],
 		})
 	}
-
-	fn default_account(account: &AccountId) -> AccountId {
-		account.clone()
-	}
-
-	#[cfg(feature = "runtime-benchmarks")]
-	fn prepare_benchmark_account(_: &AccountId, _: &AccountId) {}
 }
 
 pub fn externalities() -> TestState {
@@ -243,7 +338,7 @@ pub fn policy(seeds: &[u8], quorum: u16, recovery: u8) -> Policy<Test> {
 }
 
 pub fn authorization(account: &AccountId) -> Authorization<Test> {
-	let group = TestPolicy::default_account(account);
+	let group = AccountSecurity::default_account(account);
 	let policy = Registrations::<Test>::get(&group).map(|registration| registration.policy);
 	Authorization {
 		nonce: NextNonce::<Test>::get(&group),
@@ -264,6 +359,21 @@ pub fn registration_call(main: u8, policy: Policy<Test>) -> RuntimeCall {
 		quorum: policy.quorum,
 		recovery_account: policy.recovery_account,
 		recovery_delay: policy.recovery_delay,
+		fee_wallets: Default::default(),
+		authorization: authorization(&account(main)),
+		approvals: Default::default(),
+	})
+}
+
+pub fn link_fee_wallets_call(main: u8, wallets: &[u8]) -> RuntimeCall {
+	RuntimeCall::AccountSecurity(Call::link_fee_wallets {
+		account: account(main),
+		fee_wallets: wallets
+			.iter()
+			.map(|wallet| account(*wallet))
+			.collect::<Vec<_>>()
+			.try_into()
+			.unwrap(),
 		authorization: authorization(&account(main)),
 		approvals: Default::default(),
 	})
@@ -319,6 +429,7 @@ pub fn sign_call(mut call: RuntimeCall, seeds: &[u8]) -> RuntimeCall {
 	};
 	match security {
 		Call::register { approvals, .. } |
+		Call::link_fee_wallets { approvals, .. } |
 		Call::update_policy { approvals, .. } |
 		Call::cancel_policy_update { approvals, .. } |
 		Call::execute { approvals, .. } => *approvals = signatures,

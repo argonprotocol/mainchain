@@ -5,7 +5,8 @@ extern crate alloc;
 use alloc::{boxed::Box, vec, vec::Vec};
 use argon_primitives::{
 	account_security::{composite::KeySignature, ApprovalSignature},
-	AccountSecurityProvider, AccountSecurityProviderWeightInfo,
+	AccountCommitmentsProvider, AccountSecurityProvider, CallDispatcher,
+	OperationalRegistrationHook, OperationalRegistrationHookWeightInfo,
 };
 use core::{iter::once, marker::PhantomData};
 use frame_support::{
@@ -17,10 +18,7 @@ use frame_support::{
 };
 use frame_system::{Account as SystemAccount, Config as SystemConfig, Pallet as System};
 pub use pallet::*;
-use pallet_multisig::{Call as MultisigCall, Config as MultisigConfig};
 use pallet_prelude::*;
-use pallet_proxy::{Call as ProxyCall, Config as ProxyConfig};
-use pallet_utility::{Call as UtilityCall, Config as UtilityConfig};
 use sp_runtime::{
 	traits::{
 		DispatchOriginOf, IdentifyAccount, Implication, TransactionExtension, ValidateResult,
@@ -36,8 +34,8 @@ pub mod migrations;
 mod mock;
 #[cfg(test)]
 mod tests;
-mod traversal;
 mod types;
+mod wallets;
 mod weights;
 
 #[cfg(feature = "runtime-benchmarks")]
@@ -46,27 +44,47 @@ mod benchmarking;
 pub use argon_primitives::account_security::{ApprovalKind, ApprovalSigner};
 pub use weights::WeightInfo;
 
+use types::ApprovalStatus;
 pub use types::{
-	Approval, Authorization, AuthorizationContext, CallRequirement, PendingPolicyUpdate, Policy,
-	Registration,
+	Approval, Authorization, AuthorizationContext, AuthorizationInspection, CallRequirement,
+	PendingPolicyUpdate, Policy, Registration,
 };
-use types::{ApprovalStatus, AuthorizationInspection};
 
 pub type RuntimeCallOf<T> = <T as SystemConfig>::RuntimeCall;
 
 const STORAGE_VERSION: StorageVersion = StorageVersion::new(1);
 
-/// Business rules are runtime-owned; this pallet owns proofs, policy changes and wrapper traversal.
-pub trait AccountSecurityPolicy<T: Config> {
-	/// Storage-free upper bound for this call's business rules, excluding native wrappers.
-	fn inspection_weight(call: &RuntimeCallOf<T>) -> Weight;
-	fn requirements(
+/// Runtime-owned call access and account roles. This pallet owns consent, proofs and nonces.
+pub trait AccountCallFilter<T: Config> {
+	/// Check a complete call for the effective signed account and candidate approval group.
+	fn ensure_allowed(
+		account: &T::AccountId,
 		call: &RuntimeCallOf<T>,
-		context: &AuthorizationContext<T>,
-	) -> Result<Vec<CallRequirement<T::AccountId>>, Error<T>>;
-	fn default_account(account: &T::AccountId) -> T::AccountId;
+		authorization_group: Option<&T::AccountId>,
+	) -> Result<(), Error<T>>;
+	/// Upper bound for call traversal, account lookups and authorization checks.
+	fn weight(call: &RuntimeCallOf<T>) -> Weight;
 
-	/// Prepares the runtime's real default-account lookup, including linked-member reads.
+	/// Resolve primary operational roles using their existing registration indexes.
+	fn primary_account(account: &T::AccountId) -> T::AccountId;
+	fn primary_accounts(account: &T::AccountId) -> Vec<T::AccountId>;
+	/// Current vault delegates and mining-bid fee proxies eligible for consented financial linking.
+	fn fee_accounts(owner: &T::AccountId) -> Vec<T::AccountId>;
+	fn max_primary_accounts() -> u32;
+	fn max_fee_accounts() -> u32;
+	/// Source reads outside the registry's measured index-update operation.
+	fn primary_account_weight() -> Weight;
+	fn primary_accounts_weight() -> Weight;
+	fn fee_accounts_weight() -> Weight;
+
+	/// Populate the owning pallets' largest valid records for a singleton fee wallet.
+	#[cfg(feature = "runtime-benchmarks")]
+	fn prepare_benchmark_fee_account(account: &T::AccountId, index: u32);
+
+	/// Assign eligible native roles for the wallets whose consent is benchmarked.
+	#[cfg(feature = "runtime-benchmarks")]
+	fn prepare_benchmark_fee_roles(owner: &T::AccountId, wallets: &[T::AccountId]);
+
 	#[cfg(feature = "runtime-benchmarks")]
 	fn prepare_benchmark_account(member: &T::AccountId, default_account: &T::AccountId);
 }
@@ -87,25 +105,22 @@ pub mod pallet {
 	#[pallet::config]
 	pub trait Config:
 		polkadot_sdk::frame_system::Config<
-			RuntimeCall: Dispatchable<PostInfo = PostDispatchInfo>
-			                 + From<Call<Self>>
-			                 + IsSubType<ProxyCall<Self>>
-			                 + IsSubType<MultisigCall<Self>>
-			                 + IsSubType<UtilityCall<Self>>
-			                 + IsSubType<Call<Self>>,
-		> + ProxyConfig<RuntimeCall = RuntimeCallOf<Self>>
-		+ MultisigConfig<RuntimeCall = RuntimeCallOf<Self>>
-		+ UtilityConfig<RuntimeCall = RuntimeCallOf<Self>>
+		RuntimeCall: Dispatchable<PostInfo = PostDispatchInfo>
+		                 + From<Call<Self>>
+		                 + IsSubType<Call<Self>>,
+	>
 	{
-		type CallAuthorizationPolicy: AccountSecurityPolicy<Self>;
+		/// Dispatches an approved child together with its economic withdrawal checks.
+		type CallDispatcher: CallDispatcher<RuntimeCallOf<Self>>;
+		/// Investment accounting notified explicitly when a wallet joins or leaves the group.
+		type AccountCommitments: AccountCommitmentsProvider<Self::AccountId, RuntimeCallOf<Self>>;
+		type CallFilter: AccountCallFilter<Self>;
 		type SigningPayload: ApprovalPayloadProvider<RuntimeCallOf<Self>>;
 		type Signature: Parameter
 			+ Member
 			+ MaxEncodedLen
 			+ AsRef<ApprovalSignature>
 			+ Verify<Signer: IdentifyAccount<AccountId = Self::AccountId>>;
-		type MaxCallDepth: Get<u32>;
-		type MaxCalls: Get<u32>;
 		type MaxSigners: Get<u32>;
 		/// Allows the old quorum, new signers and a relayed main-account proof in one update.
 		type MaxApprovals: Get<u32>;
@@ -127,6 +142,13 @@ pub mod pallet {
 	pub type Registrations<T: Config> =
 		StorageMap<_, Blake2_128Concat, T::AccountId, Registration<T>>;
 
+	/// Consented fee wallet to its owning primary wallet. Group defaults map to themselves.
+	/// The self entry marks index initialization; membership grants no signing authority.
+	/// Forward relationships remain in operational, vault and proxy registrations.
+	#[pallet::storage]
+	pub type ManagedWalletOwnerByAccount<T: Config> =
+		StorageMap<_, Blake2_128Concat, T::AccountId, T::AccountId>;
+
 	/// Next group authorization nonce. Never removed or reset by policy changes or linking.
 	#[pallet::storage]
 	pub type NextNonce<T: Config> = StorageMap<_, Blake2_128Concat, T::AccountId, u64, ValueQuery>;
@@ -147,6 +169,9 @@ pub mod pallet {
 		UnsupportedComposition,
 		/// Nested depth, call count, or a native multisig's signatory count exceeds its limit.
 		CallLimitExceeded,
+		/// A fee wallet is already owned by another group, protected independently, or owns other
+		/// wallets.
+		ManagedWalletAlreadyLinked,
 		/// Linking would discard a participant's policy or backup authority.
 		IncompatibleAccountProtection,
 		/// The default account has not enrolled protection.
@@ -183,6 +208,9 @@ pub mod pallet {
 		RecoveryDelayActive,
 		/// Adding the configured delay to the current tick would overflow.
 		TickOverflow,
+		/// A requested wallet is not a current vault delegate or mining-bid fee proxy of this
+		/// group.
+		NotFeeWallet,
 	}
 
 	#[pallet::event]
@@ -212,14 +240,23 @@ pub mod pallet {
 			account: T::AccountId,
 			nonce: u64,
 		},
+		/// Fee wallets explicitly accepted financial membership; no signing authority is granted.
+		FeeWalletsLinked {
+			account: T::AccountId,
+			wallets: BoundedVec<T::AccountId, T::MaxApprovals>,
+		},
 	}
 
 	#[pallet::call]
 	impl<T: Config> Pallet<T> {
 		/// Enroll the approval policy and backup atomically; every initial authority must accept.
 		/// Policy fields stay flat so hardware wallets can label the choices being approved.
+		/// Optional fee wallets must hold a current delegate/proxy role and also sign this call.
 		#[pallet::call_index(0)]
-		#[pallet::weight(<T as Config>::WeightInfo::register().saturating_add(Pallet::<T>::approval_weight(approvals)))]
+		#[pallet::weight(
+			<T as Config>::WeightInfo::register().saturating_add(Pallet::<T>::wallet_update_weight(0))
+				.saturating_add(Pallet::<T>::approval_weight(approvals))
+		)]
 		pub fn register(
 			origin: OriginFor<T>,
 			account: T::AccountId,
@@ -227,22 +264,25 @@ pub mod pallet {
 			quorum: u16,
 			recovery_account: ApprovalSigner<T::AccountId>,
 			recovery_delay: Tick,
+			fee_wallets: BoundedVec<T::AccountId, T::MaxApprovals>,
 			authorization: Authorization<T>,
 			approvals: BoundedVec<Approval<T>, T::MaxApprovals>,
 		) -> DispatchResult {
 			let submitter = ensure_signed(origin)?;
-			let policy = Policy { signers, quorum, recovery_account, recovery_delay };
+			let policy = Policy::<T> { signers, quorum, recovery_account, recovery_delay };
+
 			Self::ensure_default(&account)?;
 			ensure!(!Registrations::<T>::contains_key(&account), Error::<T>::AlreadyRegistered);
-			Self::check_authorization(&account, &authorization)?;
 			Self::validate_policy(&account, &policy)?;
+			Self::check_authorization(&account, &authorization)?;
 
 			let call = Call::<T>::register {
 				account: account.clone(),
 				signers: policy.signers.clone(),
 				quorum: policy.quorum,
 				recovery_account: policy.recovery_account.clone(),
-				recovery_delay: policy.recovery_delay,
+				recovery_delay,
+				fee_wallets: fee_wallets.clone(),
 				authorization: authorization.clone(),
 				approvals: BoundedVec::default(),
 			}
@@ -257,6 +297,16 @@ pub mod pallet {
 				Error::<T>::ApprovalRequired
 			);
 
+			for wallet in &fee_wallets {
+				ensure!(
+					ApprovalSigner::from(wallet.clone()).is_approved_by(&signers),
+					Error::<T>::ApprovalRequired
+				);
+			}
+			Self::sync_wallets(&account, &account, &[], &fee_wallets)?;
+			ManagedWalletOwnerByAccount::<T>::insert(&account, &account);
+			Self::validate_policy(&account, &policy)?;
+
 			Self::store_policy(&account, policy)?;
 			Self::consume_nonce(&authorization)?;
 			Self::deposit_event(Event::Registered { account });
@@ -266,7 +316,11 @@ pub mod pallet {
 		/// after the current tick delay; replacing the backup or delay uses the current quorum
 		/// after that same delay. Main consent and new authorities' acceptance are always required.
 		#[pallet::call_index(1)]
-		#[pallet::weight(<T as Config>::WeightInfo::update_policy().max(<T as Config>::WeightInfo::schedule_policy_update()).saturating_add(Pallet::<T>::approval_weight(approvals)))]
+		#[pallet::weight(
+			<T as Config>::WeightInfo::update_policy()
+				.max(<T as Config>::WeightInfo::schedule_policy_update())
+				.saturating_add(Pallet::<T>::approval_weight(approvals))
+		)]
 		pub fn update_policy(
 			origin: OriginFor<T>,
 			account: T::AccountId,
@@ -278,7 +332,8 @@ pub mod pallet {
 			approvals: BoundedVec<Approval<T>, T::MaxApprovals>,
 		) -> DispatchResult {
 			let submitter = ensure_signed(origin)?;
-			let policy = Policy { signers, quorum, recovery_account, recovery_delay };
+			let policy = Policy::<T> { signers, quorum, recovery_account, recovery_delay };
+
 			Self::ensure_default(&account)?;
 			Self::check_authorization(&account, &authorization)?;
 			let current = Registrations::<T>::get(&account).ok_or(Error::<T>::NotRegistered)?;
@@ -360,7 +415,13 @@ pub mod pallet {
 		/// Every execution consumes the group's approval nonce and therefore requires quorum,
 		/// even when the child could also be submitted directly without approval.
 		#[pallet::call_index(2)]
-		#[pallet::weight(<T as Config>::WeightInfo::execute(call.encoded_size() as u32).saturating_add(Pallet::<T>::approval_weight(approvals)).saturating_add(Pallet::<T>::authorization_weight(call)).saturating_add(call.get_dispatch_info().call_weight))]
+		#[pallet::weight(
+			<T as Config>::WeightInfo::execute(call.encoded_size() as u32)
+				.saturating_add(Pallet::<T>::approval_weight(approvals))
+				.saturating_add(T::CallFilter::weight(call))
+				.saturating_add(call.get_dispatch_info().call_weight)
+				.saturating_add(T::CallDispatcher::weight(call))
+		)]
 		pub fn execute(
 			origin: OriginFor<T>,
 			account: T::AccountId,
@@ -372,12 +433,7 @@ pub mod pallet {
 			Self::check_authorization(&account, &authorization)?;
 			let current =
 				Registrations::<T>::get(&authorization.group).ok_or(Error::<T>::NotRegistered)?;
-			let context = AuthorizationContext {
-				account: account.clone(),
-				authorized_group: Some(authorization.group.clone()),
-				executes: true,
-			};
-			Self::ensure_call_authorized(&call, &context)?;
+			T::CallFilter::ensure_allowed(&account, &call, Some(&authorization.group))?;
 
 			let security_call = Call::<T>::execute {
 				account: account.clone(),
@@ -391,10 +447,16 @@ pub mod pallet {
 			ensure!(Self::has_quorum(&current.policy, &signers), Error::<T>::ApprovalRequired);
 
 			Self::consume_nonce(&authorization)?;
-			let inspection_weight = Self::authorization_weight(&call);
+			let inspection_weight = T::CallFilter::weight(&call);
 			let execution_weight = <T as Config>::WeightInfo::execute(call.encoded_size() as u32);
-			let info = call.get_dispatch_info();
-			let result = call.dispatch(frame_system::RawOrigin::Signed(account.clone()).into());
+			let mut info = call.get_dispatch_info();
+			let withdrawal_weight = T::CallDispatcher::weight(&call);
+			info.call_weight.saturating_accrue(withdrawal_weight);
+			let result = T::CallDispatcher::dispatch(
+				*call,
+				frame_system::RawOrigin::Signed(account.clone()).into(),
+				false,
+			);
 			let actual_weight = extract_actual_weight(&result, &info);
 			Self::deposit_event(Event::Executed {
 				account,
@@ -448,7 +510,10 @@ pub mod pallet {
 
 		/// Main plus either current authority can veto or withdraw the exact pending update.
 		#[pallet::call_index(4)]
-		#[pallet::weight(<T as Config>::WeightInfo::cancel_policy_update().saturating_add(Pallet::<T>::approval_weight(approvals)))]
+		#[pallet::weight(
+			<T as Config>::WeightInfo::cancel_policy_update()
+				.saturating_add(Pallet::<T>::approval_weight(approvals))
+		)]
 		pub fn cancel_policy_update(
 			origin: OriginFor<T>,
 			account: T::AccountId,
@@ -482,6 +547,55 @@ pub mod pallet {
 			Self::clear_pending_policy(&account);
 			Self::consume_nonce(&authorization)?;
 			Self::deposit_event(Event::PolicyUpdateCancelled { account, nonce: update_nonce });
+			Ok(())
+		}
+
+		/// Accept current vault delegates or mining fee proxies into the financial account group.
+		/// Every supplied wallet signs this exact call. Protected groups also require quorum.
+		/// This works without enrolling an approval policy.
+		#[pallet::call_index(5)]
+		#[pallet::weight(
+			<T as Config>::WeightInfo::link_fee_wallets()
+				.saturating_add(Pallet::<T>::wallet_update_weight(0))
+				.saturating_add(Pallet::<T>::approval_weight(approvals))
+		)]
+		pub fn link_fee_wallets(
+			origin: OriginFor<T>,
+			account: T::AccountId,
+			fee_wallets: BoundedVec<T::AccountId, T::MaxApprovals>,
+			authorization: Authorization<T>,
+			approvals: BoundedVec<Approval<T>, T::MaxApprovals>,
+		) -> DispatchResult {
+			let submitter = ensure_signed(origin)?;
+			Self::ensure_default(&account)?;
+			Self::check_authorization(&account, &authorization)?;
+
+			let call = Call::<T>::link_fee_wallets {
+				account: account.clone(),
+				fee_wallets: fee_wallets.clone(),
+				authorization: authorization.clone(),
+				approvals: BoundedVec::default(),
+			}
+			.into();
+			let signers = Self::verify_approvals(&call, &approvals)?;
+			Self::ensure_main_consent(&submitter, &account, &signers)?;
+			if let Some(registration) = Registrations::<T>::get(&account) {
+				ensure!(
+					Self::has_quorum(&registration.policy, &signers),
+					Error::<T>::ApprovalRequired
+				);
+			}
+			for wallet in &fee_wallets {
+				ensure!(
+					ApprovalSigner::from(wallet.clone()).is_approved_by(&signers),
+					Error::<T>::ApprovalRequired
+				);
+			}
+
+			Self::sync_wallets(&account, &account, &[], &fee_wallets)?;
+			ManagedWalletOwnerByAccount::<T>::insert(&account, &account);
+			Self::consume_nonce(&authorization)?;
+			Self::deposit_event(Event::FeeWalletsLinked { account, wallets: fee_wallets });
 			Ok(())
 		}
 	}
@@ -520,7 +634,7 @@ impl<T: Config + Send + Sync> TransactionExtension<RuntimeCallOf<T>> for CheckAc
 	type Pre = ();
 
 	fn weight(&self, call: &RuntimeCallOf<T>) -> Weight {
-		Pallet::<T>::authorization_weight(call)
+		T::CallFilter::weight(call)
 	}
 
 	fn validate(
@@ -548,12 +662,129 @@ impl<T: Config> Pallet<T> {
 		signer: &T::AccountId,
 		call: &RuntimeCallOf<T>,
 	) -> Result<(), Error<T>> {
-		let context = AuthorizationContext {
-			account: signer.clone(),
-			authorized_group: None,
-			executes: true,
-		};
-		Self::ensure_call_authorized(call, &context)
+		T::CallFilter::ensure_allowed(signer, call, None)
+	}
+
+	/// Check owner consent and runtime-selected requirements for one resolved call.
+	/// Returns false for AccountSecurity entry points, which enforce their own proofs.
+	pub fn check_call_requirements(
+		call: &RuntimeCallOf<T>,
+		context: &AuthorizationContext<T>,
+		depth: u32,
+		is_leaf: bool,
+		requirements: Vec<CallRequirement<T::AccountId>>,
+		inspection: &mut AuthorizationInspection,
+	) -> Result<bool, Error<T>> {
+		let security: Option<&Call<T>> = call.is_sub_type();
+		if let Some(security) = security {
+			if context.authorized_group.is_some() {
+				return Err(Error::<T>::UnsupportedComposition)
+			}
+			if depth != 0 {
+				// Only recovery origins may come through native Proxy/Multisig. Main-account
+				// consent must still be a real detached proof, never an inherited proxy origin.
+				let recovery_origin = match security {
+					Call::register { recovery_account, .. } =>
+						recovery_account.matches_origin(&context.account),
+					Call::update_policy { account, recovery_account, .. } =>
+						recovery_account.matches_origin(&context.account) ||
+							Registrations::<T>::get(account).is_some_and(|registration| {
+								registration
+									.policy
+									.recovery_account
+									.matches_origin(&context.account)
+							}),
+					Call::cancel_policy_update { account, .. } => Registrations::<T>::get(account)
+						.is_some_and(|registration| {
+							registration.policy.recovery_account.matches_origin(&context.account)
+						}),
+					_ => return Err(Error::<T>::UnsupportedComposition),
+				};
+				if !recovery_origin {
+					return Err(Error::<T>::IndirectAuthorization)
+				}
+				inspection.leaf_calls = inspection.leaf_calls.saturating_add(1);
+				inspection.changes_authority = true;
+				inspection.touches_protection = true;
+			}
+			return Ok(false)
+		}
+
+		for requirement in requirements {
+			match requirement {
+				CallRequirement::ChangesMultisigApprovals(account) => {
+					inspection.changes_authority = true;
+					if !inspection.touches_protection {
+						inspection.touches_protection =
+							Self::approval_status(&account, context) != ApprovalStatus::Unprotected;
+					}
+				},
+				CallRequirement::RequireAccountLinkApproval(participants) => {
+					let authorized_registration =
+						context.authorized_group.as_ref().and_then(Registrations::<T>::get);
+
+					for participant in participants {
+						let default_account = Self::default_account(&participant);
+						let Some(registration) = Registrations::<T>::get(default_account) else {
+							continue
+						};
+						inspection.touches_protection = true;
+
+						let Some(authorized_registration) = &authorized_registration else {
+							inspection.missing_approval |= context.executes;
+							continue
+						};
+
+						if authorized_registration.policy != registration.policy {
+							return Err(Error::<T>::IncompatibleAccountProtection)
+						}
+					}
+				},
+				CallRequirement::RequireApproval(account) => {
+					match Self::approval_status(&account, context) {
+						ApprovalStatus::Unprotected => {},
+						ApprovalStatus::Approved => {
+							inspection.touches_protection = true;
+						},
+						ApprovalStatus::Missing => {
+							inspection.touches_protection = true;
+							inspection.missing_approval |= context.executes;
+						},
+					}
+				},
+				CallRequirement::CheckProtectionForBatch(account) => {
+					if !inspection.touches_protection {
+						inspection.touches_protection =
+							Self::approval_status(&account, context) != ApprovalStatus::Unprotected;
+					}
+				},
+				CallRequirement::ChangesAuthorization => {
+					// A verified approval binds the entire batch, including its authority changes.
+					if Self::approval_status(&context.account, context) != ApprovalStatus::Approved
+					{
+						inspection.changes_authority = true;
+					}
+				},
+			}
+		}
+
+		if is_leaf {
+			inspection.leaf_calls = inspection.leaf_calls.saturating_add(1);
+		}
+		Ok(true)
+	}
+
+	/// Reject a composition whose earlier authority changes can invalidate later checks,
+	/// then require approval for every protected operation that can execute.
+	pub fn ensure_inspection_authorized(
+		inspection: &AuthorizationInspection,
+	) -> Result<(), Error<T>> {
+		if inspection.leaf_calls > 1 && inspection.changes_authority {
+			ensure!(!inspection.touches_protection, Error::<T>::UnsupportedComposition);
+		}
+		ensure!(!inspection.missing_approval, Error::<T>::ApprovalRequired);
+
+		Ok(())
 	}
 
 	/// Native transaction signing bytes for this call with approvals removed. Use the runtime's
@@ -567,6 +798,7 @@ impl<T: Config> Pallet<T> {
 		let mut canonical = security.ok_or(Error::<T>::InvalidSigningPayload)?.clone();
 		match &mut canonical {
 			Call::register { approvals, .. } |
+			Call::link_fee_wallets { approvals, .. } |
 			Call::update_policy { approvals, .. } |
 			Call::cancel_policy_update { approvals, .. } |
 			Call::execute { approvals, .. } => approvals.clear(),
@@ -628,10 +860,7 @@ impl<T: Config> Pallet<T> {
 		account: &T::AccountId,
 		authorization: &Authorization<T>,
 	) -> Result<(), Error<T>> {
-		ensure!(
-			T::CallAuthorizationPolicy::default_account(account) == authorization.group,
-			Error::<T>::StalePolicy
-		);
+		ensure!(Self::default_account(account) == authorization.group, Error::<T>::StalePolicy);
 		ensure!(
 			NextNonce::<T>::get(&authorization.group) == authorization.nonce,
 			Error::<T>::InvalidNonce
@@ -706,19 +935,6 @@ impl<T: Config> Pallet<T> {
 	fn consume_nonce(authorization: &Authorization<T>) -> Result<(), Error<T>> {
 		let next = authorization.nonce.checked_add(1).ok_or(Error::<T>::CounterExhausted)?;
 		NextNonce::<T>::insert(&authorization.group, next);
-		Ok(())
-	}
-
-	/// Inspect one complete call tree in its effective authorization context. The executing
-	/// entry point must separately verify the authorized group's quorum.
-	pub fn ensure_call_authorized(
-		call: &RuntimeCallOf<T>,
-		context: &AuthorizationContext<T>,
-	) -> Result<(), Error<T>> {
-		let mut inspection = AuthorizationInspection::default();
-		Self::inspect(call, context, &mut inspection, 0)?;
-		Self::validate_composition(&inspection)?;
-		ensure!(!inspection.missing_approval, Error::<T>::ApprovalRequired);
 		Ok(())
 	}
 
@@ -800,10 +1016,8 @@ impl<T: Config> Pallet<T> {
 
 	fn validate_policy(group: &T::AccountId, policy: &Policy<T>) -> Result<(), Error<T>> {
 		let recovery = &policy.recovery_account;
-		ensure!(
-			T::CallAuthorizationPolicy::default_account(&recovery.id) != *group,
-			Error::<T>::KeysNotIndependent
-		);
+		ensure!(recovery.id != *group, Error::<T>::KeysNotIndependent);
+		ensure!(Self::default_account(&recovery.id) != *group, Error::<T>::KeysNotIndependent);
 		ensure!(policy.quorum > 0, Error::<T>::InvalidPolicy);
 		ensure!(usize::from(policy.quorum) <= policy.signers.len(), Error::<T>::InvalidPolicy);
 		ensure!(
@@ -812,20 +1026,15 @@ impl<T: Config> Pallet<T> {
 		);
 
 		for signer in &policy.signers {
+			ensure!(signer.id != *group, Error::<T>::KeysNotIndependent);
 			ensure!(signer.id != recovery.id, Error::<T>::KeysNotIndependent);
-			ensure!(
-				T::CallAuthorizationPolicy::default_account(&signer.id) != *group,
-				Error::<T>::KeysNotIndependent
-			);
+			ensure!(Self::default_account(&signer.id) != *group, Error::<T>::KeysNotIndependent);
 		}
 		Ok(())
 	}
 
 	fn ensure_default(account: &T::AccountId) -> Result<(), Error<T>> {
-		ensure!(
-			T::CallAuthorizationPolicy::default_account(account) == *account,
-			Error::<T>::NotDefaultAccount
-		);
+		ensure!(Self::default_account(account) == *account, Error::<T>::NotDefaultAccount);
 		Ok(())
 	}
 
@@ -838,7 +1047,7 @@ impl<T: Config> Pallet<T> {
 		account: &T::AccountId,
 		context: &AuthorizationContext<T>,
 	) -> ApprovalStatus {
-		let group = T::CallAuthorizationPolicy::default_account(account);
+		let group = Self::default_account(account);
 		if !Registrations::<T>::contains_key(&group) {
 			return ApprovalStatus::Unprotected
 		}
@@ -851,14 +1060,15 @@ impl<T: Config> Pallet<T> {
 }
 
 pub struct ProviderWeights<T>(PhantomData<T>);
-impl<T: Config> AccountSecurityProviderWeightInfo for ProviderWeights<T> {
+impl<T: Config> OperationalRegistrationHookWeightInfo for ProviderWeights<T> {
 	fn on_operational_registration() -> Weight {
 		<T as Config>::WeightInfo::on_operational_registration()
 			.max(<T as Config>::WeightInfo::on_operational_registration_existing())
+			.saturating_add(Pallet::<T>::wallet_update_weight(0))
 	}
 }
 
-impl<T: Config> AccountSecurityProvider<T::AccountId> for Pallet<T> {
+impl<T: Config> OperationalRegistrationHook<T::AccountId> for Pallet<T> {
 	type Weights = ProviderWeights<T>;
 
 	fn on_operational_registration(
@@ -869,6 +1079,14 @@ impl<T: Config> AccountSecurityProvider<T::AccountId> for Pallet<T> {
 		accounts.push(default_account.clone());
 		accounts.sort();
 		accounts.dedup();
+
+		for account in &accounts {
+			ensure!(
+				ManagedWalletOwnerByAccount::<T>::get(account)
+					.is_none_or(|owner| owner == *account),
+				Error::<T>::ManagedWalletAlreadyLinked
+			);
+		}
 
 		let mut registrations: Vec<(T::AccountId, Registration<T>)> = vec![];
 		let mut next_nonces = vec![];
@@ -888,14 +1106,37 @@ impl<T: Config> AccountSecurityProvider<T::AccountId> for Pallet<T> {
 			registrations.push((account.clone(), registration));
 		}
 
+		let enrolled = !registrations.is_empty() ||
+			accounts.iter().any(|account| {
+				ManagedWalletOwnerByAccount::<T>::get(account).as_ref() == Some(account)
+			});
+		let mut sources = Vec::new();
+		if enrolled {
+			for owner in &accounts {
+				sources.extend(
+					Self::accepted_fee_wallets(owner)
+						.into_iter()
+						.map(|wallet| (wallet, owner.clone())),
+				);
+			}
+		}
+
 		if let Some((_, registration)) = registrations.first() {
 			let policy = &registration.policy;
 			for account in &accounts {
 				Self::validate_policy(account, policy)?;
 			}
+			// Incoming roles may not have a reverse entry yet. Their keys still cannot be
+			// independent approval or recovery factors for the combined group.
+			for (wallet, _) in &sources {
+				ensure!(wallet != &policy.recovery_account.id, Error::<T>::KeysNotIndependent);
+				ensure!(
+					!policy.signers.iter().any(|signer| &signer.id == wallet),
+					Error::<T>::KeysNotIndependent
+				);
+			}
 
 			Self::store_policy(default_account, policy.clone())?;
-
 			for (account, registration) in &registrations {
 				if account == default_account {
 					continue
@@ -904,8 +1145,12 @@ impl<T: Config> AccountSecurityProvider<T::AccountId> for Pallet<T> {
 				T::SecurityCurrency::unreserve(account, registration.deposit);
 				Self::release_policy_accounts(&registration.policy);
 			}
-
 			Self::deposit_event(Event::GroupLinked { default_account: default_account.clone() });
+		}
+
+		if enrolled {
+			Self::apply_wallets(default_account, default_account, &accounts, sources, &[])?;
+			ManagedWalletOwnerByAccount::<T>::insert(default_account, default_account);
 		}
 
 		for (account, nonce) in next_nonces {

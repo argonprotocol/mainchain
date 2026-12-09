@@ -1,17 +1,15 @@
 use super::*;
 use alloc::{boxed::Box, vec::Vec};
+use argon_call_access::CallStructure;
 use codec::EncodeLike;
 use frame_benchmarking::v2::*;
 use frame_support::{
 	dispatch::{CheckIfFeeless, DispatchInfo, GetDispatchInfo, PostDispatchInfo},
-	traits::{Currency, Get},
+	traits::{Currency, Get, IsSubType, IsType},
 };
 use frame_system::RawOrigin;
-use pallet_prelude::argon_primitives::{
-	CallFeeRefundProvider, TransactionSponsorProvider, TxSponsor,
-};
+use pallet_prelude::argon_primitives::TxSponsor;
 use pallet_transaction_payment::OnChargeTransaction;
-use polkadot_sdk::frame_support::traits::IsSubType;
 use sp_runtime::traits::{
 	AsTransactionAuthorizedOrigin, DispatchOriginOf, DispatchTransaction, Implication,
 	StaticLookup, TransactionExtension, Zero,
@@ -76,8 +74,9 @@ where
 	where
 		T: Config
 			+ pallet_transaction_payment::Config
-			+ pallet_proxy::Config<RuntimeCall = <T as frame_system::Config>::RuntimeCall>
-			+ pallet_utility::Config<RuntimeCall = <T as frame_system::Config>::RuntimeCall>
+			+ pallet_proxy::Config<RuntimeCall: IsType<<T as frame_system::Config>::RuntimeCall>>
+			+ pallet_utility::Config<RuntimeCall: IsType<<T as frame_system::Config>::RuntimeCall>>
+			+ pallet_multisig::Config<RuntimeCall: IsType<<T as frame_system::Config>::RuntimeCall>>
 			+ Send
 			+ Sync,
 		<T as frame_system::Config>::RuntimeCall: From<frame_system::Call<T>>
@@ -86,7 +85,8 @@ where
 			+ CheckIfFeeless<Origin = OriginFor<T>>
 			+ Dispatchable<Info = DispatchInfo, PostInfo = PostDispatchInfo>
 			+ IsSubType<pallet_proxy::Call<T>>
-			+ IsSubType<pallet_utility::Call<T>>,
+			+ IsSubType<pallet_utility::Call<T>>
+			+ IsSubType<pallet_multisig::Call<T>>,
 		T::RuntimeOrigin: AsTransactionAuthorizedOrigin + Debug,
 		<<T as pallet_transaction_payment::Config>::OnChargeTransaction as OnChargeTransaction<T>>::Balance:
 			EncodeLike<T::Balance> + From<T::Balance> + Into<T::Balance>,
@@ -124,7 +124,7 @@ mod benchmarks {
 	#[benchmark]
 	fn batch(c: Linear<1, 100>) {
 		let caller: T::AccountId = whitelisted_caller();
-		let calls = (0..c).map(system_remark::<T>).collect();
+		let calls = (0..c).map(|index| system_remark::<T>(index).into()).collect();
 		let call =
 			<T as frame_system::Config>::RuntimeCall::from(pallet_utility::Call::<T>::batch_all {
 				calls,
@@ -152,31 +152,25 @@ mod benchmarks {
 	#[benchmark]
 	fn proxy(c: Linear<1, 10_000>) {
 		let (caller, real) = seed_proxy::<T>();
-		let call = T::TransactionSponsorProviders::benchmark_call(&caller, &real, c)
-			.unwrap_or_else(|| {
-				pallet_proxy::Call::<T>::proxy {
-					real: T::Lookup::unlookup(real.clone()),
-					force_proxy_type: Some(T::ProxyType::default()),
-					call: Box::new(system_remark::<T>(0)),
-				}
-				.into()
-			});
+		let call = T::CallFilter::benchmark_sponsor_call(&caller, &real, c).unwrap_or_else(|| {
+			pallet_proxy::Call::<T>::proxy {
+				real: T::Lookup::unlookup(real.clone()),
+				force_proxy_type: Some(T::ProxyType::default()),
+				call: Box::new(system_remark::<T>(0).into()),
+			}
+			.into()
+		});
 
 		#[block]
 		{
 			// Authorization runs during freshness validation, pool-key collection, and prepare.
 			for _ in 0..3 {
-				core::hint::black_box(
-					CheckFeeWrapper::<T, WeightlessPayment<T>>::validated_pool_key_context(
-						core::hint::black_box(&call),
-						Some(caller.clone()),
-					),
-				);
+				core::hint::black_box(CallStructure::<T>::validated_proxy_context(
+					core::hint::black_box(&call),
+					Some(caller.clone()),
+				));
 			}
-			core::hint::black_box(T::TransactionSponsorProviders::get_transaction_sponsor(
-				&caller,
-				core::hint::black_box(&call),
-			));
+			core::hint::black_box(T::CallFilter::sponsor(&caller, core::hint::black_box(&call)));
 		}
 	}
 
@@ -207,23 +201,18 @@ mod benchmarks {
 				delegate: T::Lookup::unlookup(caller.clone()),
 				real: T::Lookup::unlookup(real),
 				force_proxy_type: Some(T::ProxyType::default()),
-				call: Box::new(inner_call),
+				call: Box::new(inner_call.into()),
 			},
 		);
 		#[block]
 		{
 			for _ in 0..3 {
-				core::hint::black_box(
-					CheckFeeWrapper::<T, WeightlessPayment<T>>::validated_pool_key_context(
-						core::hint::black_box(&call),
-						Some(caller.clone()),
-					),
-				);
+				core::hint::black_box(CallStructure::<T>::validated_proxy_context(
+					core::hint::black_box(&call),
+					Some(caller.clone()),
+				));
 			}
-			core::hint::black_box(T::TransactionSponsorProviders::get_transaction_sponsor(
-				&caller,
-				core::hint::black_box(&call),
-			));
+			core::hint::black_box(T::CallFilter::sponsor(&caller, core::hint::black_box(&call)));
 		}
 	}
 
@@ -284,13 +273,13 @@ mod benchmarks {
 
 	#[benchmark]
 	fn inspect_refund_calls(c: Linear<0, 10_000>) -> Result<(), BenchmarkError> {
-		let call = T::CallFeeRefundProviders::benchmark_call(c).ok_or(BenchmarkError::Skip)?;
+		let call = T::CallFilter::benchmark_refund_call(c).ok_or(BenchmarkError::Skip)?;
 
 		#[block]
 		{
-			core::hint::black_box(T::CallFeeRefundProviders::refund_fee_on_success(
-				core::hint::black_box(&call),
-			));
+			core::hint::black_box(T::CallFilter::refund_fee_on_success(core::hint::black_box(
+				&call,
+			)));
 		}
 		Ok(())
 	}
@@ -307,7 +296,7 @@ where
 
 fn seed_proxy<T>() -> (T::AccountId, T::AccountId)
 where
-	T: Config + pallet_proxy::Config<RuntimeCall = <T as frame_system::Config>::RuntimeCall>,
+	T: Config + pallet_proxy::Config<RuntimeCall: IsType<<T as frame_system::Config>::RuntimeCall>>,
 {
 	type ProxyBalanceOf<T> = <<T as pallet_proxy::Config>::Currency as Currency<
 		<T as frame_system::Config>::AccountId,

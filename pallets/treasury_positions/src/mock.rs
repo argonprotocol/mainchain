@@ -23,6 +23,8 @@ impl pallet_balances::Config for Test {
 	type ExistentialDeposit = ConstU128<10>;
 }
 impl Config for Test {
+	type AccountCommitments = MockAccountCommitments;
+	type RewardReserves = MockRewardReserves;
 	type BurnEventHandler = ();
 	type PriceProvider = MockPriceProvider;
 	type OwnershipCurrency = Ownership;
@@ -36,6 +38,7 @@ impl Config for Test {
 	type VaultEarningsProvider = pallet_prelude::benchmarking::BenchmarkVaultEarningsProvider;
 	type PalletId = TreasuryPositionsPalletId;
 	type MiningFrameTransitionProvider = CurrentFrame;
+	type FramesPerMiningTerm = ConstU32<10>;
 	type MaxEarningChangesPerCall = ConstU32<32>;
 	type Currency = Balances;
 	type OperationalAccountProvider = MockOperationalAccounts;
@@ -46,6 +49,9 @@ impl Config for Test {
 frame_support::parameter_types! {
 	pub const TreasuryPositionsPalletId: frame_support::PalletId = frame_support::PalletId(*b"arg/colt");
 	pub static CurrentFrame: FrameId = 1;
+	pub static RewardShares: BTreeMap<u64, Permill> = BTreeMap::new();
+	pub static RejectRewardReturns: bool = false;
+	pub storage ReturnedRewards: CollectAmounts<Balance> = CollectAmounts::default();
 	pub static ActiveMiningAccounts: Vec<u64> = vec![];
 	pub static ActiveMiningBids: Vec<(u64, Balance)> = vec![];
 	pub static MiningSeatChanges: (Vec<(u64, Balance)>, Vec<(u64, Balance)>) = (vec![], vec![]);
@@ -57,21 +63,67 @@ frame_support::parameter_types! {
 	pub storage CollectedThrough: BTreeMap<u64, [FrameId; 2]> = BTreeMap::new();
 }
 
+pub struct MockAccountCommitments;
+impl AccountCommitmentsProvider<u64, RuntimeCall> for MockAccountCommitments {
+	type Weights = ();
+	fn reward_share(account: &u64) -> Permill {
+		RewardShares::get().get(account).copied().unwrap_or_else(Permill::one)
+	}
+
+	fn on_referral_reward_paid(_: &u64, _: Balance) -> DispatchResult {
+		Ok(())
+	}
+}
+
+pub struct MockRewardReserves;
+impl TreasuryRewardProvider for MockRewardReserves {
+	type Balance = Balance;
+	type Weights = ();
+	fn available_budget() -> Balance {
+		0
+	}
+	fn reserve_budget(_: Balance) -> DispatchResult {
+		Err(DispatchError::Unavailable)
+	}
+	fn return_budget(_: Balance) -> DispatchResult {
+		Err(DispatchError::Unavailable)
+	}
+	fn return_withheld_rewards(amounts: &CollectAmounts<Balance>) -> DispatchResult {
+		ensure!(!RejectRewardReturns::get(), DispatchError::Unavailable);
+		Balances::burn_from(
+			&TreasuryPositions::account_id(),
+			amounts.total_argons(),
+			Preservation::Preserve,
+			Precision::Exact,
+			Fortitude::Force,
+		)?;
+		let mut returned = ReturnedRewards::get();
+		returned.saturating_accrue(amounts);
+		ReturnedRewards::set(&returned);
+		Ok(())
+	}
+}
+
 pub struct MockStabilizerPools;
 impl EarningsSettlementProvider<u64> for MockStabilizerPools {
 	type Weights = ();
 
+	fn uncollected_earnings(account: &u64) -> Result<Balance, DispatchError> {
+		let proved = ProvedThrough::get().get(account).copied().unwrap_or_default();
+		let collected = CollectedThrough::get().get(account).copied().unwrap_or_default();
+		let mut frames_to_pay = 0u64;
+		for (last, eligible) in collected.into_iter().zip(proved) {
+			frames_to_pay += eligible.saturating_sub(last);
+		}
+		Ok(u128::from(frames_to_pay) * 7)
+	}
+
 	fn settle_account(account: &u64) -> DispatchResult {
+		let amount = Self::uncollected_earnings(account)?;
 		let proved = ProvedThrough::get().get(account).copied().unwrap_or_default();
 		let mut cursors = CollectedThrough::get();
-		let collected = cursors.entry(*account).or_default();
-		let mut frames_to_pay = 0u64;
-		for (last, eligible) in collected.iter_mut().zip(proved) {
-			frames_to_pay += eligible.saturating_sub(*last);
-			*last = eligible;
-		}
+		cursors.insert(*account, proved);
 		CollectedThrough::set(&cursors);
-		let amount = u128::from(frames_to_pay) * 7;
 		TreasuryPositions::fund(
 			argon_primitives::treasury::CollectSource::StabilizerPools,
 			amount,
@@ -104,6 +156,8 @@ impl OperationalAccountProvider<u64> for MockOperationalAccounts {
 
 pub fn new_test_ext() -> polkadot_sdk::sp_io::TestExternalities {
 	CurrentFrame::set(1);
+	RewardShares::set(BTreeMap::new());
+	RejectRewardReturns::set(false);
 	ActiveMiningAccounts::set(vec![]);
 	ActiveMiningBids::set(vec![]);
 	MiningSeatChanges::set((vec![], vec![]));

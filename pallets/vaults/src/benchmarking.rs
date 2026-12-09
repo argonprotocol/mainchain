@@ -13,6 +13,7 @@ use argon_primitives::{
 };
 use frame_benchmarking::v2::*;
 use frame_system::RawOrigin;
+use sp_runtime::AccountId32;
 
 // Frame revenue and release completion costs are linear in the number of vaults.
 // Measure up to 100 vaults to fit the slope; hooks charge the actual storage count.
@@ -190,6 +191,7 @@ fn seed_funding_update<T: Config>(
 
 #[benchmarks(
 	where
+		T: Config<AccountId = AccountId32>,
 		CurrencyOf<T>: frame_support::traits::fungible::Mutate<T::AccountId, Balance = BalanceOf<T>>,
 		T: pallet_bitcoin_utxos::Config,
 		BalanceOf<T>: Into<u128>,
@@ -282,7 +284,9 @@ mod benchmarks {
 		let securitization: u128 = 100_000;
 		let _ =
 			CurrencyOf::<T>::mint_into(&caller, securitization.saturating_add(1_000_000).into());
-		let vault_config = benchmark_vault_config::<T>(1, securitization);
+		let mut vault_config = benchmark_vault_config::<T>(1, securitization);
+		let delegate: T::AccountId = account("vault-delegate", 0, 0);
+		vault_config.delegate_account_id = Some(delegate);
 
 		#[extrinsic_call]
 		_(RawOrigin::Signed(caller.clone()), vault_config);
@@ -403,7 +407,7 @@ mod benchmarks {
 	#[benchmark]
 	fn set_delegate_account() -> Result<(), BenchmarkError> {
 		let caller: T::AccountId = account("set_delegate_caller", 0, 0);
-		let delegate: T::AccountId = account("set_delegate_target", 0, 0);
+		let delegate: T::AccountId = account("vault-delegate", 0, 0);
 		let vault_id = create_vault::<T>(&caller, 6, 100_000)?;
 
 		#[extrinsic_call]
@@ -511,12 +515,14 @@ mod benchmarks {
 			)
 			.map_err(|_| BenchmarkError::Stop("frame revenue fixture failed"))?;
 		}
+		let gross_revenue = amount.saturating_mul(12u128.into());
 		#[block]
 		{
 			assert!(
 				<Pallet<T> as VaultEarningsProvider<T::AccountId, BalanceOf<T>>>::collect_earnings(
 					&caller,
-					amount.saturating_mul(12u128.into())
+					gross_revenue,
+					gross_revenue,
 				)?
 			);
 		}
