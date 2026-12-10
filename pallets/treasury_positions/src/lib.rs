@@ -1455,8 +1455,9 @@ pub mod pallet {
 			Ok(price_refs)
 		}
 
-		/// Retain the same profit fraction of each reward source. The remainder repays this
-		/// frame's bid cost, rounding native token units in favor of cost recovery.
+		/// Recover this frame's bid cost from ARGON rewards and mints before ARGNOT rewards.
+		/// Split profit within each currency proportionally, rounding native token units in
+		/// favor of cost recovery.
 		fn settle_mining_frame(
 			position: &mut Position<T::Balance>,
 			rewards: PendingMiningRewards<T::Balance>,
@@ -1476,40 +1477,43 @@ pub mod pallet {
 				value
 			};
 
-			let value: u128 = rewards
-				.microgons
-				.saturating_add(mints)
-				.saturating_add(argonot_value.unwrap_or_default())
-				.into();
+			let argon_value: u128 = rewards.microgons.saturating_add(mints).into();
 			let cost: u128 = Self::mining_frame_cost(position).into();
-			let profit_share = if cost == 0 {
+			let argon_profit_share = if cost == 0 {
 				FixedU128::one()
-			} else if value == 0 {
+			} else if argon_value == 0 {
 				FixedU128::zero()
 			} else {
-				FixedU128::from_rational(value.saturating_sub(cost), value)
+				FixedU128::from_rational(argon_value.saturating_sub(cost), argon_value)
 			};
-			let profit = |amount: T::Balance| -> T::Balance {
+			let profit = |amount: T::Balance, share: FixedU128| -> T::Balance {
 				let units: u128 = amount.into();
-				profit_share.saturating_mul_int(units).into()
+				share.saturating_mul_int(units).into()
 			};
 
 			position
 				.uncollected_mining_profit
 				.block_reward_microgons
-				.saturating_accrue(profit(rewards.microgons));
+				.saturating_accrue(profit(rewards.microgons, argon_profit_share));
 			position
 				.uncollected_mining_profit
 				.expansion_mint_microgons
-				.saturating_accrue(profit(mints));
-			// Preserve the existing no-price fallback: pay unpriced ARGONOT in full while ARGON
-			// sources cover the bid. With no bid, all rewards are profit even without a quote.
-			if argonot_value.is_some() || cost == 0 {
-				position
-					.uncollected_mining_profit
-					.block_reward_micronots
-					.saturating_accrue(profit(rewards.micronots));
-			}
+				.saturating_accrue(profit(mints, argon_profit_share));
+
+			let unpaid_cost = cost.saturating_sub(argon_value);
+			let argonot_profit_share = if unpaid_cost == 0 {
+				FixedU128::one()
+			} else if let Some(value) = argonot_value.filter(|value| !value.is_zero()) {
+				let value: u128 = value.into();
+				FixedU128::from_rational(value.saturating_sub(unpaid_cost), value)
+			} else {
+				// Without a quote, retain the existing recovery-first treatment of ARGNOT.
+				FixedU128::zero()
+			};
+			position
+				.uncollected_mining_profit
+				.block_reward_micronots
+				.saturating_accrue(profit(rewards.micronots, argonot_profit_share));
 			position.collect_accrued.mining_earnings.saturating_accrue(rewards.microgons);
 			position.collect_accrued.mining_micronots.saturating_accrue(rewards.micronots);
 		}
