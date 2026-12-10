@@ -1,5 +1,12 @@
 # Changelog
 
+## [v1.8.1](https://github.com/argonprotocol/mainchain/compare/v1.8.0...v1.8.1) (2026-12-10)
+
+### Fixes
+
+* **mining:** recover bids from ARGON rewards before ARGNOT rewards
+([1df7e8f](https://github.com/argonprotocol/mainchain/commit/1df7e8f4cff21865ffdbfc98a067f9bedf062f56))
+
 ## [v1.8.0](https://github.com/argonprotocol/mainchain/compare/v1.7.0...830a25e90154d10aa3d2c14844014aa7f021f30b) (2026-12-09)
 
 ### Features
