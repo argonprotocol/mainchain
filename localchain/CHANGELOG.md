@@ -1,6 +1,8 @@
 # Changelog
 
-## [v1.7.0](https://github.com/argonprotocol/mainchain/compare/v1.6.0...3add5e8975e19bf8c211de93f750cd31655f36f8) (2026-11-30)
+## [v1.8.0](https://github.com/argonprotocol/mainchain/compare/v1.7.0...830a25e90154d10aa3d2c14844014aa7f021f30b) (2026-12-09)
+
+## [v1.7.0](https://github.com/argonprotocol/mainchain/compare/v1.6.0...v1.7.0) (2026-11-30)
 
 ## [v1.6.0](https://github.com/argonprotocol/mainchain/compare/v1.5.2...v1.6.0) (2026-11-14)
 

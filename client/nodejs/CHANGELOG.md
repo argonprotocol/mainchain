@@ -1,6 +1,26 @@
 # Changelog
 
-## [v1.7.0](https://github.com/argonprotocol/mainchain/compare/v1.6.0...3add5e8975e19bf8c211de93f750cd31655f36f8) (2026-11-30)
+## [v1.8.0](https://github.com/argonprotocol/mainchain/compare/v1.7.0...830a25e90154d10aa3d2c14844014aa7f021f30b) (2026-12-09)
+
+### Features
+
+* **account-commitments:** retain capital with rolling commitments
+([df32420](https://github.com/argonprotocol/mainchain/commit/df324200cab2939698c380a7b81b60c0c92b3017))
+* **account-security:** support composite exit signers
+([b11f06e](https://github.com/argonprotocol/mainchain/commit/b11f06e586647c62a88df86799dff2fb45ea22c9))
+
+### Fixes
+
+* **commitments:** gate activation and split mining recovery
+([7c0e5cb](https://github.com/argonprotocol/mainchain/commit/7c0e5cb57bb6d9c52da48e20eb3e605a5d02494a))
+* **runtime:** use spec 163 for the next upgrade
+([82ffd0c](https://github.com/argonprotocol/mainchain/commit/82ffd0c9b0200aa225cb6d7c33229df4a176f246))
+* **client:** handle optional block options in proof tests
+([9dcab8f](https://github.com/argonprotocol/mainchain/commit/9dcab8f0c478cc9009875df55411711c9b8d2cee))
+* **mining:** defer reward collection until frame close
+([a4cff11](https://github.com/argonprotocol/mainchain/commit/a4cff113f422579d1667cf398e16a56783189b98))
+
+## [v1.7.0](https://github.com/argonprotocol/mainchain/compare/v1.6.0...v1.7.0) (2026-11-30)
 
 ### Features
 
