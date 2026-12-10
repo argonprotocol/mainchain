@@ -360,6 +360,7 @@ fn mint_frame_close_pays_recovery_before_replacing_the_earning_seats() {
 			prices.try_insert(1, 2 * ARGON).unwrap();
 		});
 		let balance = <Balances as InspectT<AccountId>>::balance(&owner);
+		let argonot_balance = <Ownership as InspectT<AccountId>>::balance(&owner);
 		assert_ok!(TreasuryPositions::mint_mining_reward(
 			&owner,
 			CollectSource::MiningEarnings,
@@ -372,21 +373,23 @@ fn mint_frame_close_pays_recovery_before_replacing_the_earning_seats() {
 		));
 		assert_eq!(<Balances as InspectT<AccountId>>::balance(&owner), balance);
 		Mint::on_finalize(1);
-		assert_eq!(<Balances as InspectT<AccountId>>::balance(&owner), balance + 5 * ARGON);
-		assert_eq!(<Ownership as InspectT<AccountId>>::balance(&owner), 5 * ARGON / 2);
+		// ARGON covers the frame's bid cost, leaving all ARGNOT rewards for Collect.
+		assert_eq!(<Balances as InspectT<AccountId>>::balance(&owner), balance + 10 * ARGON);
+		assert_eq!(<Ownership as InspectT<AccountId>>::balance(&owner), argonot_balance);
 		let retired = PositionsByAccount::<Runtime>::get(&owner).unwrap();
 		assert_eq!(retired.mining_seats, 0);
 		assert_eq!(retired.mining_cost_basis_microgons, 0);
-		assert_eq!(retired.collect_accrued.mining_earnings, 5 * ARGON);
-		assert_eq!(retired.collect_accrued.mining_micronots, 5 * ARGON / 2);
-		assert_eq!(CollectTotals::<Runtime>::get().funded.mining_earnings, 5 * ARGON);
+		assert_eq!(retired.collect_accrued.mining_earnings, 0);
+		assert_eq!(retired.collect_accrued.mining_micronots, 5 * ARGON);
+		assert_eq!(CollectTotals::<Runtime>::get().funded.mining_earnings, 0);
+		assert_eq!(CollectTotals::<Runtime>::get().funded.mining_micronots, 5 * ARGON);
 		let activated = PositionsByAccount::<Runtime>::get(incoming).unwrap();
 		assert_eq!(activated.mining_seats, 1);
 		assert_eq!(activated.mining_cost_basis_microgons, 200 * ARGON);
 		Mint::on_finalize(1);
 		assert_eq!(PositionsByAccount::<Runtime>::get(&owner), Some(retired));
-		assert_eq!(<Balances as InspectT<AccountId>>::balance(&owner), balance + 5 * ARGON);
-		assert_eq!(<Ownership as InspectT<AccountId>>::balance(&owner), 5 * ARGON / 2);
+		assert_eq!(<Balances as InspectT<AccountId>>::balance(&owner), balance + 10 * ARGON);
+		assert_eq!(<Ownership as InspectT<AccountId>>::balance(&owner), argonot_balance);
 	});
 }
 
