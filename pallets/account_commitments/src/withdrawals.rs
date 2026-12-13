@@ -176,14 +176,13 @@ impl<T: Config> Pallet<T> {
 		// during dispatch, so its unused holds must still be restored only on completion.
 		let is_asynchronous = asynchronous_transfer.is_some();
 		let unused_notice_amount = released_notice_amount - amount_from_notices;
-		if is_asynchronous {
-			if unused_notice_amount > 0 {
-				match asset {
-					AssetKind::Argon => T::Argon::hold(&reason, account, unused_notice_amount)?,
-					AssetKind::Argonot => T::Argonot::hold(&reason, account, unused_notice_amount)?,
-				}
+		if is_asynchronous && unused_notice_amount > 0 {
+			match asset {
+				AssetKind::Argon => T::Argon::hold(&reason, account, unused_notice_amount)?,
+				AssetKind::Argonot => T::Argonot::hold(&reason, account, unused_notice_amount)?,
 			}
 		}
+
 		ensure!(total_payment <= Self::loose_balance(account, asset), TokenError::FundsUnavailable);
 
 		let mut notice_amount_to_consume = amount_from_notices;
