@@ -23,9 +23,9 @@ pub mod pallet {
 	use argon_primitives::{
 		notary::NotaryProvider,
 		notebook::{ChainTransfer, NotebookHeader},
-		AccountCommitmentsProvider, AssetKind, BurnEventHandler, ChainTransferLookup,
-		LocalchainTransferObserver, LocalchainTransferObserverWeightInfo, NotebookEventHandler,
-		NotebookProvider, TickProvider, TransferToLocalchainId,
+		AccountCommitmentTransfer, AccountCommitmentsProvider, AssetKind, BurnEventHandler,
+		ChainTransferLookup, LocalchainTransferObserver, LocalchainTransferObserverWeightInfo,
+		NotebookEventHandler, NotebookProvider, TickProvider, TransferToLocalchainId,
 	};
 
 	use frame_support::{storage::with_storage_layer, traits::IsSubType};
@@ -442,11 +442,13 @@ pub mod pallet {
 	{
 		type Weights = ();
 
-		fn get_call_transfer_asset_and_amount(
-			call: &T::RuntimeCall,
-		) -> Option<(AssetKind, Balance)> {
+		fn get_call_transfer(call: &T::RuntimeCall) -> Option<AccountCommitmentTransfer> {
 			let Call::send_to_localchain { amount, .. } = call.is_sub_type()? else { return None };
-			Some((AssetKind::Argon, (*amount).into()))
+			Some(AccountCommitmentTransfer {
+				asset: AssetKind::Argon,
+				amount: (*amount).into(),
+				fee: 0,
+			})
 		}
 	}
 

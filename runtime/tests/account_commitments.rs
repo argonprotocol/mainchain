@@ -561,7 +561,10 @@ fn principal_exit_requires_approval_and_an_atomic_batch_rolls_back_the_burn() {
 }
 
 #[test]
-fn bridge_requests_record_the_held_referral_and_notice_used_for_principal_and_tip() {
+fn bridge_requests_use_principal_notices_and_value_the_full_payment() {
+	use frame_support::dispatch::GetDispatchInfo;
+	use pallet_transaction_payment::OnChargeTransaction;
+
 	externalities().execute_with(|| {
 		link_accounts(account(5), account(1), account(6));
 		let chain = SourceChain::Ethereum;
@@ -590,7 +593,7 @@ fn bridge_requests_record_the_held_referral_and_notice_used_for_principal_and_ti
 		assert_ok!(AccountCommitments::request_withdrawable_funds(
 			RuntimeOrigin::signed(account(6)),
 			AssetKind::Argon,
-			10 * ARGON,
+			5 * ARGON,
 		));
 		pallet_mining_slot::NextFrameId::<Runtime>::put(maturity_frame + 1);
 		let payment = RuntimeCall::CrosschainTransfer(BridgeCall::transfer_out {
@@ -618,7 +621,32 @@ fn bridge_requests_record_the_held_referral_and_notice_used_for_principal_and_ti
 			pallet_crosschain_transfer::Error::<Runtime>::MissingVerifiedExecutionBlock
 		);
 		let reason = pallet_account_commitments::HoldReason::WithdrawableFunds.into();
-		assert_eq!(Balances::balance_on_hold(&reason, &account(6)), 15 * ARGON);
+		assert_eq!(Balances::balance_on_hold(&reason, &account(6)), 10 * ARGON);
+
+		// Gas and block-author tips must leave these same notices and reservations untouched.
+		let before_fee = CommitmentsByDefaultAccount::<Runtime>::get(account(1));
+		let free_before = Balances::free_balance(account(6));
+		let info = payment.get_dispatch_info();
+		type Fees = <Runtime as pallet_transaction_payment::Config>::OnChargeTransaction;
+		let credit = <Fees as OnChargeTransaction<Runtime>>::withdraw_fee(
+			&account(6),
+			&payment,
+			&info,
+			ARGON,
+			ARGON / 4,
+		)
+		.unwrap();
+		assert_ok!(<Fees as OnChargeTransaction<Runtime>>::correct_and_deposit_fee(
+			&account(6),
+			&info,
+			&Default::default(),
+			ARGON,
+			ARGON / 4,
+			credit
+		));
+		assert_eq!(Balances::free_balance(account(6)), free_before - ARGON);
+		assert_eq!(CommitmentsByDefaultAccount::<Runtime>::get(account(1)), before_fee);
+		assert_eq!(Balances::balance_on_hold(&reason, &account(6)), 10 * ARGON);
 
 		let hash = H256::repeat_byte(4);
 		LatestExecutionHeaderAnchorBlockHash::<Runtime>::put(hash);
@@ -637,19 +665,18 @@ fn bridge_requests_record_the_held_referral_and_notice_used_for_principal_and_ti
 		assert_ok!(Executive::apply_extrinsic(signed(6, payment)).unwrap());
 		let charged = 10 * ARGON + CrosschainTransfer::transfer_out_tip(10 * ARGON);
 		let id = TransferOutById::<Runtime>::iter_keys().next().unwrap();
-		assert_eq!(
+		let pending =
 			PendingWithdrawalsByTransferId::<Runtime>::get(WithdrawalTransferId::Gateway(id))
-				.unwrap()
-				.funds_by_maturity_frame
-				.as_slice(),
+				.unwrap();
+		assert_eq!(pending.value_in_microgons, charged);
+		assert_eq!(pending.additional_reserved_value_in_microgons, charged - 5 * ARGON);
+		assert_eq!(
+			pending.funds_by_maturity_frame.as_slice(),
 			&[
 				(claim_frame, WithdrawableFunds { amount: 5 * ARGON, value_in_microgons: 0 }),
 				(
 					maturity_frame,
-					WithdrawableFunds {
-						amount: charged - 5 * ARGON,
-						value_in_microgons: charged - 5 * ARGON
-					}
+					WithdrawableFunds { amount: 5 * ARGON, value_in_microgons: 5 * ARGON }
 				),
 			],
 		);

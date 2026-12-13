@@ -26,6 +26,8 @@ k256 = { workspace = true, features = ["ecdsa"] }
 log = { workspace = true }
 
 [dev-dependencies]
+# transfer_out_lifecycle_preserves_principal_notices_and_fee_holds covers real notice refunds.
+pallet-account-commitments = { workspace = true, default-features = true }
 alloy-primitives = { workspace = true, features = ["serde"] }
 serde_json = { workspace = true }
 polkadot-sdk = { workspace = true, features = ["sp-io", "sp-core", "pallet-balances"], default-features = true }

@@ -1565,34 +1565,55 @@ fn partial_recommitments_restore_the_original_principal_and_rounding_remainder()
 }
 
 #[test]
-fn transfer_all_spends_the_matured_notice_and_preserves_the_existential_deposit() {
-	new_test_ext().execute_with(|| {
-		assert_ok!(Balances::mint_into(&2, 500));
-		assert_ok!(AccountCommitments::set_commitment(
-			RuntimeOrigin::signed(1),
-			Some(terms(1, 1_000)),
-			0,
-			0
-		));
-		assert_ok!(AccountCommitments::request_withdrawable_funds(
-			RuntimeOrigin::signed(2),
-			AssetKind::Argon,
-			499,
-		));
-		CurrentFrame::set(2);
-		let payment =
-			RuntimeCall::Balances(BalancesCall::transfer_all { dest: 7, keep_alive: true });
-		assert_ok!(TransactionalCall::from(payment).dispatch(RuntimeOrigin::signed(2)));
-		assert_eq!(Balances::balance(&7), 499);
-		assert_eq!(Balances::balance(&2), 1);
-		let reason = HoldReason::WithdrawableFunds.into();
-		assert_eq!(Balances::balance_on_hold(&reason, &2), 0);
-		assert!(!WithdrawableFundsByAccountAndMaturityFrame::<Test>::contains_key(
-			2,
-			(AssetKind::Argon, 2)
-		));
-		assert_eq!(WithdrawalNoticeSlotsByAccount::<Test>::get(2), 0);
-	});
+fn transfer_all_preserves_the_existential_deposit_and_unused_frozen_notices() {
+	use frame_support::traits::{LockableCurrency, WithdrawReasons};
+
+	for (tip_hold, frozen, payment, unused_notice) in [(0, 0, 499, 0), (1, 80, 420, 79)] {
+		new_test_ext().execute_with(|| {
+			assert_ok!(Balances::mint_into(&2, 500));
+			if tip_hold > 0 {
+				// Gateway tip holds keep a provider while notices cover the remaining funds.
+				System::inc_providers(&2);
+				assert_ok!(Balances::hold(&TestHoldReason::GatewayTip, &2, tip_hold));
+			}
+			assert_ok!(AccountCommitments::set_commitment(
+				RuntimeOrigin::signed(1),
+				Some(terms(1, 1_000)),
+				0,
+				0
+			));
+			assert_ok!(AccountCommitments::request_withdrawable_funds(
+				RuntimeOrigin::signed(2),
+				AssetKind::Argon,
+				499,
+			));
+			CurrentFrame::set(2);
+			Balances::set_lock(*b"transfer", &2, frozen, WithdrawReasons::all());
+
+			let call =
+				RuntimeCall::Balances(BalancesCall::transfer_all { dest: 7, keep_alive: true });
+			assert_ok!(TransactionalCall::from(call).dispatch(RuntimeOrigin::signed(2)));
+			assert_eq!(Balances::balance(&7), payment);
+			assert_eq!(Balances::balance(&2), 500 - payment - tip_hold - unused_notice);
+			assert_eq!(
+				Balances::balance_on_hold(&HoldReason::WithdrawableFunds.into(), &2),
+				unused_notice
+			);
+			assert_eq!(
+				WithdrawableFundsByAccountAndMaturityFrame::<Test>::get(2, (AssetKind::Argon, 2))
+					.map(|funds| funds.amount),
+				(unused_notice > 0).then_some(unused_notice)
+			);
+			assert_eq!(
+				WithdrawalNoticeSlotsByAccount::<Test>::get(2),
+				u32::from(unused_notice > 0)
+			);
+			assert_eq!(
+				CommitmentsByDefaultAccount::<Test>::get(1).transfer_out_value_in_microgons,
+				payment
+			);
+		});
+	}
 }
 
 #[test]
@@ -1767,6 +1788,68 @@ fn a_full_notice_refund_stays_spendable_after_a_failed_hold_and_retry() {
 			assert_eq!(record.reserved_withdrawable_value_in_microgons, 0);
 			assert_eq!(record.transfer_out_value_in_microgons, total);
 		});
+	}
+}
+
+#[test]
+fn gateway_requests_from_before_the_fee_exemption_keep_their_full_notice_reservation() {
+	for asset in [AssetKind::Argon, AssetKind::Argonot] {
+		for finalized in [false, true] {
+			new_test_ext().execute_with(|| {
+				assert_ok!(Balances::mint_into(&2, 20_301));
+				assert_ok!(Ownership::mint_into(&2, 20_301));
+				let id = WithdrawalTransferId::Gateway(H256::repeat_byte(7));
+				// The previous producer consumed notices for 20,000 principal plus a 300 fee.
+				// Encode its stored fields independently of the current PendingWithdrawal type.
+				let snapshot = (
+					2u64,
+					asset,
+					20_300u128,
+					vec![(1u64, WithdrawableFunds { amount: 20_300, value_in_microgons: 20_300 })],
+					0u128,
+				)
+					.encode();
+				frame_support::storage::unhashed::put_raw(
+					&PendingWithdrawalsByTransferId::<Test>::hashed_key_for(id),
+					&snapshot,
+				);
+				WithdrawalNoticeSlotsByAccount::<Test>::insert(2, 1);
+				CommitmentsByDefaultAccount::<Test>::mutate(1, |record| {
+					record.transfer_in_value_in_microgons = 30_000;
+					record.reserved_withdrawable_value_in_microgons = 20_300;
+				});
+				PreviousArgonotQuote::set(None);
+
+				if finalized {
+					AccountCommitments::finalize_withdrawal(id);
+					let record = CommitmentsByDefaultAccount::<Test>::get(1);
+					assert_eq!(record.transfer_out_value_in_microgons, 20_300);
+					assert_eq!(record.reserved_withdrawable_value_in_microgons, 0);
+					assert_eq!(WithdrawalNoticeSlotsByAccount::<Test>::get(2), 0);
+				} else {
+					assert_ok!(AccountCommitments::refund_withdrawal(id));
+					assert_eq!(
+						WithdrawableFundsByAccountAndMaturityFrame::<Test>::get(2, (asset, 1))
+							.unwrap()
+							.amount,
+						20_300
+					);
+					let reason = HoldReason::WithdrawableFunds.into();
+					match asset {
+						AssetKind::Argon =>
+							assert_eq!(Balances::balance_on_hold(&reason, &2), 20_300),
+						AssetKind::Argonot =>
+							assert_eq!(Ownership::balance_on_hold(&reason, &2), 20_300),
+					}
+					let record = CommitmentsByDefaultAccount::<Test>::get(1);
+					assert_eq!(record.transfer_in_value_in_microgons, 30_000);
+					assert_eq!(record.transfer_out_value_in_microgons, 0);
+					assert_eq!(record.reserved_withdrawable_value_in_microgons, 20_300);
+					assert_eq!(WithdrawalNoticeSlotsByAccount::<Test>::get(2), 1);
+				}
+				assert!(!PendingWithdrawalsByTransferId::<Test>::contains_key(id));
+			});
+		}
 	}
 }
 

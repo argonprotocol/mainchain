@@ -26,7 +26,10 @@ use argon_primitives::{
 use frame_support::traits::{StorageInstance, StorageMapShim};
 use pallet_prelude::*;
 use sp_arithmetic::FixedU128;
-use sp_runtime::{traits::AccountIdConversion, AccountId32};
+use sp_runtime::{
+	traits::{AccountIdConversion, ConstU128, ConstU64},
+	AccountId32,
+};
 use std::collections::BTreeMap;
 
 const LEGACY_TOKEN_GATEWAY_PALLET_ID: [u8; 8] = [0xa0, 0x9b, 0x1c, 0x60, 0xe8, 0x65, 0x02, 0x45];
@@ -42,6 +45,7 @@ frame_support::construct_runtime!(
 		Balances: pallet_balances::<Instance1>::{Pallet, Call, Storage, Config<T>, Event<T>},
 		Ownership: pallet_balances::<Instance2>::{Pallet, Call, Storage, Config<T>, Event<T>},
 		CrosschainTransfer: pallet_crosschain_transfer,
+		AccountCommitments: pallet_account_commitments,
 	}
 );
 
@@ -156,7 +160,7 @@ impl pallet_balances::Config<ArgonToken> for Test {
 	type ExistentialDeposit = ExistentialDeposit;
 	type AccountStore = System;
 	type ReserveIdentifier = [u8; 8];
-	type FreezeIdentifier = RuntimeFreezeReason;
+	type FreezeIdentifier = u8;
 	type MaxLocks = ();
 	type MaxReserves = ();
 	type MaxFreezes = ConstU32<1>;
@@ -177,7 +181,7 @@ impl pallet_balances::Config<OwnershipToken> for Test {
 		pallet_balances::AccountData<Balance>,
 	>;
 	type ReserveIdentifier = [u8; 8];
-	type FreezeIdentifier = RuntimeFreezeReason;
+	type FreezeIdentifier = u8;
 	type MaxLocks = ();
 	type MaxReserves = ();
 	type MaxFreezes = ConstU32<1>;
@@ -296,20 +300,22 @@ impl GatewayTransferObserver<TestAccountId, Balance> for MockGatewayTransferObse
 
 	fn on_transfer_out_requested(id: H256) {
 		RequestedTransfers::mutate(|ids| ids.push(id));
+		AccountCommitments::on_transfer_out_requested(id);
 	}
 
 	fn on_transfer_out_finalized(id: H256) {
 		FinalizedTransfers::mutate(|ids| ids.push(id));
+		AccountCommitments::on_transfer_out_finalized(id);
 	}
 
 	fn on_transfer_out_refunded(
 		id: H256,
-		_: &TestAccountId,
-		_: AssetKind,
-		_: Balance,
+		recipient: &TestAccountId,
+		asset: AssetKind,
+		amount: Balance,
 	) -> DispatchResult {
 		RefundedTransfers::mutate(|ids| ids.push(id));
-		Ok(())
+		AccountCommitments::on_transfer_out_refunded(id, recipient, asset, amount)
 	}
 }
 
@@ -736,6 +742,22 @@ impl crate::weights::WeightInfo for TestWeightInfo {
 	}
 }
 
+impl pallet_account_commitments::Config for Test {
+	type AccountCommitments = CrosschainTransfer;
+	type BurnEventHandler = ();
+	type PriceProvider = MockPriceProvider;
+	type MaxInvestmentImports = ConstU32<100>;
+	type MaxWithdrawalNotices = ConstU32<16>;
+	type MaxNoticeFrames = ConstU64<365>;
+	type ProgramExitCirculation = ConstU128<1_000_000_000_000_000_000>;
+	type Argon = Balances;
+	type Argonot = Ownership;
+	type RuntimeHoldReason = RuntimeHoldReason;
+	type CurrentFrame = CurrentFrameId;
+	type AccountSecurity = ();
+	type WeightInfo = ();
+}
+
 impl pallet_crosschain_transfer::Config for Test {
 	type UniswapPurchaseProvider = MockPurchaseProvider;
 	type Balance = Balance;
@@ -796,6 +818,10 @@ pub fn new_test_ext() -> TestState {
 	EncumberedBondMicrogonsByAccount::set(BTreeMap::new());
 
 	new_test_with_genesis::<Test>(|t: &mut Storage| {
+		pallet_account_commitments::GenesisConfig::<Test>::default()
+			.assimilate_storage(t)
+			.unwrap();
+
 		pallet_balances::GenesisConfig::<Test, ArgonToken> {
 			balances: vec![(account(1), 1_000_000), (legacy_token_gateway_account(), 200_000_000)],
 			dev_accounts: None,

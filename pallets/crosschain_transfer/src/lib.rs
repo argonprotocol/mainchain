@@ -92,10 +92,11 @@ pub mod pallet {
 			MAX_ETHEREUM_HEADER_CHAIN_LEN,
 		},
 		vault::BitcoinVaultProvider,
-		AccountCommitmentBalances, AccountCommitmentsProvider, CallTxPoolKeyProvider,
-		CallTxValidityProvider, CollectBlockerProvider, CrosschainTransferProvider,
-		EthereumVerifyProvider, GatewayTransferObserver, GatewayTransferObserverWeightInfo,
-		OnNewSlot, OperationalAccountsHook, TickProvider, TreasuryPoolProvider,
+		AccountCommitmentBalances, AccountCommitmentTransfer, AccountCommitmentsProvider,
+		CallTxPoolKeyProvider, CallTxValidityProvider, CollectBlockerProvider,
+		CrosschainTransferProvider, EthereumVerifyProvider, GatewayTransferObserver,
+		GatewayTransferObserverWeightInfo, OnNewSlot, OperationalAccountsHook, TickProvider,
+		TreasuryPoolProvider,
 	};
 	pub use argon_primitives::{AccountTransferTotals, AssetKind};
 	use frame_support::{
@@ -1962,12 +1963,13 @@ pub mod pallet {
 	{
 		type Weights = weights::ProviderWeightAdapter<T>;
 
-		fn get_call_transfer_asset_and_amount(
-			call: &T::RuntimeCall,
-		) -> Option<(AssetKind, Balance)> {
+		fn get_call_transfer(call: &T::RuntimeCall) -> Option<AccountCommitmentTransfer> {
 			let Call::transfer_out { asset, amount, .. } = call.is_sub_type()? else { return None };
-			let total = amount.checked_add(&Self::transfer_out_tip(*amount))?;
-			Some((*asset, total.into()))
+			Some(AccountCommitmentTransfer {
+				asset: *asset,
+				amount: (*amount).into(),
+				fee: Self::transfer_out_tip(*amount).into(),
+			})
 		}
 
 		fn exempt_wallet_balances(
