@@ -11877,6 +11877,7 @@ dependencies = [
  "argon-primitives",
  "k256",
  "log",
+ "pallet-account-commitments",
  "pallet-prelude",
  "parity-scale-codec",
  "polkadot-sdk",

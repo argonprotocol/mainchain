@@ -29,7 +29,6 @@ use sp_runtime::{
 	},
 };
 
-pub mod migrations;
 #[cfg(test)]
 mod mock;
 #[cfg(test)]

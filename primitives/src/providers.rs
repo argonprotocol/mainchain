@@ -497,6 +497,18 @@ impl AccountSecurityProviderWeightInfo for () {
 	}
 }
 
+/// External payment inspected before dispatch by account commitments. This is not stored.
+#[derive(Clone, Copy)]
+pub struct AccountCommitmentTransfer {
+	/// Native asset used for both principal and fee.
+	pub asset: AssetKind,
+	/// Principal requiring withdrawal eligibility, in microgons or micronots for this asset.
+	pub amount: Balance,
+	/// Protocol service fee paid from usable funds without notice, in the same native units.
+	/// Principal plus fee must remain affordable and retain their full investment valuation.
+	pub fee: Balance,
+}
+
 /// Account commitment policy, referral payouts and fund reporting by participating pallets.
 pub trait AccountCommitmentsProvider<AccountId, RuntimeCall> {
 	type Weights: AccountCommitmentsProviderWeightInfo;
@@ -512,9 +524,9 @@ pub trait AccountCommitmentsProvider<AccountId, RuntimeCall> {
 		Ok(())
 	}
 
-	/// Recognize a transfer owned by this provider. The amount is the sender's total native-asset
-	/// debit, including any gateway tip. Unrelated calls return `None`.
-	fn get_call_transfer_asset_and_amount(_call: &RuntimeCall) -> Option<(AssetKind, Balance)> {
+	/// Recognize a transfer owned by this provider, separating principal from its service fee.
+	/// Unrelated calls return `None`.
+	fn get_call_transfer(_call: &RuntimeCall) -> Option<AccountCommitmentTransfer> {
 		None
 	}
 
@@ -598,9 +610,9 @@ impl<AccountId, RuntimeCall> AccountCommitmentsProvider<AccountId, RuntimeCall> 
 		Ok(())
 	}
 
-	fn get_call_transfer_asset_and_amount(call: &RuntimeCall) -> Option<(AssetKind, Balance)> {
+	fn get_call_transfer(call: &RuntimeCall) -> Option<AccountCommitmentTransfer> {
 		for_tuples!( #(
-			if let Some(transfer) = Tuple::get_call_transfer_asset_and_amount(call) {
+			if let Some(transfer) = Tuple::get_call_transfer(call) {
 				return Some(transfer)
 			}
 		)* );

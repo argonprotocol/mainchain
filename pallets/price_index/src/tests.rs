@@ -734,7 +734,7 @@ fn create_index() -> PriceIndexEntry {
 }
 
 #[test]
-fn migrates_current_and_last_valid_prices_without_inventing_observations() {
+fn price_index_wire_compatibility_preserves_optional_observations() {
 	use argon_primitives::price_index::PriceIndexV1;
 	new_test_ext(Some(1)).execute_with(|| {
 		let old = PriceIndexV1 {
@@ -745,17 +745,10 @@ fn migrates_current_and_last_valid_prices_without_inventing_observations() {
 			argon_time_weighted_average_liquidity: 50_000,
 			tick: 5,
 		};
-		assert_eq!(PriceIndexEntry::decode_compatible(&old.encode()).unwrap(), old.into());
-		frame_support::storage::unhashed::put(&Current::<Test>::hashed_key(), &old);
-		frame_support::storage::unhashed::put(&crate::LastValid::<Test>::hashed_key(), &old);
-		StorageVersion::new(1).put::<PriceIndex>();
-		crate::migrations::add_optional_pool_prices::<Test>();
-		assert_eq!(Current::<Test>::get(), Some(old.into()));
-		assert_eq!(crate::LastValid::<Test>::get(), Some(old.into()));
-		let migrated = Current::<Test>::get().unwrap();
-		assert_eq!(migrated.usdc_usd_price, None);
-		assert_eq!(migrated.stabilizer_pool_sqrt_price_x96, None);
-		assert_eq!(StorageVersion::get::<PriceIndex>(), StorageVersion::new(2));
+		let decoded = PriceIndexEntry::decode_compatible(&old.encode()).unwrap();
+		assert_eq!(decoded, old.into());
+		assert_eq!(decoded.usdc_usd_price, None);
+		assert_eq!(decoded.stabilizer_pool_sqrt_price_x96, None);
 		CurrentTick::set(6);
 		let mut next: PriceIndexEntry = old.into();
 		next.tick = 6;
@@ -766,7 +759,6 @@ fn migrates_current_and_last_valid_prices_without_inventing_observations() {
 		unsupported.push(0);
 		assert!(PriceIndexEntry::decode_compatible(&unsupported).is_err());
 		assert_ok!(PriceIndex::submit(RuntimeOrigin::signed(1), next, None, None));
-		crate::migrations::add_optional_pool_prices::<Test>();
 		assert_eq!(Current::<Test>::get(), Some(next));
 	});
 }

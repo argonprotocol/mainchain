@@ -26,7 +26,6 @@ pub use polkadot_sdk::*;
 pub mod config;
 pub mod execution_proof;
 pub mod functions;
-pub mod migrations;
 mod receipt;
 pub mod ring_buffer;
 mod storage_proof;

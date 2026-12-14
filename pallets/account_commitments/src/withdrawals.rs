@@ -44,7 +44,8 @@ pub struct PendingWithdrawal<T: Config> {
 	/// Full payment value, including any transfer tip, in ARGON microgons at request. Settlement
 	/// records this value without repricing; refunds leave the outgoing total unchanged.
 	pub value_in_microgons: Balance,
-	/// Reserved tokens and their approval value, keyed by the original mining frame of maturity.
+	/// Reserved principal and its approval value, keyed by the original mining frame of maturity.
+	/// Requests made before the service-fee exemption may also reserve tokens for the fee.
 	pub funds_by_maturity_frame: BoundedVec<(FrameId, WithdrawableFunds), T::MaxWithdrawalNotices>,
 	/// Microgons reserved for this payment beyond its withdrawable funds.
 	pub additional_reserved_value_in_microgons: Balance,
@@ -62,7 +63,7 @@ impl<T: Config> Pallet<T> {
 	pub(crate) fn is_withdrawal(call: &T::RuntimeCall) -> bool {
 		T::Argon::is_withdrawal(call) ||
 			T::Argonot::is_withdrawal(call) ||
-			T::AccountCommitments::get_call_transfer_asset_and_amount(call).is_some()
+			T::AccountCommitments::get_call_transfer(call).is_some()
 	}
 
 	/// Prepare external payment accounting for every wallet. Active commitments additionally
@@ -74,13 +75,13 @@ impl<T: Config> Pallet<T> {
 	) -> Result<Option<PreparedWithdrawal<T>>, DispatchError> {
 		let is_native_argon = T::Argon::is_withdrawal(call);
 		let is_native_argonot = T::Argonot::is_withdrawal(call);
-		let asynchronous_transfer = T::AccountCommitments::get_call_transfer_asset_and_amount(call);
+		let asynchronous_transfer = T::AccountCommitments::get_call_transfer(call);
 		let asset = if is_native_argon {
 			AssetKind::Argon
 		} else if is_native_argonot {
 			AssetKind::Argonot
-		} else if let Some((asset, _)) = asynchronous_transfer {
-			asset
+		} else if let Some(transfer) = asynchronous_transfer {
+			transfer.asset
 		} else {
 			return Ok(None)
 		};
@@ -140,13 +141,12 @@ impl<T: Config> Pallet<T> {
 		}
 
 		// transfer_all includes eligible notice funds once their holds are released.
-		// Any notice amount left after the transfer is held again on success.
 		let amount = if is_native_argon {
 			T::Argon::withdrawal_amount(account, call)
 		} else if is_native_argonot {
 			T::Argonot::withdrawal_amount(account, call)
 		} else {
-			asynchronous_transfer.map(|(_, amount)| amount)
+			asynchronous_transfer.map(|transfer| transfer.amount)
 		}
 		.ok_or(Error::<T>::UnsupportedWithdrawal)?;
 
@@ -157,6 +157,8 @@ impl<T: Config> Pallet<T> {
 			ensure!(amount_beyond_notices == 0, Error::<T>::InsufficientNotice);
 		}
 
+		let fee = asynchronous_transfer.map(|transfer| transfer.fee).unwrap_or_default();
+		let total_payment = amount.ensure_add(fee)?;
 		let mut pending = PendingWithdrawal::<T> {
 			account: account.clone(),
 			asset,
@@ -164,15 +166,25 @@ impl<T: Config> Pallet<T> {
 			value_in_microgons: if asynchronous_transfer.is_none() && destination.is_none() {
 				0
 			} else {
-				Self::investment_value(asset, amount, Rounding::Up)?
+				Self::investment_value(asset, total_payment, Rounding::Up)?
 			},
 			funds_by_maturity_frame: BoundedVec::default(),
 			additional_reserved_value_in_microgons: 0,
 		};
 
-		ensure!(amount <= Self::loose_balance(account, asset), TokenError::FundsUnavailable);
-
+		// Async fees cannot use unspent notices. Native transfer_all recalculates its amount
+		// during dispatch, so its unused holds must still be restored only on completion.
 		let is_asynchronous = asynchronous_transfer.is_some();
+		let unused_notice_amount = released_notice_amount - amount_from_notices;
+		if is_asynchronous && unused_notice_amount > 0 {
+			match asset {
+				AssetKind::Argon => T::Argon::hold(&reason, account, unused_notice_amount)?,
+				AssetKind::Argonot => T::Argonot::hold(&reason, account, unused_notice_amount)?,
+			}
+		}
+
+		ensure!(total_payment <= Self::loose_balance(account, asset), TokenError::FundsUnavailable);
+
 		let mut notice_amount_to_consume = amount_from_notices;
 		let mut removed_notice_count = 0u32;
 		for (maturity_frame, mut funds) in eligible_notices {
@@ -237,7 +249,7 @@ impl<T: Config> Pallet<T> {
 
 		Ok(Some(PreparedWithdrawal {
 			pending,
-			unused_notice_amount: released_notice_amount - amount_from_notices,
+			unused_notice_amount,
 			amount,
 			is_asynchronous,
 			destination,
@@ -257,19 +269,18 @@ impl<T: Config> Pallet<T> {
 			Self::record_investment(&destination, received_value)?;
 		}
 
-		if unused_notice_amount > 0 {
-			let reason = HoldReason::WithdrawableFunds.into();
-			match pending.asset {
-				AssetKind::Argon =>
-					T::Argon::hold(&reason, &pending.account, unused_notice_amount)?,
-				AssetKind::Argonot =>
-					T::Argonot::hold(&reason, &pending.account, unused_notice_amount)?,
-			}
-		}
-
 		if is_asynchronous {
 			TempWithdrawalInProgress::<T>::kill();
 		} else {
+			if unused_notice_amount > 0 {
+				let reason = HoldReason::WithdrawableFunds.into();
+				match pending.asset {
+					AssetKind::Argon =>
+						T::Argon::hold(&reason, &pending.account, unused_notice_amount)?,
+					AssetKind::Argonot =>
+						T::Argonot::hold(&reason, &pending.account, unused_notice_amount)?,
+				}
+			}
 			Self::record_transfer_out(&pending);
 		}
 

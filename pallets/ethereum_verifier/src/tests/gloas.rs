@@ -1,6 +1,5 @@
 use super::*;
 use crate::{types::VersionedExecutionPayloadHeader, CurrentSyncCommittee};
-use polkadot_sdk::frame_support::traits::{OnRuntimeUpgrade, StorageVersion};
 
 #[derive(serde::Deserialize)]
 struct GloasExecutionFixture {
@@ -392,46 +391,6 @@ fn incoming_reference_keeps_an_evicted_anchor_and_duplicate_roots_do_not_leak_re
 }
 
 #[test]
-fn migration_preserves_schedule_and_checkpoint_and_runs_once() {
-	new_tester().execute_with(|| {
-		assert_ok!(process_checkpoint_update(&Box::new(load_checkpoint_update_fixture())));
-		let before = LatestFinalizedBlockRoot::<Test>::get();
-		let anchor_hash = LatestExecutionHeaderAnchorBlockHash::<Test>::get().unwrap();
-		crate::FinalizedExecutionHeaderAnchor::<Test>::insert(H256::repeat_byte(25), anchor_hash);
-		crate::ExecutionHeaderAnchorReferences::<Test>::remove(anchor_hash);
-		let forks = ChainForkVersions::get();
-		let old = [
-			forks.genesis,
-			forks.altair,
-			forks.bellatrix,
-			forks.capella,
-			forks.deneb,
-			forks.electra,
-			forks.fulu,
-		];
-		polkadot_sdk::sp_io::storage::set(
-			&ForkVersionSchedule::<Test>::hashed_key(),
-			&old.encode(),
-		);
-		StorageVersion::new(1).put::<EthereumBeaconClient>();
-		crate::migrations::AddGloasForkMigration::<Test>::on_runtime_upgrade();
-		assert_eq!(ForkVersionSchedule::<Test>::get(), Some(forks));
-		assert_eq!(LatestFinalizedBlockRoot::<Test>::get(), before);
-		assert_eq!(crate::ExecutionHeaderAnchorReferences::<Test>::get(anchor_hash), 2);
-		assert_eq!(StorageVersion::get::<EthereumBeaconClient>(), StorageVersion::new(2));
-
-		let epoch =
-			FinalizedBeaconState::<Test>::get(before).unwrap().slot / MAINNET_SLOTS_PER_EPOCH;
-		let gloas = Fork { version: [7, 0, 0, 1], epoch: epoch.max(forks.fulu.epoch) + 100 };
-		assert_ok!(EthereumBeaconClient::set_gloas_fork(RuntimeOrigin::root(), gloas));
-		let configured = ForkVersions { gloas, ..forks };
-		crate::migrations::AddGloasForkMigration::<Test>::on_runtime_upgrade();
-		assert_eq!(ForkVersionSchedule::<Test>::get(), Some(configured));
-		assert_eq!(LatestFinalizedBlockRoot::<Test>::get(), before);
-	});
-}
-
-#[test]
 fn scheduling_gloas_preserves_the_checkpoint_committees_and_anchors() {
 	new_tester().execute_with(|| {
 		assert_ok!(process_checkpoint_update(&Box::new(load_checkpoint_update_fixture())));
@@ -505,15 +464,5 @@ fn scheduling_gloas_cannot_reinterpret_finalized_history() {
 			),
 			Error::<Test>::GloasForkAlreadyActive
 		);
-	});
-}
-
-#[test]
-fn migration_keeps_unbootstrapped_verifier_unbootstrapped() {
-	new_tester().execute_with(|| {
-		ForkVersionSchedule::<Test>::kill();
-		StorageVersion::new(1).put::<EthereumBeaconClient>();
-		crate::migrations::AddGloasForkMigration::<Test>::on_runtime_upgrade();
-		assert_eq!(ForkVersionSchedule::<Test>::get(), None);
 	});
 }

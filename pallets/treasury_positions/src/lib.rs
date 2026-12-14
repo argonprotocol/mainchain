@@ -38,7 +38,6 @@ use polkadot_sdk::{
 pub use weights::{ProviderWeightAdapter, WeightInfo};
 #[cfg(feature = "runtime-benchmarks")]
 mod benchmarking;
-pub mod migrations;
 #[cfg(test)]
 mod mock;
 #[cfg(test)]

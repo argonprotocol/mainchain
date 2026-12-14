@@ -33,7 +33,6 @@ mod tests;
 mod auction;
 #[cfg(feature = "runtime-benchmarks")]
 mod benchmarking;
-pub mod migrations;
 pub mod weights;
 
 /// To register as a Slot 1+ miner, operators must `Bid` on a `Slot`. Each `Slot` allows a
@@ -556,30 +555,6 @@ pub mod pallet {
 
 	#[pallet::hooks]
 	impl<T: Config> Hooks<BlockNumberFor<T>> for Pallet<T> {
-		fn on_runtime_upgrade() -> Weight {
-			let version = StorageVersion::get::<Pallet<T>>();
-			if version >= STORAGE_VERSION {
-				return T::DbWeight::get().reads(1);
-			}
-
-			let mut weight = T::DbWeight::get().reads_writes(2, 2);
-			let activation_frame = NextFrameId::<T>::get().saturating_add(1);
-			if version < StorageVersion::new(12) {
-				// Only fixed-price bidding was deployed. Never change an auction in progress.
-				AuctionRulesStartAt::<T>::put(activation_frame);
-				// Deployed counters contain only accepted bids, including zero-priced bids.
-				HasAcceptedBidPrice::<T>::put(
-					HistoricalBidsPerSlot::<T>::get()
-						.first()
-						.is_some_and(|stats| stats.bids_count > 0),
-				);
-				weight = weight.saturating_add(T::DbWeight::get().reads_writes(1, 2));
-			}
-			LiveAuctionStartAt::<T>::put(activation_frame);
-			STORAGE_VERSION.put::<Pallet<T>>();
-			weight
-		}
-
 		fn on_initialize(n: BlockNumberFor<T>) -> Weight {
 			// Reset this block-scoped flag before we compute transition state for the current
 			// block.

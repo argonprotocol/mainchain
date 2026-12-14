@@ -3,8 +3,8 @@ pub(super) use alloy_primitives::Address as AlloyAddress;
 pub(super) use alloy_sol_types::SolEvent;
 pub(super) use argon_ethereum_contracts::minting_gateway as ethereum_contracts;
 pub(super) use argon_primitives::{
-	AccountCommitmentsProvider, Balance, CallTxPoolKeyProvider, CallTxValidityProvider,
-	CollectBlockerProvider, EthereumLog,
+	AccountCommitmentsProvider, Balance, CallDispatcher, CallTxPoolKeyProvider,
+	CallTxValidityProvider, CollectBlockerProvider, EthereumLog, GatewayTransferObserver,
 };
 pub(super) use frame_support::{
 	assert_noop, assert_ok,
@@ -19,6 +19,304 @@ pub(super) use sp_core::{bounded_vec, ecdsa::KeccakPair, Pair};
 pub(super) use sp_runtime::transaction_validity::{InvalidTransaction, TransactionValidityError};
 
 pub(super) use super::mock::*;
+
+#[test]
+fn transfer_out_lifecycle_preserves_principal_notices_and_fee_holds() {
+	use crate::gateway_activity::GatewayMintingAuthorityCollateral;
+	use argon_primitives::CrosschainTransferProvider;
+	use pallet_account_commitments::{
+		CommitmentTerms, CommitmentsByDefaultAccount, HoldReason as CommitmentHoldReason,
+		PendingWithdrawalsByTransferId, WithdrawableFundsByAccountAndMaturityFrame,
+		WithdrawalNoticeSlotsByAccount, WithdrawalTransferId,
+	};
+
+	for asset in [AssetKind::Argon, AssetKind::Argonot] {
+		new_test_ext().execute_with(|| {
+			System::set_block_number(1);
+			ArgonotPriceInUsd::set(FixedU128::from_u32(2));
+			let sender = account(70);
+			let other_sender = account(71);
+			let authority = account(69);
+			let signing_key = activate_test_minting_authority(
+				authority.clone(),
+				44,
+				100_000,
+				&council_signing_pair(87),
+				&council_signing_pair(88),
+				40_000,
+				40_000,
+			);
+			assert_ok!(Balances::mint_into(&sender, 25_000));
+			assert_ok!(Ownership::mint_into(&sender, 25_000));
+			assert_ok!(Balances::mint_into(&other_sender, 6_000));
+			assert_ok!(Ownership::mint_into(&other_sender, 6_000));
+			assert_ok!(AccountCommitments::activate(RuntimeOrigin::root()));
+			assert_ok!(AccountCommitments::on_transfer_in(&sender, AssetKind::Argon, 100_000));
+			let (argons, argonots, price) = match asset {
+				AssetKind::Argon => (20_000, 0, 1),
+				AssetKind::Argonot => (0, 20_000, 2),
+			};
+			assert_ok!(AccountCommitments::set_commitment(
+				RuntimeOrigin::signed(sender.clone()),
+				Some(CommitmentTerms { notice_frames: 30, exit_circulation: 1_000_000_000_000 }),
+				argons,
+				argonots,
+			));
+			let call = RuntimeCall::CrosschainTransfer(Call::transfer_out {
+				destination_chain: SourceChain::Ethereum,
+				asset,
+				destination_account: h160(0x49),
+				amount: 20_000,
+			});
+			let before = CommitmentsByDefaultAccount::<Test>::get(&sender);
+			let burn_account = CrosschainTransfer::burn_account(SourceChain::Ethereum);
+			let burn_balance = match asset {
+				AssetKind::Argon => Balances::balance(&burn_account),
+				AssetKind::Argonot => Ownership::balance(&burn_account),
+			};
+			assert_ok!(AccountCommitments::dispatch(
+				call.clone(),
+				RuntimeOrigin::signed(sender.clone()),
+				false
+			));
+			let id = transfer_out_id(&sender, 1);
+			let transfer = TransferOutById::<Test>::get(id).unwrap();
+			assert_eq!(
+				transfer.microgons_per_argonot,
+				CrosschainTransfer::transfer_out_quote_microgons_per_argonot(SourceChain::Ethereum)
+					.unwrap()
+			);
+			assert_eq!(
+				PendingCollateralizationRequestsByChain::<Test>::get(SourceChain::Ethereum),
+				vec![PendingCollateralizationRequest::<Test> {
+					transfer_id: id,
+					remaining_collateral: 20_000,
+					remaining_minting_authority_tip: 300
+				}]
+			);
+			assert_eq!(
+				NonTerminalTransferOutCountByDestinationChain::<Test>::get(SourceChain::Ethereum),
+				1
+			);
+			assert_eq!(
+				TransferTotalsByAccount::<Test>::get(&sender),
+				AccountTransferTotals::default()
+			);
+
+			let pending =
+				PendingWithdrawalsByTransferId::<Test>::get(WithdrawalTransferId::Gateway(id))
+					.unwrap();
+			assert_eq!(pending.funds_by_maturity_frame[0].1.amount, 20_000);
+			assert_eq!(pending.value_in_microgons, 20_300 * price);
+			assert_eq!(pending.additional_reserved_value_in_microgons, 300 * price);
+			let reserved = CommitmentsByDefaultAccount::<Test>::get(&sender);
+			assert_eq!(reserved.reserved_withdrawable_value_in_microgons, 20_300 * price);
+			assert_eq!(reserved.transfer_out_value_in_microgons, 0);
+			let notice_reason = CommitmentHoldReason::WithdrawableFunds.into();
+			let fee_reason = HoldReason::TransferOutMintingAuthorityTip.into();
+			match asset {
+				AssetKind::Argon => {
+					assert_eq!(Balances::balance(&burn_account), burn_balance + 20_000);
+					assert_eq!(Balances::balance(&sender), 4_700);
+					assert_eq!(Balances::balance_on_hold(&notice_reason, &sender), 0);
+					assert_eq!(Balances::balance_on_hold(&fee_reason, &sender), 300);
+				},
+				AssetKind::Argonot => {
+					assert_eq!(Ownership::balance(&burn_account), burn_balance + 20_000);
+					assert_eq!(Ownership::balance(&sender), 4_700);
+					assert_eq!(Ownership::balance_on_hold(&notice_reason, &sender), 0);
+					assert_eq!(Ownership::balance_on_hold(&fee_reason, &sender), 300);
+				},
+			}
+
+			// Refunding this request must leave another sender's in-flight principal and fee
+			// intact.
+			assert_ok!(CrosschainTransfer::transfer_out(
+				RuntimeOrigin::signed(other_sender.clone()),
+				SourceChain::Ethereum,
+				asset,
+				h160(0x50),
+				5_000,
+			));
+			let other_id = transfer_out_id(&other_sender, 1);
+			assert_ok!(CrosschainTransfer::cancel_transfer_out_from_gateway(
+				SourceChain::Ethereum,
+				id
+			));
+			assert_ok!(CrosschainTransfer::cancel_transfer_out_from_gateway(
+				SourceChain::Ethereum,
+				id
+			));
+			assert_eq!(RefundedTransfers::get(), vec![id]);
+			assert!(ReceivedTransfers::get().is_empty());
+			assert!(!TransferOutById::<Test>::contains_key(id));
+			assert_eq!(TransferOutById::<Test>::get(other_id).unwrap().amount, 5_000);
+			assert_eq!(
+				TransferTotalsByAccount::<Test>::get(&sender),
+				AccountTransferTotals::default()
+			);
+			assert_eq!(
+				CrosschainTransfer::account_transfer_totals(&other_sender),
+				AccountTransferTotals::default()
+			);
+			assert_eq!(CommitmentsByDefaultAccount::<Test>::get(&sender), before);
+			assert_eq!(
+				WithdrawableFundsByAccountAndMaturityFrame::<Test>::get(&sender, (asset, 1))
+					.unwrap()
+					.amount,
+				20_000
+			);
+			assert_eq!(WithdrawalNoticeSlotsByAccount::<Test>::get(&sender), 1);
+			match asset {
+				AssetKind::Argon => {
+					assert_eq!(Balances::balance(&burn_account), burn_balance + 5_000);
+					assert_eq!(Balances::free_balance(&sender), 5_000);
+					assert_eq!(Balances::balance_on_hold(&notice_reason, &sender), 20_000);
+					assert_eq!(Balances::balance_on_hold(&fee_reason, &sender), 0);
+					assert_eq!(Balances::balance_on_hold(&fee_reason, &other_sender), 75);
+				},
+				AssetKind::Argonot => {
+					assert_eq!(Ownership::balance(&burn_account), burn_balance + 5_000);
+					assert_eq!(Ownership::free_balance(&sender), 5_000);
+					assert_eq!(Ownership::balance_on_hold(&notice_reason, &sender), 20_000);
+					assert_eq!(Ownership::balance_on_hold(&fee_reason, &sender), 0);
+					assert_eq!(Ownership::balance_on_hold(&fee_reason, &other_sender), 75);
+				},
+			}
+
+			assert_ok!(AccountCommitments::dispatch(
+				call,
+				RuntimeOrigin::signed(sender.clone()),
+				false
+			));
+			let id = transfer_out_id(&sender, 2);
+			let authority_balance = match asset {
+				AssetKind::Argon => Balances::free_balance(&authority),
+				AssetKind::Argonot => Ownership::free_balance(&authority),
+			};
+			let (microgon_collateral, micronot_collateral) = match asset {
+				AssetKind::Argon => (20_000, 0),
+				AssetKind::Argonot => (0, 20_000),
+			};
+			assert_ok!(CrosschainTransfer::finalize_transfer_out_from_gateway(
+				SourceChain::Ethereum,
+				id,
+				asset,
+				20_000,
+				vec![GatewayMintingAuthorityCollateral {
+					signing_key,
+					microgon_collateral,
+					micronot_collateral
+				}],
+			));
+			let settled = CommitmentsByDefaultAccount::<Test>::get(&sender);
+			assert_eq!(settled.reserved_withdrawable_value_in_microgons, 0);
+			assert_eq!(settled.transfer_out_value_in_microgons, 20_300 * price);
+			assert_eq!(settled.available_investment_in_microgons(), 100_000 - 20_300 * price);
+			assert_eq!(WithdrawalNoticeSlotsByAccount::<Test>::get(&sender), 0);
+			assert!(!PendingWithdrawalsByTransferId::<Test>::contains_key(
+				WithdrawalTransferId::Gateway(id)
+			));
+			match asset {
+				AssetKind::Argon => {
+					assert_eq!(Balances::free_balance(&authority), authority_balance + 300);
+					assert_eq!(Balances::balance_on_hold(&fee_reason, &sender), 0);
+				},
+				AssetKind::Argonot => {
+					assert_eq!(Ownership::free_balance(&authority), authority_balance + 300);
+					assert_eq!(Ownership::balance_on_hold(&fee_reason, &sender), 0);
+				},
+			}
+		});
+	}
+}
+
+#[test]
+fn authority_fee_affordability_preserves_unused_notices_holds_and_freezes() {
+	use frame_support::traits::fungible::MutateFreeze;
+	use pallet_account_commitments::{CommitmentTerms, HoldReason as CommitmentHoldReason};
+
+	for asset in [AssetKind::Argon, AssetKind::Argonot] {
+		// A 300-token fee needs usable funds even with 10,000 unspent mature notice tokens.
+		for (balance, other_hold, frozen, affordable) in [
+			(30_299, 0, 0, false),
+			(60_299, 30_000, 0, false),
+			(40_000, 0, 15_000, true),
+			(40_000, 0, 20_000, false),
+		] {
+			new_test_ext().execute_with(|| {
+				System::set_block_number(1);
+				configure_single_member_ethereum_council(
+					account(69),
+					44,
+					100_000,
+					&council_signing_pair(87),
+				);
+				let sender = account(70);
+				assert_ok!(Balances::mint_into(&sender, balance));
+				assert_ok!(Ownership::mint_into(&sender, balance));
+				let other_reason = HoldReason::MintingAuthorityActivationRepayment.into();
+				match asset {
+					AssetKind::Argon => {
+						assert_ok!(Balances::hold(&other_reason, &sender, other_hold));
+					},
+					AssetKind::Argonot => {
+						assert_ok!(Ownership::hold(&other_reason, &sender, other_hold));
+					},
+				}
+				assert_ok!(AccountCommitments::activate(RuntimeOrigin::root()));
+				let (argons, argonots) = match asset {
+					AssetKind::Argon => (30_000, 0),
+					AssetKind::Argonot => (0, 30_000),
+				};
+				assert_ok!(AccountCommitments::set_commitment(
+					RuntimeOrigin::signed(sender.clone()),
+					Some(CommitmentTerms {
+						notice_frames: 30,
+						exit_circulation: 1_000_000_000_000
+					}),
+					argons,
+					argonots,
+				));
+				match asset {
+					AssetKind::Argon => {
+						assert_ok!(Balances::set_freeze(&1, &sender, frozen));
+					},
+					AssetKind::Argonot => {
+						assert_ok!(Ownership::set_freeze(&1, &sender, frozen));
+					},
+				}
+				let call = RuntimeCall::CrosschainTransfer(Call::transfer_out {
+					destination_chain: SourceChain::Ethereum,
+					asset,
+					destination_account: h160(0x49),
+					amount: 20_000,
+				});
+				if !affordable {
+					assert_noop!(
+						AccountCommitments::dispatch(call, RuntimeOrigin::signed(sender), false),
+						TokenError::FundsUnavailable
+					);
+					assert!(TransferOutById::<Test>::iter_keys().next().is_none());
+					return
+				}
+
+				assert_ok!(AccountCommitments::dispatch(
+					call,
+					RuntimeOrigin::signed(sender.clone()),
+					false
+				));
+				let reason = CommitmentHoldReason::WithdrawableFunds.into();
+				match asset {
+					AssetKind::Argon =>
+						assert_eq!(Balances::balance_on_hold(&reason, &sender), 10_000),
+					AssetKind::Argonot =>
+						assert_eq!(Ownership::balance_on_hold(&reason, &sender), 10_000),
+				}
+			});
+		}
+	}
+}
 
 #[test]
 fn council_refresh_captures_inflation_without_changing_while_pending() {
@@ -67,87 +365,6 @@ fn council_refresh_captures_inflation_without_changing_while_pending() {
 			chain,
 			bounded_vec![signature]
 		));
-	});
-}
-
-#[test]
-fn council_inflation_migration_rejects_unknown_layout_before_writing() {
-	use frame_support::{storage::unhashed, traits::OnRuntimeUpgrade};
-	type Migration = crate::migrations::MigrateToV5<Test>;
-	new_test_ext().execute_with(|| {
-		let council_key =
-			GlobalIssuanceCouncilByHash::<Test>::hashed_key_for(H256::repeat_byte(0x91));
-		unhashed::put_raw(&council_key, &[255]);
-		StorageVersion::new(3).put::<CrosschainTransfer>();
-
-		let result =
-			std::panic::catch_unwind(std::panic::AssertUnwindSafe(Migration::on_runtime_upgrade));
-		assert!(result.is_err());
-		assert_eq!(StorageVersion::get::<CrosschainTransfer>(), StorageVersion::new(3));
-		assert_eq!(unhashed::get_raw(&council_key), Some(vec![255]));
-	});
-}
-
-#[test]
-fn gateway_sync_time_migration_preserves_snapshot_and_only_runs_once() {
-	use codec::{Compact, DecodeAll};
-	use frame_support::traits::OnRuntimeUpgrade;
-	type Migration = crate::migrations::MigrateToV5<Test>;
-
-	new_test_ext().execute_with(|| {
-		let chain = SourceChain::Ethereum;
-		let key = GatewayStateBySourceChain::<Test>::hashed_key_for(chain);
-		let old_state = (Compact(73u64), Compact(69u64), 300u128, 400u128);
-		assert!(GatewayState::<u128>::decode_all(&mut &old_state.encode()[..]).is_err());
-		frame_support::storage::unhashed::put_raw(&key, &old_state.encode());
-		for nonce in [1, 2] {
-			TransferOutById::<Test>::insert(
-				H256::repeat_byte(nonce as u8),
-				crate::transfer_out::TransferOutOfArgon::<Test> {
-					argon_account_id: account(30),
-					argon_transfer_nonce: nonce,
-					destination_chain: chain,
-					microgons_per_argonot: 3_000_000,
-					destination_account: H160::repeat_byte(0x44),
-					valid_until_ethereum_block: 72_000,
-					asset: AssetKind::Argon,
-					amount: 20_000,
-					minting_authority_tip: 0,
-					total_attached_collateral: 0,
-					minting_authority_collateral_by_signer: Default::default(),
-					state: TransferOutState::Started,
-				},
-			);
-		}
-		StorageVersion::new(3).put::<CrosschainTransfer>();
-		#[cfg(feature = "try-runtime")]
-		let preflight = Migration::pre_upgrade().unwrap();
-
-		Migration::on_runtime_upgrade();
-		#[cfg(feature = "try-runtime")]
-		Migration::post_upgrade(preflight).unwrap();
-		assert_eq!(StorageVersion::get::<CrosschainTransfer>(), StorageVersion::new(5));
-		assert_eq!(
-			GatewayStateBySourceChain::<Test>::get(chain),
-			Some(GatewayState {
-				last_synced_source_block_time: None,
-				gateway_activity_nonce: 73,
-				argon_approvals_nonce: 69,
-				argon_circulation: 300,
-				argonot_circulation: 400,
-			})
-		);
-
-		assert_eq!(
-			PendingTransferOutQuoteCountsByDestinationChain::<Test>::get(chain).get(&3_000_000),
-			Some(&2)
-		);
-		GatewayStateBySourceChain::<Test>::mutate(chain, |state| {
-			state.as_mut().unwrap().last_synced_source_block_time = Some(10_000);
-		});
-		let synced = frame_support::storage::unhashed::get_raw(&key);
-		Migration::on_runtime_upgrade();
-		assert_eq!(frame_support::storage::unhashed::get_raw(&key), synced);
 	});
 }
 

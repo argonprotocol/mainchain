@@ -6,8 +6,6 @@ pub use pallet::*;
 use pallet_prelude::*;
 pub use weights::*;
 
-pub mod migrations;
-
 #[cfg(feature = "runtime-benchmarks")]
 mod benchmarking;
 
