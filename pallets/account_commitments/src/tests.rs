@@ -120,6 +120,86 @@ fn only_default_can_bind_group_and_members_share_its_rate() {
 }
 
 #[test]
+fn full_commitment_requires_maximum_rolling_terms_and_no_group_withdrawals() {
+	new_test_ext().execute_with(|| {
+		assert_ok!(Balances::mint_into(&2, 100));
+		assert_ok!(Ownership::mint_into(&2, 100));
+		assert!(!AccountCommitments::is_fully_committed(&1).0);
+		let maximum = CommitmentTerms {
+			notice_frames: MaxNoticeFrames::get(),
+			exit_circulation: ProgramExitCirculation::get(),
+		};
+		for choice in [
+			CommitmentTerms { notice_frames: maximum.notice_frames - 1, ..maximum },
+			CommitmentTerms { exit_circulation: maximum.exit_circulation - 1, ..maximum },
+			maximum,
+		] {
+			assert_ok!(AccountCommitments::set_commitment(
+				RuntimeOrigin::signed(1),
+				Some(choice),
+				0,
+				0
+			));
+			assert_eq!(AccountCommitments::is_fully_committed(&2).0, choice == maximum);
+		}
+
+		// Settled withdrawals do not exclude fully recommitted capital; outstanding notices do.
+		CommitmentsByDefaultAccount::<Test>::mutate(1, |record| {
+			record.transfer_out_value_in_microgons = 100;
+		});
+		for asset in [AssetKind::Argon, AssetKind::Argonot] {
+			assert!(AccountCommitments::is_fully_committed(&1).0);
+			assert_ok!(AccountCommitments::request_withdrawable_funds(
+				RuntimeOrigin::signed(2),
+				asset,
+				10
+			));
+			assert!(!AccountCommitments::is_fully_committed(&1).0);
+			assert_ok!(AccountCommitments::commit_withdrawable_funds(
+				RuntimeOrigin::signed(2),
+				asset,
+				10
+			));
+		}
+
+		// Referral funds are withdrawable even though they reserve no investment value.
+		assert_ok!(AccountCommitments::on_referral_reward_paid(&2, 10));
+		assert_eq!(
+			CommitmentsByDefaultAccount::<Test>::get(1).reserved_withdrawable_value_in_microgons,
+			0
+		);
+		assert!(!AccountCommitments::is_fully_committed(&1).0);
+		assert_ok!(AccountCommitments::commit_withdrawable_funds(
+			RuntimeOrigin::signed(2),
+			AssetKind::Argon,
+			10
+		));
+		assert!(AccountCommitments::is_fully_committed(&2).0);
+
+		for change in [
+			None,
+			Some(CommitmentTerms { notice_frames: maximum.notice_frames - 1, ..maximum }),
+			Some(CommitmentTerms { exit_circulation: maximum.exit_circulation - 1, ..maximum }),
+		] {
+			assert_ok!(AccountCommitments::set_commitment(RuntimeOrigin::signed(1), change, 0, 0));
+			assert!(!AccountCommitments::is_fully_committed(&2).0);
+			assert_ok!(AccountCommitments::set_commitment(
+				RuntimeOrigin::signed(1),
+				Some(maximum),
+				0,
+				0
+			));
+			assert!(AccountCommitments::is_fully_committed(&2).0);
+		}
+
+		CirculationAtFrameStart::<Test>::put(maximum.exit_circulation);
+		assert!(!AccountCommitments::is_fully_committed(&1).0);
+		CirculationAtFrameStart::<Test>::kill();
+		assert!(!AccountCommitments::is_fully_committed(&1).0);
+	});
+}
+
+#[test]
 fn signup_holds_native_tokens_until_sent_or_recommitted() {
 	new_test_ext().execute_with(|| {
 		let wallet = RuntimeOrigin::signed(1);

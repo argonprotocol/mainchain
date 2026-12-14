@@ -1,7 +1,7 @@
 use super::Config;
 use argon_primitives::{
 	treasury::{TreasuryPositionProvider, TreasuryPositionProviderWeightInfo},
-	BitcoinFissionMintingWeightInfo, BlockRewardAccountsProvider,
+	AccountCommitmentsProvider, BitcoinFissionMintingWeightInfo, BlockRewardAccountsProvider,
 	BlockRewardAccountsProviderWeightInfo, MiningFrameTransitionProvider,
 	MiningFrameTransitionProviderWeightInfo, PriceProvider, PriceProviderWeightInfo,
 };
@@ -12,7 +12,14 @@ pub trait WeightInfo {
 	fn on_finalize() -> Weight {
 		Weight::zero()
 	}
-	fn on_initialize(utxo_count: u32) -> Weight;
+	fn on_initialize(scanned: u32, payout_attempts: u32) -> Weight {
+		let skipped = scanned.saturating_sub(payout_attempts);
+		let scan_weight =
+			Self::on_initialize_scanning(skipped).saturating_sub(Self::on_initialize_scanning(0));
+		Self::on_initialize_minting(payout_attempts).saturating_add(scan_weight)
+	}
+	fn on_initialize_scanning(scanned: u32) -> Weight;
+	fn on_initialize_minting(payout_attempts: u32) -> Weight;
 	fn provider_mint_requested() -> Weight;
 	fn provider_mint_repaid() -> Weight;
 }
@@ -28,6 +35,12 @@ type FrameWeights<T> =
 	<<T as Config>::MiningFrameProvider as MiningFrameTransitionProvider>::Weights;
 type PriceWeights<T> =
 	<<T as Config>::PriceProvider as PriceProvider<<T as Config>::Balance>>::Weights;
+
+pub(crate) type CommitmentWeights<T> =
+	<<T as Config>::AccountCommitments as AccountCommitmentsProvider<
+		<T as frame_system::Config>::AccountId,
+		<T as frame_system::Config>::RuntimeCall,
+	>>::Weights;
 
 /// Reserve the CPI read and both hooks' frame checks, plus settlement when a frame starts.
 pub fn block_hooks<T: Config>() -> Weight {
@@ -60,7 +73,10 @@ impl<T: Config> BitcoinFissionMintingWeightInfo for FissionMintingWeightAdapter<
 
 // For backwards compatibility and tests.
 impl WeightInfo for () {
-	fn on_initialize(_utxo_count: u32) -> Weight {
+	fn on_initialize_scanning(_: u32) -> Weight {
+		Weight::zero()
+	}
+	fn on_initialize_minting(_: u32) -> Weight {
 		Weight::zero()
 	}
 

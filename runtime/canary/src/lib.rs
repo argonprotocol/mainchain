@@ -779,6 +779,11 @@ impl pallet_bitcoin_fissions::Config for Runtime {
 }
 
 impl pallet_mint::Config for Runtime {
+	type AccountCommitments = use_unless_benchmark!(
+		AccountCommitments,
+		benchmarking::BenchmarkAccountCommitmentsProvider
+	);
+	type MaxBelowTargetBitcoinMintWeightPerBlock = MaxBelowTargetBitcoinMintWeightPerBlock;
 	type PositionProvider = use_unless_benchmark!(TreasuryPositions, benchmarking::BenchmarkTreasuryPositionProvider<AccountId, Balance>);
 	type WeightInfo = weights::pallet_mint::WeightInfo<Runtime>;
 	type Currency = Balances;

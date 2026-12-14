@@ -82,6 +82,7 @@ pub trait WeightInfo {
 	fn record_investment() -> Weight;
 	fn set_commitment(assets: u32) -> Weight;
 	fn active_commitment() -> Weight;
+	fn is_fully_committed(wallets: u32) -> Weight;
 	fn reward_share() -> Weight;
 	fn request_withdrawable_funds() -> Weight;
 	fn approve_principal_exit() -> Weight;
@@ -118,6 +119,9 @@ impl WeightInfo for () {
 	}
 
 	fn active_commitment() -> Weight {
+		Weight::zero()
+	}
+	fn is_fully_committed(_: u32) -> Weight {
 		Weight::zero()
 	}
 	fn request_withdrawable_funds() -> Weight {
@@ -211,5 +215,11 @@ impl<T: Config> AccountCommitmentsProviderWeightInfo for ProviderWeightAdapter<T
 
 	fn reward_share() -> Weight {
 		T::WeightInfo::reward_share().saturating_add(WalletWeights::<T>::default_account())
+	}
+
+	fn is_fully_committed() -> Weight {
+		T::WeightInfo::is_fully_committed(T::AccountSecurity::max_linked_accounts())
+			.saturating_add(WalletWeights::<T>::default_account())
+			.saturating_add(WalletWeights::<T>::linked_accounts())
 	}
 }

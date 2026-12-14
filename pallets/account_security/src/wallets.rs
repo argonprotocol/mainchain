@@ -15,20 +15,32 @@ impl<T: Config> Pallet<T> {
 
 	/// Primary wallets first, followed by distinct currently registered fee wallets.
 	pub fn linked_accounts(account: &T::AccountId) -> Vec<T::AccountId> {
+		Self::linked_accounts_with_weight(account).0
+	}
+
+	/// Resolve current membership and charge only the relationship lookups performed.
+	pub fn linked_accounts_with_weight(account: &T::AccountId) -> (Vec<T::AccountId>, Weight) {
 		let default = Self::default_account(account);
 		let primary = T::CallFilter::primary_accounts(&default);
+		let primary_count = primary.len() as u64;
+		let mut ownership_lookups = 1u64;
 		let mut wallets = primary.clone();
 		for owner in primary {
 			for wallet in T::CallFilter::fee_accounts(&owner) {
 				if wallets.contains(&wallet) {
 					continue
 				}
+				ownership_lookups += 1;
 				if Self::default_account(&wallet) == default {
 					wallets.push(wallet);
 				}
 			}
 		}
-		wallets
+		let weight = ProviderWeights::<T>::default_account()
+			.saturating_mul(ownership_lookups)
+			.saturating_add(T::CallFilter::primary_accounts_weight())
+			.saturating_add(T::CallFilter::fee_accounts_weight().saturating_mul(primary_count));
+		(wallets, weight)
 	}
 
 	/// Read current source records, validate the join/leave, then update only the reverse index.
@@ -191,6 +203,10 @@ impl<T: Config> AccountSecurityProvider<T::AccountId> for Pallet<T> {
 
 	fn linked_accounts(account: &T::AccountId) -> Vec<T::AccountId> {
 		Self::linked_accounts(account)
+	}
+
+	fn linked_accounts_with_weight(account: &T::AccountId) -> (Vec<T::AccountId>, Weight) {
+		Self::linked_accounts_with_weight(account)
 	}
 
 	fn max_linked_accounts() -> u32 {

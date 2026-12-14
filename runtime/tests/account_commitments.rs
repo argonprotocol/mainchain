@@ -5,7 +5,7 @@ use argon_primitives::{
 	notary::NotaryMeta,
 	notebook::{ChainTransfer, NotebookHeader},
 	treasury::{CollectSource, TreasuryPositionProvider, TreasuryPositionProviderWeightInfo},
-	AssetKind, NotebookEventHandler, SourceChain,
+	AssetKind, BitcoinFissionMinting, NotebookEventHandler, SourceChain,
 };
 use frame_support::{assert_noop, assert_ok, traits::Hooks};
 use pallet_account_commitments::{
@@ -490,6 +490,106 @@ fn committed_group_exits_require_notice_even_with_security_approval() {
 		assert_ok!(Executive::apply_extrinsic(signed(2, authorized_call(6, withdraw))).unwrap());
 		assert_eq!(Balances::free_balance(account(4)), before + 10 * ARGON);
 		assert!(AccountCommitments::active_commitment(&account(6)).is_some());
+	});
+}
+
+#[test]
+fn bitcoin_payouts_below_target_follow_commitment_and_remain_forfeitable_earnings() {
+	externalities().execute_with(|| {
+		let owner = account(1);
+		assert_ok!(AccountCommitments::set_commitment(
+			RuntimeOrigin::signed(owner.clone()),
+			Some(CommitmentTerms {
+				notice_frames: CommitmentMaxNoticeFrames::get(),
+				exit_circulation: CommitmentProgramExitCirculation::get(),
+			}),
+			0,
+			0
+		));
+		CommitmentsByDefaultAccount::<Runtime>::mutate(&owner, |record| {
+			record.transfer_in_value_in_microgons = 100 * ARGON;
+		});
+		pallet_price_index::Current::<Runtime>::put(argon_primitives::PriceIndex {
+			btc_usd_price: FixedU128::from_u32(60_000),
+			argonot_usd_price: FixedU128::one(),
+			argon_usd_price: FixedU128::from_rational(9, 10),
+			argon_usd_target_price: FixedU128::one(),
+			argon_time_weighted_average_liquidity: 1_000 * ARGON,
+			tick: Ticks::current_tick(),
+			usdc_usd_price: None,
+			stabilizer_pool_sqrt_price_x96: None,
+		});
+		// A full scan must reach an eligible owner behind distinct uncommitted wallets.
+		let paused_mints = MaxPendingMintPayoutWindowSize::get() - 1;
+		for index in 0..paused_mints {
+			let mut bytes = [42u8; 32];
+			bytes[..4].copy_from_slice(&index.to_le_bytes());
+			assert_ok!(Mint::request_mint(
+				&AccountId::from(bytes),
+				0,
+				u64::from(index),
+				100 * ARGON
+			));
+		}
+		assert_ok!(Mint::request_mint(&owner, 0, u64::from(paused_mints), 100 * ARGON));
+		let weight = Mint::on_initialize(1);
+		assert!(weight.all_lte(MaxBelowTargetBitcoinMintWeightPerBlock::get()));
+		assert_eq!(Balances::balance(&owner), 110 * ARGON);
+		assert_eq!(Balances::balance(&account(2)), 100 * ARGON);
+		assert_eq!(pallet_mint::MintedBitcoinMicrogons::<Runtime>::get(), 10 * ARGON);
+		assert_eq!(
+			CommitmentsByDefaultAccount::<Runtime>::get(&owner).available_investment_in_microgons(),
+			100 * ARGON
+		);
+
+		// Half the principal requires forfeiting half the new Bitcoin-mint earnings.
+		assert_noop!(
+			AccountCommitments::approve_principal_exit(
+				RuntimeOrigin::signed(owner.clone()),
+				AssetKind::Argon,
+				50 * ARGON,
+				5 * ARGON - 1,
+				0
+			),
+			CommitmentError::<Runtime>::InsufficientForfeiture
+		);
+		assert_ok!(AccountCommitments::approve_principal_exit(
+			RuntimeOrigin::signed(owner.clone()),
+			AssetKind::Argon,
+			50 * ARGON,
+			5 * ARGON,
+			0
+		));
+		assert_eq!(
+			CommitmentsByDefaultAccount::<Runtime>::get(&owner).forfeited_earnings_in_microgons,
+			5 * ARGON
+		);
+		NextFrameId::<Runtime>::put(2);
+		Mint::on_initialize(2);
+		assert_eq!(
+			pallet_mint::PendingBitcoinMintsByIndex::<Runtime>::get(u64::from(paused_mints))
+				.unwrap()
+				.remaining_amount,
+			90 * ARGON
+		);
+
+		assert_ok!(AccountCommitments::commit_withdrawable_funds(
+			RuntimeOrigin::signed(owner.clone()),
+			AssetKind::Argon,
+			50 * ARGON
+		));
+		NextFrameId::<Runtime>::put(3);
+		Mint::on_initialize(3);
+		assert_eq!(
+			pallet_mint::PendingBitcoinMintsByIndex::<Runtime>::get(u64::from(paused_mints))
+				.unwrap()
+				.remaining_amount,
+			80 * ARGON
+		);
+		assert_eq!(
+			CommitmentsByDefaultAccount::<Runtime>::get(owner).transfer_in_value_in_microgons,
+			100 * ARGON
+		);
 	});
 }
 

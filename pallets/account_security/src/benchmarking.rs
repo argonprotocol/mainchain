@@ -90,7 +90,7 @@ mod benchmarks {
 			Pallet::<T>::apply_wallets(
 				&owner,
 				&owner,
-				&[owner.clone()],
+				core::slice::from_ref(&owner),
 				current.clone(),
 				&previous,
 			)

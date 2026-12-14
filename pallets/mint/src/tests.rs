@@ -1,8 +1,9 @@
 use crate::{
 	mock::*,
 	pallet::{
-		BlockMintAction, MintedBitcoinMicrogons, NextPendingBitcoinMintIndex, PendingBitcoinMint,
-		PendingBitcoinMintsByIndex, PendingMintIndicesByLockId, PendingMintQueueState,
+		BitcoinMintPayoutProgress, BlockMintAction, MintedBitcoinMicrogons,
+		NextPendingBitcoinMintIndex, PendingBitcoinMint, PendingBitcoinMintsByIndex,
+		PendingMintIndicesByLockId, PendingMintQueueState,
 	},
 	Error, Event, MiningMintPerCohort, MintType,
 };
@@ -421,6 +422,106 @@ fn it_does_not_mint_bitcoin_with_cpi_gt_zero() {
 			)]
 		);
 		assert!(System::events().is_empty());
+	});
+}
+
+#[test]
+fn below_target_queue_preserves_eligibility_and_limits_across_blocks_and_frames() {
+	new_test_ext().execute_with(|| {
+		FullyCommittedAccounts::set(vec![3, 4, 5]);
+		MaxPendingMintPayoutWindowSize::set(2);
+		MaxBelowTargetBitcoinMintWeightPerBlock::set(Weight::from_parts(100, 0));
+		for account in 1..=3 {
+			assert_ok!(Mint::request_mint(&account, 0, account, 100));
+		}
+		set_issuance_sources(1_000, 0);
+		set_cpi(0.1);
+
+		assert_eq!(Mint::on_initialize(1), Weight::from_parts(100, 0));
+		assert_eq!(PendingMintQueueState::<Test>::get().payout_cursor_index, 1);
+		assert_eq!(Mint::on_initialize(2), Weight::from_parts(100, 0));
+		assert_eq!(PendingMintQueueState::<Test>::get().payout_cursor_index, 2);
+		assert_eq!(PendingBitcoinMintsByIndex::<Test>::get(0).unwrap().remaining_amount, 100);
+		assert_eq!(PendingMintIndicesByLockId::<Test>::get(1).to_vec(), vec![0]);
+
+		// Appends wait for the next scan; frame rollover must preserve the unfinished prefix scan.
+		assert_ok!(Mint::request_mint(&4, 0, 4, 100));
+		assert_ok!(Mint::request_mint(&5, 0, 5, 100));
+		CurrentFrameId::set(2);
+		assert_eq!(Mint::on_initialize(3), Weight::from_parts(100, 0));
+		Mint::on_initialize(4);
+		assert_eq!(Balances::free_balance(3), 10);
+		assert_eq!(MintedBitcoinMicrogons::<Test>::get(), 10);
+
+		// Recheck commitment on the next pass, charging linearly and respecting the frame limit.
+		FullyCommittedAccounts::set(vec![1, 4, 5]);
+		MaxBelowTargetBitcoinMintWeightPerBlock::set(Weight::from_parts(200, 0));
+		CurrentFrameId::set(3);
+		assert_eq!(Mint::on_initialize(5), Weight::from_parts(200, 0));
+		assert_eq!(Mint::on_initialize(6), Weight::from_parts(200, 0));
+		Mint::on_initialize(7);
+		assert_eq!(VisitedMints::get(), 0);
+		assert_eq!(Balances::free_balance(1), 10);
+		assert_eq!(Balances::free_balance(2), 0);
+		assert_eq!(Balances::free_balance(3), 10);
+		assert_eq!(Balances::free_balance(4), 10);
+		assert_eq!(Balances::free_balance(5), 0);
+
+		CurrentFrameId::set(4);
+		Mint::on_initialize(8);
+		Mint::on_initialize(9);
+		assert_eq!(Balances::free_balance(5), 10);
+
+		set_cpi(0.0);
+		CurrentFrameId::set(5);
+		Mint::on_initialize(10);
+		assert_eq!(Balances::free_balance(1), 20);
+		assert_eq!(Balances::free_balance(2), 10);
+		assert_eq!(PendingBitcoinMintsByIndex::<Test>::get(0).unwrap().remaining_amount, 80);
+		MaxPendingMintPayoutWindowSize::set(1_000);
+	});
+}
+
+#[test]
+fn below_target_payouts_keep_the_issuance_cap_and_recover_after_failure_or_upgrade() {
+	new_test_ext().execute_with(|| {
+		FullyCommittedAccounts::set(vec![1]);
+		assert_ok!(Mint::request_mint(&1, 0, 1, 100));
+		set_cpi(0.1);
+		set_issuance_sources(109, 100);
+		Mint::on_initialize(1);
+		assert_eq!(MintedBitcoinMicrogons::<Test>::get(), 100);
+		assert_eq!(PendingMintQueueState::<Test>::get().payout_cursor_index, 0);
+
+		set_issuance_sources(110, 100);
+		ExistentialDeposit::set(11);
+		Mint::on_initialize(2);
+		assert_eq!(MintedBitcoinMicrogons::<Test>::get(), 100);
+		assert_eq!(PendingBitcoinMintsByIndex::<Test>::get(0).unwrap().remaining_amount, 100);
+		ExistentialDeposit::set(10);
+		Mint::on_initialize(3);
+		assert_eq!(Balances::free_balance(1), 0);
+		CurrentFrameId::set(2);
+		Mint::on_initialize(4);
+		assert_eq!(Balances::free_balance(1), 10);
+		assert_eq!(MintedBitcoinMicrogons::<Test>::get(), 110);
+		assert_eq!(mining_issuance(), 110);
+
+		// Missing upgrade bookkeeping cannot authorize another payout in the already-paid frame.
+		set_issuance_sources(200, 110);
+		assert_ok!(Mint::request_mint(&1, 1, 1, 100));
+		BitcoinMintPayoutProgress::<Test>::kill();
+		Mint::on_initialize(5);
+		assert_eq!(Balances::free_balance(1), 10);
+		CurrentFrameId::set(3);
+		Mint::on_initialize(6);
+		assert_eq!(Balances::free_balance(1), 20);
+
+		// Multiple entitlements for one wallet share one eligibility lookup within the block.
+		MaxBelowTargetBitcoinMintWeightPerBlock::set(Weight::from_parts(100, 0));
+		CurrentFrameId::set(4);
+		assert_eq!(Mint::on_initialize(7), Weight::from_parts(100, 0));
+		assert_eq!(Balances::free_balance(1), 40);
 	});
 }
 

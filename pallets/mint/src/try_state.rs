@@ -8,6 +8,20 @@ pub(crate) fn check<T: Config>() -> Result<(), sp_runtime::TryRuntimeError> {
 
 	let next_index = NextPendingBitcoinMintIndex::<T>::get();
 	let cursor = PendingMintQueueState::<T>::get();
+	if let Some(progress) = BitcoinMintPayoutProgress::<T>::get() {
+		ensure!(
+			progress.attempts_in_frame <= T::MaxPendingMintPayoutWindowSize::get(),
+			"Bitcoin mint payout attempts exceed the frame limit"
+		);
+		ensure!(
+			progress.scan_end_index <= next_index,
+			"Bitcoin mint scan tail exceeds the next queue index"
+		);
+		ensure!(
+			cursor.payout_cursor_index <= progress.scan_end_index,
+			"Bitcoin mint payout cursor exceeds its scan tail"
+		);
+	}
 	ensure!(
 		cursor.payout_start_index <= cursor.payout_cursor_index,
 		"Bitcoin mint payout cursor is before the payout start"

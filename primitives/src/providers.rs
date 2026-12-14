@@ -445,6 +445,10 @@ pub trait AccountSecurityProvider<AccountId: Clone> {
 	fn default_account(account: &AccountId) -> AccountId;
 	/// Distinct primary wallets followed by the group's registered fee wallets.
 	fn linked_accounts(account: &AccountId) -> Vec<AccountId>;
+	/// Linked wallets and the weight of the relationship lookups actually performed.
+	fn linked_accounts_with_weight(account: &AccountId) -> (Vec<AccountId>, Weight) {
+		(Self::linked_accounts(account), Self::Weights::linked_accounts())
+	}
 	/// Storage-free bound on the complete group, including its primary wallets.
 	fn max_linked_accounts() -> u32;
 	/// Initialize the reverse index from existing registrations during security or commitment
@@ -535,6 +539,14 @@ pub trait AccountCommitmentsProvider<AccountId, RuntimeCall> {
 		Permill::one()
 	}
 
+	/// Whether the account's group has maximum rolling terms and no funds outside its commitment.
+	/// This permits Bitcoin-backed payouts below target; past settled withdrawals do not
+	/// disqualify.
+	/// Returns eligibility and the weight of the lookups actually performed.
+	fn is_fully_committed(_account: &AccountId) -> (bool, Weight) {
+		(false, Weight::zero())
+	}
+
 	/// Report the referral portion paid to the claimant. An active commitment makes it
 	/// withdrawable.
 	fn on_referral_reward_paid(_claimant: &AccountId, _amount: Balance) -> DispatchResult {
@@ -575,6 +587,10 @@ pub trait AccountCommitmentsProviderWeightInfo {
 	}
 
 	fn reward_share() -> Weight {
+		Weight::zero()
+	}
+
+	fn is_fully_committed() -> Weight {
 		Weight::zero()
 	}
 
@@ -623,6 +639,18 @@ impl<AccountId, RuntimeCall> AccountCommitmentsProvider<AccountId, RuntimeCall> 
 		let mut share = Permill::one();
 		for_tuples!( #( share = share.min(Tuple::reward_share(account)); )* );
 		share
+	}
+
+	fn is_fully_committed(account: &AccountId) -> (bool, Weight) {
+		let mut weight = Weight::zero();
+		for_tuples!( #(
+			let (eligible, lookup_weight) = Tuple::is_fully_committed(account);
+			weight.saturating_accrue(lookup_weight);
+			if eligible {
+				return (true, weight)
+			}
+		)* );
+		(false, weight)
 	}
 
 	fn on_referral_reward_paid(claimant: &AccountId, amount: Balance) -> DispatchResult {
@@ -679,6 +707,12 @@ impl AccountCommitmentsProviderWeightInfo for Tuple {
 	fn reward_share() -> Weight {
 		let mut weight = Weight::zero();
 		for_tuples!( #( weight.saturating_accrue(Tuple::reward_share()); )* );
+		weight
+	}
+
+	fn is_fully_committed() -> Weight {
+		let mut weight = Weight::zero();
+		for_tuples!( #( weight.saturating_accrue(Tuple::is_fully_committed()); )* );
 		weight
 	}
 

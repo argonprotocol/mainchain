@@ -1,4 +1,5 @@
 //! Benchmark-only runtime stubs and helpers.
+pub use pallet_prelude::benchmarking::BenchmarkAccountCommitmentsProvider;
 
 use alloc::{vec, vec::Vec};
 use core::{hint::black_box, marker::PhantomData};
@@ -496,6 +497,11 @@ impl<T: pallet_account_security::Config> AccountSecurityProvider<T::AccountId>
 	}
 
 	fn linked_accounts(default_account: &T::AccountId) -> Vec<T::AccountId> {
+		if let Some(wallets) =
+			pallet_prelude::benchmarking::benchmark_account_security_wallets(default_account)
+		{
+			return wallets
+		}
 		let mut wallets = vec![default_account.clone()];
 		wallets
 			.extend((1..Self::max_linked_accounts()).map(|i| account("commitment-linked", i, 0)));

@@ -765,6 +765,8 @@ impl pallet_bitcoin_fissions::Config for Test {
 }
 
 impl pallet_mint::Config for Test {
+	type AccountCommitments = ();
+	type MaxBelowTargetBitcoinMintWeightPerBlock = ();
 	type PositionProvider = MockTreasuryPositionProvider;
 	type WeightInfo = ();
 	type Currency = Balances;
