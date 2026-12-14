@@ -2355,7 +2355,7 @@ const CENT: u128 = 10_000;
 const A: u128 = MICROGONS_PER_ARGON;
 
 #[test]
-fn legacy_auction_rejects_unchanged_and_reduced_bids_after_upgrade() {
+fn fixed_price_auction_rejects_unchanged_and_reduced_bids() {
 	new_test_ext().execute_with(|| {
 		System::set_block_number(1);
 		NextFrameId::<Test>::put(2);
@@ -2374,8 +2374,8 @@ fn legacy_auction_rejects_unchanged_and_reduced_bids_after_upgrade() {
 				None
 			));
 		}
-		StorageVersion::new(11).put::<MiningSlots>();
-		MiningSlots::on_runtime_upgrade();
+		crate::AuctionRulesStartAt::<Test>::put(3);
+		crate::LiveAuctionStartAt::<Test>::put(3);
 		assert!(!MiningSlots::range_auction_enabled());
 		let cohort = BidsForNextSlotCohort::<Test>::get();
 		let history = HistoricalBidsPerSlot::<Test>::get();
@@ -2875,30 +2875,6 @@ fn auction_bid_stats_include_bootstrap_and_preserve_a_zero_accepted_minimum() {
 		assert_eq!(HistoricalBidsPerSlot::<Test>::get()[0].bid_amount_min, 5 * A);
 		assert_eq!(HistoricalBidsPerSlot::<Test>::get()[0].bids_count, 1);
 	});
-}
-
-#[test]
-fn auction_bid_stats_upgrade_preserves_legacy_price_initialization() {
-	for initial_price in [0, 5 * A] {
-		new_test_ext().execute_with(|| {
-			auction_setup(2);
-			crate::AuctionRulesStartAt::<Test>::put(3);
-			assert_ok!(settle_public_bid(RuntimeOrigin::signed(1), initial_price, 1.into(), None));
-			// The deployed runtime has the same stats layout, without this new flag.
-			crate::HasAcceptedBidPrice::<Test>::kill();
-			StorageVersion::new(11).put::<MiningSlots>();
-			let history = HistoricalBidsPerSlot::<Test>::get();
-			MiningSlots::on_runtime_upgrade();
-			assert!(crate::HasAcceptedBidPrice::<Test>::get());
-			assert_eq!(HistoricalBidsPerSlot::<Test>::get(), history);
-			assert!(!MiningSlots::range_auction_enabled());
-			assert_ok!(settle_public_bid(RuntimeOrigin::signed(2), 10 * A, 2.into(), None));
-			let stats = HistoricalBidsPerSlot::<Test>::get()[0].clone();
-			assert_eq!(stats.bids_count, 2);
-			assert_eq!(stats.bid_amount_min, initial_price);
-			assert_eq!(stats.bid_amount_sum, initial_price + 10 * A);
-		});
-	}
 }
 
 #[test]
@@ -4067,7 +4043,7 @@ fn auction_hard_cutoff_leaves_the_full_reveal_window() {
 }
 
 #[test]
-fn legacy_upgrade_accepts_bids_in_activation_block() {
+fn fixed_price_auction_accepts_bids_in_activation_block() {
 	use sp_runtime::traits::Dispatchable;
 	for frame in [1, 2] {
 		new_test_ext().execute_with(|| {
@@ -4087,8 +4063,8 @@ fn legacy_upgrade_accepts_bids_in_activation_block() {
 				Some(frame),
 				None
 			));
-			StorageVersion::new(11).put::<MiningSlots>();
-			MiningSlots::on_runtime_upgrade();
+			crate::AuctionRulesStartAt::<Test>::put(frame + 1);
+			crate::LiveAuctionStartAt::<Test>::put(frame + 1);
 			assert!(!MiningSlots::range_auction_enabled());
 			FrameRewardTicksRemaining::<Test>::put(1);
 			let deadline = SlotBiddingStartAfterTicks::get() + TicksBetweenSlots::get();
@@ -4122,7 +4098,7 @@ fn legacy_upgrade_accepts_bids_in_activation_block() {
 }
 
 #[test]
-fn auction_upgrade_finishes_the_deployed_auction_before_enabling_ranges() {
+fn fixed_price_auction_finishes_before_ranges_are_enabled() {
 	new_test_ext().execute_with(|| {
 		System::set_block_number(1);
 		NextFrameId::<Test>::put(2);
@@ -4137,11 +4113,8 @@ fn auction_upgrade_finishes_the_deployed_auction_before_enabling_ranges() {
 			Some(NextFrameId::<Test>::get()),
 			None
 		));
-		let before = BidsForNextSlotCohort::<Test>::get();
-		StorageVersion::new(11).put::<MiningSlots>();
-		MiningSlots::on_runtime_upgrade();
-		assert_eq!(crate::AuctionRulesStartAt::<Test>::get(), 3);
-		assert_eq!(BidsForNextSlotCohort::<Test>::get(), before);
+		crate::AuctionRulesStartAt::<Test>::put(3);
+		crate::LiveAuctionStartAt::<Test>::put(3);
 		assert_noop!(
 			MiningSlots::bid(
 				RuntimeOrigin::signed(1),
@@ -4153,8 +4126,6 @@ fn auction_upgrade_finishes_the_deployed_auction_before_enabling_ranges() {
 			),
 			Error::<Test>::RangeAuctionNotActive
 		);
-		MiningSlots::on_runtime_upgrade();
-		assert_eq!(crate::AuctionRulesStartAt::<Test>::get(), 3);
 		MiningSlots::start_new_frame(2);
 		assert!(MiningSlots::range_auction_enabled());
 	});
@@ -4756,22 +4727,17 @@ fn live_disclosure_rejects_a_maximum_below_a_repriced_incumbents_paid_floor() {
 }
 
 #[test]
-fn live_upgrade_preserves_pending_version_twelve_bids_until_the_next_auction() {
+fn range_auction_keeps_pending_bids_until_live_activation() {
 	new_test_ext().execute_with(|| {
 		auction_lifecycle_setup();
 		auction_block(1, || commit_range(1, 10 * A, 100 * A));
-		StorageVersion::new(12).put::<MiningSlots>();
-		let pending = crate::PendingBids::<Test>::get(1).unwrap().encode();
-		MiningSlots::on_runtime_upgrade();
-		assert_eq!(crate::AuctionRulesStartAt::<Test>::get(), 0);
-		assert_eq!(crate::LiveAuctionStartAt::<Test>::get(), 3);
-		assert_eq!(crate::PendingBids::<Test>::get(1).unwrap().encode(), pending);
+		crate::LiveAuctionStartAt::<Test>::put(3);
+		assert!(!MiningSlots::live_auction_enabled());
+		assert!(crate::PendingBids::<Test>::contains_key(1));
 		auction_block(2, || reveal_range(1, 10 * A, 100 * A));
 		assert_eq!(paid(1), None);
 		advance_auction_to(6);
 		assert_eq!(paid(1), Some(10 * A));
-		MiningSlots::on_runtime_upgrade();
-		assert_eq!(crate::LiveAuctionStartAt::<Test>::get(), 3);
 		advance_auction_to(40);
 		assert!(MiningSlots::live_auction_enabled());
 		auction_block(41, || commit_range(2, 20 * A, 200 * A));

@@ -14,7 +14,6 @@ mod tests;
 
 #[cfg(feature = "runtime-benchmarks")]
 mod benchmarking;
-pub mod migrations;
 pub mod weights;
 
 #[frame_support::pallet]

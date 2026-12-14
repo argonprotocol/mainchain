@@ -13,7 +13,6 @@ pub use weights::WeightInfo;
 
 #[cfg(feature = "runtime-benchmarks")]
 mod benchmarking;
-pub mod migrations;
 #[cfg(test)]
 mod tests;
 pub mod weights;
@@ -296,9 +295,6 @@ pub mod pallet {
 
 	#[pallet::hooks]
 	impl<T: Config> Hooks<BlockNumberFor<T>> for Pallet<T> {
-		fn on_runtime_upgrade() -> Weight {
-			migrations::add_optional_pool_prices::<T>()
-		}
 		fn on_initialize(_: BlockNumberFor<T>) -> Weight {
 			let prev_tick = T::TickProvider::current_tick();
 			let new_frame_id = T::MiningFrameTransitionProvider::is_new_frame_started();

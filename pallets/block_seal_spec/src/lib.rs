@@ -16,7 +16,6 @@ mod tests;
 
 #[cfg(feature = "runtime-benchmarks")]
 mod benchmarking;
-pub mod migrations;
 pub mod weights;
 
 const MAX_ADJUST_UP: u128 = 4; // Represents 4x adjustment

@@ -324,7 +324,7 @@ pub fn new_test_ext() -> TestState {
 			.unwrap();
 		t.top
 			.insert(crate::LiveAuctionStartAt::<Test>::hashed_key().to_vec(), u64::MAX.encode());
-		// Existing fixtures cover the two auction versions supported across upgrade.
+		// Existing fixtures keep fixed-price and range-auction scenarios separate.
 		t.top
 			.insert(crate::AuctionRulesStartAt::<Test>::hashed_key().to_vec(), u64::MAX.encode());
 	})

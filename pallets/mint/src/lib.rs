@@ -15,7 +15,6 @@ mod mock;
 #[cfg(test)]
 mod tests;
 
-pub mod migrations;
 #[cfg(feature = "try-runtime")]
 mod try_state;
 pub mod weights;

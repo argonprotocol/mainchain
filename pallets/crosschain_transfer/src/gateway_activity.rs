@@ -2735,7 +2735,7 @@ mod test {
 	}
 
 	#[test]
-	fn prove_gateway_activity_accepts_signed_legacy_council_after_inflation_migration() {
+	fn prove_gateway_activity_accepts_signed_version_zero_council_and_updates_signer() {
 		new_test_ext().execute_with(|| {
 			System::set_block_number(1);
 			let council_account = account(45);
@@ -2851,52 +2851,6 @@ mod test {
 				SourceChain::Ethereum,
 				bounded_vec![signature]
 			));
-			let queued_bytes = CouncilApprovalQueueByDestinationChainAndNonce::<Test>::get(
-				SourceChain::Ethereum,
-				1,
-			)
-			.unwrap()
-			.encode();
-			for (hash, council) in GlobalIssuanceCouncilByHash::<Test>::iter().collect::<Vec<_>>() {
-				let old_council =
-					(council.epoch_microgons_per_argonot, council.members, council.total_weight);
-				frame_support::storage::unhashed::put_raw(
-					&GlobalIssuanceCouncilByHash::<Test>::hashed_key_for(hash),
-					&old_council.encode(),
-				);
-			}
-			StorageVersion::new(3).put::<CrosschainTransfer>();
-			type Migration = crate::migrations::MigrateToV5<Test>;
-			#[cfg(feature = "try-runtime")]
-			let preflight = <Migration as frame_support::traits::OnRuntimeUpgrade>::pre_upgrade().unwrap();
-			<Migration as frame_support::traits::OnRuntimeUpgrade>::on_runtime_upgrade();
-			#[cfg(feature = "try-runtime")]
-			<Migration as frame_support::traits::OnRuntimeUpgrade>::post_upgrade(preflight)
-				.unwrap();
-			assert_eq!(StorageVersion::get::<CrosschainTransfer>(), StorageVersion::new(5));
-			assert_eq!(
-				CouncilApprovalQueueByDestinationChainAndNonce::<Test>::get(
-					SourceChain::Ethereum,
-					1
-				)
-				.unwrap()
-				.encode(),
-				queued_bytes
-			);
-			assert_eq!(
-				ActiveGlobalIssuanceCouncilByDestinationChain::<Test>::get(SourceChain::Ethereum),
-				Some(active_council_hash)
-			);
-			assert_eq!(
-				GlobalIssuanceCouncilByHash::<Test>::get(next_council_hash)
-					.unwrap()
-					.inflation_percent_since_launch,
-				0
-			);
-			assert_eq!(
-				<Migration as frame_support::traits::OnRuntimeUpgrade>::on_runtime_upgrade(),
-				<Test as frame_system::Config>::DbWeight::get().reads(1)
-			);
 			CurrentFrameId::set(20);
 
 			assert_eq!(
