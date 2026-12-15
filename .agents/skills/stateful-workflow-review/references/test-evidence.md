@@ -15,6 +15,23 @@ coverage only when the change puts that behavior at risk and existing tests do n
 Recommend the smallest test change that closes the gap; use the existing test infrastructure when it
 can exercise the behavior.
 
+## Challenge the scenario before grading the test
+
+Use the independent review's source-derived counterexample ledger. If none exists, derive the
+relevant case from the actual producer and last affected consumer before accepting the fixture. Name
+the invariant and the incorrect observable result the test must reject.
+
+Check whether the test stops before encoding, external I/O, publication into another owner, or the
+user-visible projection; substitutes a newer event for supported retained history; assumes distinct
+roles or independent funding; or reproduces a suspect unit constant. A real database or extensive
+retry coverage cannot repair a missing origin or a mocked boundary. Inspect only the distinctions
+relevant to this change.
+
+For changed feature-gated APIs or test/build launchers, compare the call site's features with the
+invoked default and enabled configurations. For a retained regression, confirm the decisive
+assertion exists in the reviewed source snapshot; label disposable verification separately. Missing
+coverage is a specific evidence gap, not proof of a production bug.
+
 ## Strong Evidence
 
 A strong test identifies:
