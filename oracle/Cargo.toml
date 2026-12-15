@@ -48,6 +48,9 @@ alloy-provider = { workspace = true }
 alloy-sol-types = { workspace = true }
 
 [dev-dependencies]
+alloy-rpc-client = "=2.0.0"
+tower = { workspace = true, features = ["util"] }
+tokio = { workspace = true, features = ["test-util"] }
 codec = { workspace = true }
 scale-info = { workspace = true }
 jsonrpsee = { workspace = true, features = ["server"] }

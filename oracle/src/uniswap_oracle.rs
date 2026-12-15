@@ -85,6 +85,7 @@ impl std::error::Error for UniswapOracleError {}
 
 impl UniswapOracle {
 	/// Read a single chain-selected v4 pool through the SDK's PoolManager storage lens.
+	/// Each provider has five seconds for chain selection and the pool read together.
 	pub async fn get_pool_sqrt_price_x96(
 		&self,
 		chain_id: u64,
@@ -93,7 +94,7 @@ impl UniswapOracle {
 	) -> Result<U256> {
 		let mut last_error = anyhow!("No Ethereum provider configured");
 		for provider in &self.providers {
-			let observation = async {
+			let observation = read_with_rpc_timeout(async {
 				if provider.get_chain_id().await? != chain_id {
 					return Err(anyhow!(
 						"Ethereum provider does not match the stabilizer pool chain"
@@ -107,7 +108,7 @@ impl UniswapOracle {
 				}
 
 				Ok(U256::from_big_endian(&sqrt_price_x96.to_be_bytes::<20>()))
-			}
+			})
 			.await;
 			match observation {
 				Ok(price) => return Ok(price),
@@ -387,15 +388,7 @@ where
 {
 	let mut retries_remaining = 1;
 	loop {
-		let result = match timeout(Duration::from_secs(5), read()).await {
-			Ok(result) => result,
-			Err(_) => Err(TransportErrorKind::custom(io::Error::new(
-				io::ErrorKind::TimedOut,
-				"Ethereum RPC read timed out",
-			))
-			.into()),
-		};
-		let error = match result {
+		let error = match read_with_rpc_timeout(read()).await {
 			Ok(value) => return Ok(value),
 			Err(error) => error,
 		};
@@ -409,6 +402,23 @@ where
 		retries_remaining -= 1;
 		warn!("Ethereum RPC read failed; retrying once");
 		sleep(Duration::from_millis(250)).await;
+	}
+}
+
+// Share the RPC deadline and timeout error while preserving each read's error type.
+async fn read_with_rpc_timeout<T, E>(read: impl Future<Output = Result<T, E>>) -> Result<T, E>
+where
+	E: From<ContractError>,
+{
+	match timeout(Duration::from_secs(5), read).await {
+		Ok(result) => result,
+		Err(_) => {
+			let error = TransportErrorKind::custom(io::Error::new(
+				io::ErrorKind::TimedOut,
+				"Ethereum RPC read timed out",
+			));
+			Err(ContractError::from(error).into())
+		},
 	}
 }
 
@@ -440,8 +450,13 @@ mod test {
 
 	use alloy_primitives::{aliases::U160, Bytes, U64};
 	use alloy_provider::ProviderBuilder;
+	use alloy_rpc_client::RpcClient;
 	use alloy_sol_types::SolCall;
-	use alloy_transport::mock::Asserter;
+	use alloy_transport::{
+		mock::{Asserter, MockTransport},
+		TransportFut,
+	};
+	use std::sync::atomic::{AtomicUsize, Ordering};
 	use tracing::warn;
 	use uniswap_lens::bindings::iuniswapv3pool::IUniswapV3Pool::{observeCall, observeReturn};
 	use uniswap_sdk_core::token;
@@ -486,6 +501,70 @@ mod test {
 			.get_pool_sqrt_price_x96(1, Address::repeat_byte(1), B256::repeat_byte(2),)
 			.await
 			.is_err());
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn configured_v4_pool_price_times_out_and_reaches_a_healthy_provider() {
+		for pending_chain_id in [true, false] {
+			let (primary, requests) = pending_v4_provider(pending_chain_id);
+			let fallback = Asserter::new();
+			let oracle = UniswapOracle {
+				providers: vec![
+					primary,
+					ProviderBuilder::default().connect_mocked_client(fallback.clone()),
+				],
+				usd_token: token!(ChainId::MAINNET as u64, USDC_ADDRESS, 6, "USDC"),
+				lookup_token: token!(ChainId::MAINNET as u64, ARGON_ADDRESS, 18, "ARGON"),
+				oracle_addresses: vec![],
+			};
+			fallback.push_success(&U64::from(1));
+			fallback.push_success(&Bytes::from((U256::one() << 96).to_big_endian().to_vec()));
+
+			let started = tokio::time::Instant::now();
+			let price = timeout(
+				Duration::from_secs(6),
+				oracle.get_pool_sqrt_price_x96(1, Address::repeat_byte(1), B256::repeat_byte(2)),
+			)
+			.await
+			.expect("a pending v4 RPC must allow another provider to supply the price")
+			.unwrap();
+
+			assert_eq!(price, U256::one() << 96);
+			assert_eq!(started.elapsed(), Duration::from_secs(5));
+			let expected_requests = if pending_chain_id { 1 } else { 2 };
+			assert_eq!(requests.load(Ordering::SeqCst), expected_requests);
+			assert!(fallback.read_q().is_empty());
+		}
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn configured_v4_pool_price_returns_a_timeout_when_all_providers_stall() {
+		let (chain_id_pending, _) = pending_v4_provider(true);
+		let (slot0_pending, _) = pending_v4_provider(false);
+		let oracle = UniswapOracle {
+			providers: vec![chain_id_pending, slot0_pending],
+			usd_token: token!(ChainId::MAINNET as u64, USDC_ADDRESS, 6, "USDC"),
+			lookup_token: token!(ChainId::MAINNET as u64, ARGON_ADDRESS, 18, "ARGON"),
+			oracle_addresses: vec![],
+		};
+
+		let started = tokio::time::Instant::now();
+		let error = timeout(
+			Duration::from_secs(11),
+			oracle.get_pool_sqrt_price_x96(1, Address::repeat_byte(1), B256::repeat_byte(2)),
+		)
+		.await
+		.expect("exhausted v4 providers must return an error to the price publisher")
+		.unwrap_err();
+
+		assert_eq!(started.elapsed(), Duration::from_secs(10));
+		let ContractError::TransportError(TransportError::Transport(TransportErrorKind::Custom(
+			cause,
+		))) = error.downcast_ref::<ContractError>().unwrap()
+		else {
+			panic!("expected the existing RPC timeout error, got {error:?}");
+		};
+		assert_eq!(cause.downcast_ref::<io::Error>().unwrap().kind(), io::ErrorKind::TimedOut);
 	}
 
 	#[tokio::test]
@@ -1005,6 +1084,28 @@ mod test {
 			println!("{symbol}: {price:?}");
 			assert!(!price.price.is_zero());
 		}
+	}
+
+	fn pending_v4_provider(pending_chain_id: bool) -> (RootProvider<Ethereum>, Arc<AtomicUsize>) {
+		let responses = Asserter::new();
+		// Only chain-ID reads complete. The slot0 response future remains pending.
+		responses.push_success(&U64::from(1));
+		let requests = Arc::new(AtomicUsize::new(0));
+		let request_count = requests.clone();
+		let transport = tower::ServiceBuilder::new()
+			.map_future(move |response| -> TransportFut<'static> {
+				let request_index = request_count.fetch_add(1, Ordering::SeqCst);
+				Box::pin(async move {
+					if pending_chain_id || request_index % 2 == 1 {
+						std::future::pending::<()>().await;
+					}
+					// Chain selection uses part of the same deadline as the pending slot0 read.
+					sleep(Duration::from_secs(2)).await;
+					response.await
+				})
+			})
+			.service(MockTransport::new(responses));
+		(RootProvider::new(RpcClient::new(transport, true)), requests)
 	}
 
 	/// Serve real HTTP requests; None drops the response after consuming the request body.
