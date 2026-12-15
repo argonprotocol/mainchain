@@ -8,7 +8,8 @@ use argon_primitives::{
 		BitcoinLockPosition, NetworkPositionQuantities, PositionQuantities, PositionQuantity,
 		TreasuryPositionProvider, UpstreamPosition,
 	},
-	BlockRewardAccountsProvider, PriceProvider, VaultId,
+	AccountCommitmentsProvider, AccountCommitmentsProviderWeightInfo, BlockRewardAccountsProvider,
+	PriceProvider, VaultId,
 };
 use frame_support::traits::fungible::Unbalanced;
 use pallet_prelude::argon_primitives::{MiningFrameProvider, MiningFrameTransitionProvider};
@@ -55,6 +56,7 @@ impl pallet_balances::Config for Test {
 parameter_types! {
 	pub static MaxPendingMintsPerUtxo: u32 = 50;
 	pub static MaxPendingMintPayoutWindowSize: u32 = 1_000;
+	pub static MaxBelowTargetBitcoinMintWeightPerBlock: Weight = Weight::MAX;
 	pub static BitcoinMintPayoutPercentPerFrame: Percent = Percent::from_percent(10);
 	pub static BitcoinPricePerUsd: Option<FixedU128> = Some(FixedU128::from_float(62000.00));
 	pub static ArgonPricePerUsd: Option<FixedU128> = Some(FixedU128::from_float(1.00));
@@ -69,6 +71,7 @@ parameter_types! {
 	pub static CurrentFrameId: FrameId = 1;
 	pub static IsNewFrameStart: Option<u64> = None;
 	pub static MaxMiners: u32 = 1000;
+	pub static FullyCommittedAccounts: Vec<u64> = vec![];
 	pub static NextMiningTick: Tick = 10;
 	pub static MiningFrameTicks: (Tick, Tick) = (0, 10);
 }
@@ -143,6 +146,8 @@ impl BlockRewardAccountsProvider<u64> for StaticBlockRewardAccountsProvider {
 }
 
 impl pallet_mint::Config for Test {
+	type AccountCommitments = MockCommitments;
+	type MaxBelowTargetBitcoinMintWeightPerBlock = MaxBelowTargetBitcoinMintWeightPerBlock;
 	type PositionProvider = MockPositions;
 	type WeightInfo = MintWeights;
 	type Currency = Balances;
@@ -157,14 +162,45 @@ impl pallet_mint::Config for Test {
 	type BitcoinMintPayoutPercentPerFrame = BitcoinMintPayoutPercentPerFrame;
 }
 
+pub struct MockCommitments;
+impl AccountCommitmentsProvider<u64, RuntimeCall> for MockCommitments {
+	type Weights = MockCommitmentWeights;
+
+	fn is_fully_committed(account: &u64) -> (bool, Weight) {
+		#[cfg(feature = "runtime-benchmarks")]
+		if let Some(eligible) =
+			pallet_prelude::benchmarking::benchmark_account_commitment_eligibility()
+		{
+			return (eligible, MockCommitmentWeights::is_fully_committed())
+		}
+		(
+			FullyCommittedAccounts::get().contains(account),
+			MockCommitmentWeights::is_fully_committed(),
+		)
+	}
+}
+
+pub struct MockCommitmentWeights;
+impl argon_primitives::AccountCommitmentsProviderWeightInfo for MockCommitmentWeights {
+	fn is_fully_committed() -> Weight {
+		Weight::from_parts(100, 0)
+	}
+}
+
 parameter_types! {
 	pub static VisitedMints: u32 = 0;
 }
 
 pub struct MintWeights;
 impl crate::weights::WeightInfo for MintWeights {
-	fn on_initialize(visited_mints: u32) -> Weight {
+	fn on_initialize(visited_mints: u32, _: u32) -> Weight {
 		VisitedMints::set(visited_mints);
+		Weight::zero()
+	}
+	fn on_initialize_scanning(_: u32) -> Weight {
+		Weight::zero()
+	}
+	fn on_initialize_minting(_: u32) -> Weight {
 		Weight::zero()
 	}
 	fn provider_mint_requested() -> Weight {
@@ -177,6 +213,8 @@ impl crate::weights::WeightInfo for MintWeights {
 
 pub fn new_test_ext() -> TestState {
 	RejectMiningFunding::set(false);
+	FullyCommittedAccounts::set(vec![]);
+	MaxBelowTargetBitcoinMintWeightPerBlock::set(Weight::MAX);
 	new_test_with_genesis::<Test>(|_t| {})
 }
 

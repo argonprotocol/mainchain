@@ -5,8 +5,9 @@ use pallet_prelude::{
 		bitcoin::BitcoinLockId, BitcoinFissionMinting, MiningFrameTransitionProvider,
 	},
 	benchmarking::{
-		set_benchmark_block_reward_accounts_count, set_benchmark_mining_clock,
-		set_benchmark_price_provider_state, BenchmarkMiningClock, BenchmarkPriceProviderState,
+		set_benchmark_account_commitment_eligibility, set_benchmark_block_reward_accounts_count,
+		set_benchmark_mining_clock, set_benchmark_price_provider_state, BenchmarkMiningClock,
+		BenchmarkPriceProviderState,
 	},
 };
 use polkadot_sdk::{frame_benchmarking::v2::*, sp_runtime::FixedU128};
@@ -56,9 +57,10 @@ mod benchmarks {
 	}
 
 	#[benchmark]
-	fn on_initialize(
+	fn on_initialize_minting(
 		u: Linear<0, MAX_PENDING_MINT_PAYOUT_WINDOW_BENCH>,
 	) -> Result<(), BenchmarkError> {
+		set_benchmark_account_commitment_eligibility(true);
 		let utxo_count = u;
 		let pending_mints_per_lock = T::MaxPendingMintsPerUtxo::get();
 		let later_mints_per_lock = pending_mints_per_lock.saturating_sub(1);
@@ -129,16 +131,22 @@ mod benchmarks {
 		});
 		set_benchmark_price_provider_state(BenchmarkPriceProviderState {
 			btc_price_in_usd: Some(FixedU128::from_rational(6_200_000u128, 100u128)),
-			argon_price_in_usd: Some(FixedU128::one()),
+			argon_price_in_usd: Some(FixedU128::from_rational(9u128, 10u128)),
 			argonot_price_in_usd: Some(FixedU128::one()),
-			argon_target_price_in_usd: Some(FixedU128::from_rational(9u128, 10u128)),
+			argon_target_price_in_usd: Some(FixedU128::one()),
 			circulation: 200_000,
 		});
+		#[cfg(test)]
+		set_cpi(0.1);
 		frame_system::Pallet::<T>::set_block_number(1u32.into());
 		PendingMintQueueState::<T>::put(MintQueueCursor {
 			payout_start_index: 0,
 			payout_cursor_index,
 			payout_cursor_frame_id: Some(T::MiningFrameProvider::get_current_frame_id()),
+		});
+		BitcoinMintPayoutProgress::<T>::put(MintPayoutProgress {
+			attempts_in_frame: T::MaxPendingMintPayoutWindowSize::get().saturating_sub(utxo_count),
+			scan_end_index: next_mint_index,
 		});
 
 		#[block]
@@ -164,6 +172,57 @@ mod benchmarks {
 		assert_eq!(MintedBitcoinMicrogons::<T>::get(), T::Balance::from(utxo_count as u128));
 
 		Ok(())
+	}
+
+	#[benchmark]
+	fn on_initialize_scanning(u: Linear<0, MAX_PENDING_MINT_PAYOUT_WINDOW_BENCH>) {
+		set_benchmark_account_commitment_eligibility(false);
+		let amount = T::Balance::from(100u128);
+		let funding_account: T::AccountId = account("mint-scans-funding", 0, 0);
+		T::Currency::mint_into(
+			&funding_account,
+			T::Currency::minimum_balance().saturating_add(amount),
+		)
+		.unwrap();
+		for index in 0..u {
+			PendingMintIndicesByLockId::<T>::insert(
+				u64::from(index),
+				BoundedVec::<MintIndex, T::MaxPendingMintsPerUtxo>::try_from(vec![
+					MintIndex::from(index),
+				])
+				.unwrap(),
+			);
+			PendingBitcoinMintsByIndex::<T>::insert(
+				MintIndex::from(index),
+				PendingBitcoinMint::<T> {
+					account_id: account("ineligible-mint", index, 0),
+					fission_id: u64::from(index),
+					lock_id: u64::from(index),
+					remaining_amount: amount,
+					max_amount_per_frame: Pallet::<T>::get_bitcoin_mint_payout_cap(amount),
+				},
+			);
+		}
+		NextPendingBitcoinMintIndex::<T>::put(MintIndex::from(u));
+		set_benchmark_mining_clock(BenchmarkMiningClock {
+			current_frame_id: 2,
+			current_tick: 20,
+			did_start_new_frame: false,
+		});
+		set_benchmark_price_provider_state(BenchmarkPriceProviderState {
+			argon_price_in_usd: Some(FixedU128::from_rational(9u128, 10u128)),
+			argon_target_price_in_usd: Some(FixedU128::one()),
+			..Default::default()
+		});
+		#[cfg(test)]
+		set_cpi(0.1);
+
+		#[block]
+		{
+			Pallet::<T>::on_initialize(1u32.into());
+		}
+		assert_eq!(PendingMintQueueState::<T>::get().payout_cursor_index, MintIndex::from(u));
+		assert!(MintedBitcoinMicrogons::<T>::get().is_zero());
 	}
 
 	#[benchmark]

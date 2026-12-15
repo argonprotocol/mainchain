@@ -94,6 +94,12 @@ impl AccountSecurityProvider<u64> for LinkedWallets {
 	}
 
 	fn linked_accounts(account: &u64) -> Vec<u64> {
+		#[cfg(feature = "runtime-benchmarks")]
+		if let Some(wallets) =
+			pallet_prelude::benchmarking::benchmark_account_security_wallets(account)
+		{
+			return wallets
+		}
 		if Self::default_account(account) == 1 {
 			vec![1, 2]
 		} else {

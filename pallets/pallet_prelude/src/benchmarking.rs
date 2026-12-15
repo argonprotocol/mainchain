@@ -50,6 +50,47 @@ use codec::{Decode, Encode, FullCodec, HasCompact};
 use core::{iter::Sum, marker::PhantomData};
 use frame_benchmarking::account;
 
+const ACCOUNT_SECURITY_WALLET_COUNT: &[u8] = b":benchmark:account-security-wallet-count";
+const ACCOUNT_COMMITMENT_ELIGIBILITY: &[u8] = b":benchmark:account-commitment-eligibility";
+
+pub fn set_benchmark_account_commitment_eligibility(eligible: bool) {
+	frame_support::storage::unhashed::put(ACCOUNT_COMMITMENT_ELIGIBILITY, &eligible);
+	frame_benchmarking::benchmarking::add_to_whitelist(
+		ACCOUNT_COMMITMENT_ELIGIBILITY.to_vec().into(),
+	);
+}
+
+pub fn benchmark_account_commitment_eligibility() -> Option<bool> {
+	frame_support::storage::unhashed::get(ACCOUNT_COMMITMENT_ELIGIBILITY)
+}
+
+pub struct BenchmarkAccountCommitmentsProvider;
+impl<AccountId, Call> argon_primitives::AccountCommitmentsProvider<AccountId, Call>
+	for BenchmarkAccountCommitmentsProvider
+{
+	type Weights = ();
+
+	fn is_fully_committed(_: &AccountId) -> (bool, Weight) {
+		(benchmark_account_commitment_eligibility().unwrap_or(false), Weight::zero())
+	}
+}
+
+pub fn set_benchmark_account_security_wallet_count(count: u32) {
+	frame_support::storage::unhashed::put(ACCOUNT_SECURITY_WALLET_COUNT, &count);
+	frame_benchmarking::benchmarking::add_to_whitelist(
+		ACCOUNT_SECURITY_WALLET_COUNT.to_vec().into(),
+	);
+}
+
+pub fn benchmark_account_security_wallets<AccountId: Clone + Decode>(
+	default: &AccountId,
+) -> Option<Vec<AccountId>> {
+	let count = frame_support::storage::unhashed::get::<u32>(ACCOUNT_SECURITY_WALLET_COUNT)?;
+	let mut wallets = vec![default.clone()];
+	wallets.extend((1..count).map(|i| account("commitment-linked", i, 0)));
+	Some(wallets)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BenchmarkNotebookProviderCallCounters {
 	pub notebooks_in_block: u32,

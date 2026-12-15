@@ -727,6 +727,50 @@ pub mod pallet {
 			T::WeightInfo::active_commitment().saturating_add(WalletWeights::<T>::default_account())
 		}
 
+		/// Maximum rolling terms with no withdrawal funds or pending transfers in any linked
+		/// wallet.
+		pub fn is_fully_committed(account: &T::AccountId) -> (bool, Weight) {
+			let account_weight = WalletWeights::<T>::default_account();
+			let rejection_weight =
+				account_weight.saturating_add(T::WeightInfo::is_fully_committed(0));
+			let default = T::AccountSecurity::default_account(account);
+			let record = CommitmentsByDefaultAccount::<T>::get(&default);
+			let Some(commitment) = record.commitment else { return (false, rejection_weight) };
+			if commitment.change != Change::Rolling {
+				return (false, rejection_weight)
+			}
+			if commitment.initial.notice_frames != T::MaxNoticeFrames::get() {
+				return (false, rejection_weight)
+			}
+			if commitment.initial.exit_circulation != T::ProgramExitCirculation::get() {
+				return (false, rejection_weight)
+			}
+
+			let Some(supply) = CirculationAtFrameStart::<T>::get() else {
+				return (false, rejection_weight)
+			};
+			if supply >= commitment.initial.exit_circulation {
+				return (false, rejection_weight)
+			}
+			if record.reserved_withdrawable_value_in_microgons > 0 {
+				return (false, rejection_weight)
+			}
+
+			// Referral withdrawals have zero investment value, so reservations alone are
+			// insufficient.
+			let (wallets, lookup_weight) =
+				T::AccountSecurity::linked_accounts_with_weight(&default);
+			let mut checked_wallets = 0u32;
+			let eligible = wallets.iter().all(|wallet| {
+				checked_wallets += 1;
+				WithdrawalNoticeSlotsByAccount::<T>::get(wallet) == 0
+			});
+			let weight = account_weight
+				.saturating_add(lookup_weight)
+				.saturating_add(T::WeightInfo::is_fully_committed(checked_wallets));
+			(eligible, weight)
+		}
+
 		pub(crate) fn loose_balance(account: &T::AccountId, asset: AssetKind) -> Balance {
 			match asset {
 				AssetKind::Argon => T::Argon::reducible_balance(
@@ -1170,6 +1214,10 @@ impl<T: Config> AccountCommitmentsProvider<T::AccountId, T::RuntimeCall> for Pal
 
 	fn reward_share(account: &T::AccountId) -> Permill {
 		Self::reward_share(account)
+	}
+
+	fn is_fully_committed(account: &T::AccountId) -> (bool, Weight) {
+		Self::is_fully_committed(account)
 	}
 
 	fn merge_account_records(default: &T::AccountId, accounts: &[T::AccountId]) -> DispatchResult {

@@ -197,6 +197,23 @@ mod benchmarks {
 	}
 
 	#[benchmark]
+	fn is_fully_committed(w: Linear<1, { T::AccountSecurity::max_linked_accounts() }>) {
+		pallet_prelude::benchmarking::set_benchmark_account_security_wallet_count(w);
+		let owner = committed_account::<T>();
+		CommitmentsByDefaultAccount::<T>::mutate(&owner, |record| {
+			record.commitment.as_mut().unwrap().change = Change::Rolling;
+		});
+		for wallet in T::AccountSecurity::linked_accounts(&owner) {
+			WithdrawalNoticeSlotsByAccount::<T>::insert(wallet, 0);
+		}
+
+		#[block]
+		{
+			assert!(Pallet::<T>::is_fully_committed(&owner).0);
+		}
+	}
+
+	#[benchmark]
 	fn request_withdrawable_funds() {
 		InvestmentHistoryBackfilledToBlock::<T>::put(BlockNumberFor::<T>::zero());
 		Activated::<T>::put(true);

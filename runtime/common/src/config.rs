@@ -233,6 +233,9 @@ parameter_types! {
 	pub const MinimumFissionRatchetPercent: Percent = Percent::from_percent(5);
 	pub const MaxPendingMintsPerUtxo: u32 = 50;
 	pub const MaxPendingMintPayoutWindowSize: u32 = 1_000;
+	/// Keep below-target eligibility scans within the existing initialization weight allowance.
+	pub MaxBelowTargetBitcoinMintWeightPerBlock: Weight =
+		AVERAGE_ON_INITIALIZE_RATIO * MAXIMUM_BLOCK_WEIGHT;
 	/// The maximum share of a queued bitcoin mint that may be paid in a single frame.
 	pub const BitcoinMintPayoutPercentPerFrame: Percent = Percent::from_percent(10);
 	pub const MaxMintHistoryToMaintain: u32 = 10; // keep all active sessions + the rollover

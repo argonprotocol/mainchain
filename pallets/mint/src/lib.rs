@@ -22,11 +22,13 @@ pub mod weights;
 #[frame_support::pallet]
 pub mod pallet {
 	use super::*;
+	use alloc::collections::BTreeMap;
 	use argon_primitives::{
 		bitcoin::{BitcoinLockId, FissionId},
 		block_seal::{BlockPayout, FrameId},
 		treasury::TreasuryPositionProvider,
-		ArgonCPI, BitcoinFissionMinting, BitcoinMintedProvider, BlockRewardAccountsProvider,
+		AccountCommitmentsProvider, AccountCommitmentsProviderWeightInfo, ArgonCPI,
+		BitcoinFissionMinting, BitcoinMintedProvider, BlockRewardAccountsProvider,
 		BlockRewardsEventHandler, BurnEventHandler, PriceProvider,
 	};
 	use pallet_prelude::argon_primitives::{
@@ -47,6 +49,8 @@ pub mod pallet {
 		type Currency: Mutate<Self::AccountId, Balance = Self::Balance>
 			+ Inspect<Self::AccountId, Balance = Self::Balance>;
 		type PriceProvider: PriceProvider<Self::Balance>;
+		/// Resolves current group-wide commitment eligibility for payouts below target.
+		type AccountCommitments: AccountCommitmentsProvider<Self::AccountId, Self::RuntimeCall>;
 		type MiningFrameProvider: MiningFrameProvider + MiningFrameTransitionProvider;
 
 		type Balance: AtLeast32BitUnsigned
@@ -70,6 +74,11 @@ pub mod pallet {
 		#[pallet::constant]
 		type MaxPendingMintPayoutWindowSize: Get<u32>;
 
+		/// Maximum combined hook weight while scanning Bitcoin mint entries below target.
+		/// Eligibility includes all linked wallets, so the entry-count bound alone is insufficient.
+		#[pallet::constant]
+		type MaxBelowTargetBitcoinMintWeightPerBlock: Get<Weight>;
+
 		/// The provider of reward account ids
 		type BlockRewardAccountsProvider: BlockRewardAccountsProvider<Self::AccountId>;
 		/// Funds and indexes mining rewards in shared Collect custody.
@@ -88,8 +97,8 @@ pub mod pallet {
 		type BitcoinMintPayoutPercentPerFrame: Get<Percent>;
 	}
 
-	/// Bitcoin UTXOs that have been submitted for minting, keyed by a monotonic queue index so
-	/// payouts can preserve FIFO order while each frame works through a fixed payout cohort.
+	/// Bitcoin-backed mint entitlements, keyed by a monotonic index to preserve payout order among
+	/// eligible entries. Each frame limits attempts, and each block limits entries scanned.
 	#[pallet::storage]
 	pub type PendingBitcoinMintsByIndex<T: Config> =
 		StorageMap<_, Blake2_128Concat, MintIndex, PendingBitcoinMint<T>, OptionQuery>;
@@ -109,10 +118,16 @@ pub mod pallet {
 	#[pallet::storage]
 	pub type NextPendingBitcoinMintIndex<T: Config> = StorageValue<_, MintIndex, ValueQuery>;
 
-	/// Queue bookkeeping for pending bitcoin mints, including the bounded payout start and the
-	/// current frame scan cursor.
+	/// Oldest unpaid queue index and the current frame's scan cursor. Skipping an ineligible entry
+	/// advances the scan without discarding its entitlement.
 	#[pallet::storage]
 	pub type PendingMintQueueState<T: Config> = StorageValue<_, MintQueueCursor, ValueQuery>;
+
+	/// Payout attempts in the cursor's frame and the fixed tail of its current queue scan.
+	/// A fixed tail lets older entitlements be revisited even while new requests keep arriving.
+	#[pallet::storage]
+	pub type BitcoinMintPayoutProgress<T: Config> =
+		StorageValue<_, MintPayoutProgress, OptionQuery>;
 
 	/// Bitcoin-minted Argons that have not been explicitly repaid through Fission settlement.
 	#[pallet::storage]
@@ -183,16 +198,16 @@ pub mod pallet {
 				data.clone()
 			});
 			let argon_cpi = T::PriceProvider::get_argon_cpi().unwrap_or_default();
-			// only mint when cpi is negative or 0
-			if argon_cpi.is_positive() {
-				log::trace!("Argon cpi is positive. Nothing to mint.");
-				return T::DbWeight::get().reads_writes(1, 1).saturating_add(hooks_weight);
-			}
-
+			let maximum_eligibility_weight = weights::CommitmentWeights::<T>::is_fully_committed();
 			let mut bitcoin_mint = MintedBitcoinMicrogons::<T>::get();
 			let mining_mint = T::Currency::total_issuance().saturating_sub(bitcoin_mint);
 			let mut available_bitcoin_to_mint = mining_mint.saturating_sub(bitcoin_mint);
 			let mut visited_mints = 0;
+			let mut payout_attempts = 0;
+			let mut eligibility_weight = Weight::zero();
+			// This hook only changes balances and mint records; eligibility stays fixed until
+			// dispatch.
+			let mut commitment_eligibility = BTreeMap::new();
 			if available_bitcoin_to_mint > T::Balance::zero() {
 				hooks_weight.saturating_accrue(
 					<T::MiningFrameProvider as MiningFrameTransitionProvider>::Weights::get_current_frame_id(),
@@ -200,20 +215,52 @@ pub mod pallet {
 				let current_frame_id = T::MiningFrameProvider::get_current_frame_id();
 				let next_utxo_index = NextPendingBitcoinMintIndex::<T>::get();
 				let mut queue_cursor = PendingMintQueueState::<T>::get();
+				let payout_limit = T::MaxPendingMintPayoutWindowSize::get();
+				// An upgrade cannot reconstruct attempts already made in the current frame.
+				// A missing counter therefore waits for the next frame before paying again.
+				let mut payout_progress =
+					BitcoinMintPayoutProgress::<T>::get().unwrap_or(MintPayoutProgress {
+						attempts_in_frame: payout_limit,
+						scan_end_index: next_utxo_index,
+					});
 
 				if queue_cursor.payout_cursor_frame_id != Some(current_frame_id) {
 					queue_cursor.payout_cursor_frame_id = Some(current_frame_id);
-					queue_cursor.payout_cursor_index = queue_cursor.payout_start_index;
+					// A long ineligible prefix must not restart an unfinished scan every frame.
+					// Scans stay monotonic within each frame, so no entry is paid twice.
+					if !argon_cpi.is_positive() {
+						queue_cursor.payout_cursor_index = queue_cursor.payout_start_index;
+					} else if queue_cursor.payout_cursor_index >= payout_progress.scan_end_index {
+						queue_cursor.payout_cursor_index = queue_cursor.payout_start_index;
+						payout_progress.scan_end_index = next_utxo_index;
+					}
+					payout_progress.attempts_in_frame = 0;
+				}
+				if !argon_cpi.is_positive() {
+					payout_progress.scan_end_index = next_utxo_index;
 				}
 
-				let frame_limit = queue_cursor
-					.payout_start_index
-					.saturating_add(MintIndex::from(T::MaxPendingMintPayoutWindowSize::get()))
-					.min(next_utxo_index);
-
-				while available_bitcoin_to_mint > T::Balance::zero() &&
-					queue_cursor.payout_cursor_index < frame_limit
-				{
+				while queue_cursor.payout_cursor_index < payout_progress.scan_end_index {
+					if visited_mints >= payout_limit {
+						break
+					}
+					if payout_progress.attempts_in_frame >= payout_limit {
+						break
+					}
+					if available_bitcoin_to_mint.is_zero() {
+						break
+					}
+					if argon_cpi.is_positive() {
+						let next_weight = hooks_weight
+							.saturating_add(T::WeightInfo::on_initialize(
+								visited_mints + 1,
+								payout_attempts,
+							))
+							.saturating_add(eligibility_weight);
+						if next_weight.any_gt(T::MaxBelowTargetBitcoinMintWeightPerBlock::get()) {
+							break
+						}
+					}
 					visited_mints += 1;
 					let pending_index = queue_cursor.payout_cursor_index;
 
@@ -225,11 +272,54 @@ pub mod pallet {
 						continue;
 					};
 
+					if argon_cpi.is_positive() {
+						let eligible;
+						if let Some(cached) = commitment_eligibility.get(&mint.account_id) {
+							eligible = *cached;
+						} else {
+							let check_weight = hooks_weight
+								.saturating_add(T::WeightInfo::on_initialize(
+									visited_mints,
+									payout_attempts,
+								))
+								.saturating_add(eligibility_weight)
+								.saturating_add(maximum_eligibility_weight);
+							if check_weight
+								.any_gt(T::MaxBelowTargetBitcoinMintWeightPerBlock::get())
+							{
+								break
+							}
+
+							let (fully_committed, lookup_weight) =
+								T::AccountCommitments::is_fully_committed(&mint.account_id);
+							eligibility_weight.saturating_accrue(lookup_weight);
+							commitment_eligibility.insert(mint.account_id.clone(), fully_committed);
+							eligible = fully_committed;
+						}
+						if !eligible {
+							queue_cursor.payout_cursor_index.saturating_accrue(1);
+							continue
+						}
+					}
+
 					let amount_to_mint = mint.remaining_amount.min(mint.max_amount_per_frame);
 					if available_bitcoin_to_mint < amount_to_mint {
 						break;
 					}
+					if argon_cpi.is_positive() {
+						let payout_weight = hooks_weight
+							.saturating_add(T::WeightInfo::on_initialize(
+								visited_mints,
+								payout_attempts + 1,
+							))
+							.saturating_add(eligibility_weight);
+						if payout_weight.any_gt(T::MaxBelowTargetBitcoinMintWeightPerBlock::get()) {
+							break
+						}
+					}
 
+					payout_attempts += 1;
+					payout_progress.attempts_in_frame += 1;
 					match T::Currency::mint_into(&mint.account_id, amount_to_mint) {
 						Ok(_) => {
 							available_bitcoin_to_mint.saturating_reduce(amount_to_mint);
@@ -286,10 +376,13 @@ pub mod pallet {
 				}
 
 				PendingMintQueueState::<T>::put(queue_cursor);
+				BitcoinMintPayoutProgress::<T>::put(payout_progress);
 			}
 			MintedBitcoinMicrogons::<T>::put(bitcoin_mint);
 			BlockMintAction::<T>::put((n, block_mint_action));
-			T::WeightInfo::on_initialize(visited_mints).saturating_add(hooks_weight)
+			T::WeightInfo::on_initialize(visited_mints, payout_attempts)
+				.saturating_add(hooks_weight)
+				.saturating_add(eligibility_weight)
 		}
 
 		fn on_finalize(_n: BlockNumberFor<T>) {
@@ -479,6 +572,27 @@ pub mod pallet {
 	#[derive(
 		Debug,
 		Clone,
+		Copy,
+		PartialEq,
+		Eq,
+		Encode,
+		Decode,
+		DecodeWithMemTracking,
+		TypeInfo,
+		MaxEncodedLen,
+	)]
+	pub struct MintPayoutProgress {
+		/// Eligible attempts in the cursor's frame, including failed currency mints.
+		/// Ineligible entries and queue holes do not consume this allowance.
+		pub attempts_in_frame: u32,
+		/// Exclusive queue index ending the current scan. Below target this remains fixed across
+		/// blocks and frames until reached, so appended requests cannot delay restarting the scan.
+		pub scan_end_index: MintIndex,
+	}
+
+	#[derive(
+		Debug,
+		Clone,
 		PartialEq,
 		Eq,
 		Encode,
@@ -510,10 +624,10 @@ pub mod pallet {
 		MaxEncodedLen,
 	)]
 	pub struct MintQueueCursor {
-		/// Queue index where the frame's bounded payout cohort begins.
+		/// Oldest index that may still have an unpaid entitlement.
 		#[codec(compact)]
 		pub payout_start_index: MintIndex,
-		/// Next queue index to resume scanning within the current frame's payout cohort.
+		/// Next index to examine. Unfinished below-target scans continue across frames.
 		#[codec(compact)]
 		pub payout_cursor_index: MintIndex,
 		pub payout_cursor_frame_id: Option<FrameId>,
