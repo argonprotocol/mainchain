@@ -68,6 +68,12 @@ For every transition, identify:
 Do not infer atomicity from sequential code. Database transactions, external calls, queue timeouts,
 and in-memory publication have different durability boundaries.
 
+Check independent failure and publication boundaries where the transition crosses them. A historical
+event read can fail while current state remains available; one store can publish before a sibling
+read or canonicality check fails. Trace every affected owner, what remains visible, and the retry
+that converges already-mounted consumers. Sequential awaits or one unchanged UI flag do not
+establish coherent publication across owners.
+
 ## Observer Convergence
 
 Audit every mechanism selected from reconstructed state:

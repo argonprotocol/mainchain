@@ -55,6 +55,8 @@ Constraints: <explicit supported versions, deployment scope, product decisions>
 Effort cap: <agreed time or turns, when bounded; disclose remaining coverage>
 Use <absolute path to this SKILL.md>; you are the independent reviewer.
 First confirm access to this procedure and the exact reviewed source objects.
+Derive a supported counterexample from source contracts before reading test expectations.
+Trace it through the last production consumer; report the protecting code, defect, or gap.
 Read source, callers, producers, and tests at the reviewed revision.
 For discovery, do not read prior review comments or later fixes.
 For feedback validation, inspect the supplied comments and original/current source.
@@ -83,22 +85,43 @@ self-review as independent.
 
 ## Discover from contracts
 
-First read the diff, including deletions, and identify the changed behaviors. Before reading test
-expectations or the PR's correctness narrative, follow each important changed value or transition to
-its authoritative producer and its actual consumer. Use a short scratch ledger: changed assumption,
-source contract, affected consumer, plausible counterexample. Inspect analogous established flows
-where they clarify the contract.
+Read the complete diff, including deletions, and inspect analogous established flows. Before
+accepting the test case list or author correctness claims, complete this task for the materially
+changed workflows:
+
+1. Name the changed assumption and trace its authoritative producer through the last affected
+   consumer. Read the producer definition, retained schema, pinned dependency, or deployment
+   configuration that establishes the contract.
+2. Choose a supported case that could invalidate that assumption. Distinguish identities,
+   quantities, versions, timing units, and failure results that the code treats as interchangeable.
+   Establish the expected outcome independently of the new tests.
+3. Follow that case through the real boundary. Use a small disposable probe or existing test when
+   source cannot settle the result; do not replace the boundary with a mock. Record the protecting
+   code, a concrete defect, or the exact missing evidence.
+
+Prioritize the newly changed boundary over rechecking unchanged internals. If a value now crosses an
+encoder, transport, or publication boundary, a proof that stops before that boundary cannot disprove
+corruption or loss afterward. Close that check with the real consumer or carry the exact gap to the
+coordinator.
+
+Keep a short ledger:
+`changed assumption | producer evidence | counterexample and expected outcome | last consumer | evidence or gap`.
+Reuse it for test-evidence review; do not create one row per file or demand a test for every
+hypothetical combination. A supported case may already be protected; a clean result is valid.
 
 Choose the probes that match the change. For runtime or node work, also read
 [the Mainchain boundary probes](references/mainchain.md) and select only the relevant rows:
 
-| Changed surface                             | Concrete probe                                                                                                                                                                                                                                                                                                                                                                                                    |
-| ------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Values, filters, lookups, totals            | Can the producer supply zero, absent, unknown, pending, a different identity/kind, or multiple records? Does the consumer treat those as the same thing? Check units, cardinality, fallback values, and membership from real definitions. For accounting, reconcile intended allocations with completed side effects and downstream notifications; identical final balances can hide different domain accounting. |
-| Removed code or changed ownership           | Which supported caller, durable record, platform, configuration, or previous release still depends on the removed behavior? Trace its replacement end to end.                                                                                                                                                                                                                                                     |
-| Async work, recovery, caches                | Start with valid state, cross the changed boundary, and follow failure/retry/restart or newer live work only where at risk. Inspect the actual shared queue/promise/cache behavior and the already-mounted observer.                                                                                                                                                                                              |
-| Repeated events or polling                  | Follow the emitted event into its listeners. Derive work per event and total work across independently growing collections from the actual loops; distinguish constructing a client from performing I/O.                                                                                                                                                                                                          |
-| Build, process, service or runtime boundary | Inspect the invoked command/configuration and the real implementation/type at both ends. Establish which platform/version pairings are supported before alleging incompatibility.                                                                                                                                                                                                                                 |
+| Changed surface                             | Concrete probe                                                                                                                                                                                                                                                                                                                                                                            |
+| ------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Values, filters, lookups, totals            | Distinguish requested, committed, refunded, burned, eligible, accrued, and paid quantities from their producers. Reconcile the actual allocation or consumer, completed side effects, and notifications with an independently justified example; equal balances can hide different accounting. Check absent, zero, partial, and multiple records only where the producer can supply them. |
+| Roles, identities, and shared budgets       | Derive identity relationships from production callers: can roles share one account, or can several records spend one wallet budget? Trace approval, allocation, fees, and completion at that authority. Distinct-role fixtures and per-record limits do not establish these cases.                                                                                                        |
+| Units and retained data shapes              | Read actual network constants and supported historical producers. Check whether a fixture mirrors the consumer's assumption, substitutes a newer event for an older schema, or manufactures the expected duration. Compare the delivered runtime/client surface when it changes.                                                                                                          |
+| Signatures, secrets, and cleanup            | Establish which fields, identity, and chain context a signature authorizes. For changed secret persistence, inspect temporary and recovery writes as well as final storage. Trace cleanup against the lifetime of the external data, not only the initiating component.                                                                                                                   |
+| Removed code or changed ownership           | Which supported caller, durable record, platform, configuration, or previous release still depends on the removed behavior? Trace its replacement end to end.                                                                                                                                                                                                                             |
+| Async work, recovery, caches                | Start with valid state, cross the changed boundary, and follow failure/retry/restart or newer live work only where at risk. Inspect the actual shared queue/promise/cache behavior and the already-mounted observer.                                                                                                                                                                      |
+| Repeated events or polling                  | Follow the emitted event into its listeners. Derive work per event and total work across independently growing collections from the actual loops; distinguish constructing a client from performing I/O.                                                                                                                                                                                  |
+| Build, process, service or runtime boundary | Follow the value through the actual encoder, transport, command, generated artifact, and receiving implementation where changed. Object equality before encoding or a mocked RPC error is not evidence for wire bytes or a dropped response. Establish supported platform, feature, and version pairings from real configuration.                                                         |
 
 Follow a promising path beyond the diff until its outcome is established or contradicted. A helper
 name, type name, comment, or generic library rule is a search lead, not proof. Do not broaden into
@@ -181,6 +204,16 @@ Validate the consequence separately from the proposed remedy. Posting replies or
 requires separate authorization.
 
 ## Report and stop
+
+Report `Review execution: COMPLETE`, `PARTIAL`, or `NOT RUN` for the requested scope. A quota
+failure, denied source read, truncated diff, interrupted reviewer, or unexamined in-scope workflow
+cannot become a completed review because no findings were returned. Compare the reviewed paths with
+the complete local Git diff inventory; use Git objects when the PR API omits files. Partition
+distinct workflows if needed. COMPLETE describes coverage, not behavioral readiness.
+
+Include the decisive counterexample checks and their evidence or gaps alongside the existing
+findings and required verdicts. Recheck the scope/fingerprint after later edits; carry unresolved
+evidence into the final result.
 
 Lead with confirmed findings, ordered by impact. Each finding needs a concise title, precise
 file/line or symbol, trigger, causal explanation, user/domain consequence, and evidence. Cite the

@@ -48,6 +48,11 @@ description are evidence, not the definition of all possible production state.
    - current and historical chain or service events;
    - live subscriptions, indexers, polling, and external observations;
    - import, restart, recovery, replay, replacement, and backfill paths.
+
+   Derive retained record shapes from their historical producers, not newer fixtures. Include
+   supported same-account roles and shared funding identities when they change approval, accounting,
+   or completion.
+
 6. Build a provenance matrix. Each supported production origin must map to normalization, durable
    state, loaded state, observers, and a terminal outcome. Include an exclusions row for
    authoritative variants that do not apply, with the domain reason.
