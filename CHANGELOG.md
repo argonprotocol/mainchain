@@ -1,5 +1,21 @@
 # Changelog
 
+## [v1.8.2](https://github.com/argonprotocol/mainchain/compare/v1.8.1...v1.8.2) (2026-12-16)
+
+### Features
+
+* **mint:** allow committed accounts to mint below target
+([84c3c83](https://github.com/argonprotocol/mainchain/commit/84c3c83bdad28ba5afa58db19cb02609788c2f6e))
+
+### Fixes
+
+* **oracle:** bound v4 spot-price RPC observations
+([f000708](https://github.com/argonprotocol/mainchain/commit/f00070894dc37c7ea314beea8aaa11d3d86be89c))
+* **commitments:** collapse unused notice hold guard
+([76208eb](https://github.com/argonprotocol/mainchain/commit/76208eb087fc04238780082f18ad0f5f0cf20dc5))
+* **commitments:** exempt bridge fees from withdrawal notices
+([c7e4b34](https://github.com/argonprotocol/mainchain/commit/c7e4b3409657ab4e689ba7d0c4a8b30626253415))
+
 ## [v1.8.1](https://github.com/argonprotocol/mainchain/compare/v1.8.0...v1.8.1) (2026-12-10)
 
 ### Fixes
