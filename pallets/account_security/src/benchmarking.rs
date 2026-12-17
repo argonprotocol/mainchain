@@ -63,6 +63,20 @@ mod pq_vectors;
 mod benchmarks {
 	use super::*;
 
+	#[benchmark]
+	fn register_account_group() {
+		let account = benchmark_account::<AccountId32>("group-default", 0, 0);
+		T::CallFilter::prepare_benchmark_account(&account, &account);
+
+		#[block]
+		{
+			<Pallet<T> as AccountSecurityProvider<T::AccountId>>::register_account_group(&account)
+				.unwrap();
+		}
+
+		assert_eq!(ManagedWalletOwnerByAccount::<T>::get(&account), Some(account));
+	}
+
 	#[benchmark(pov_mode = Measured)]
 	fn update_wallets(n: Linear<1, 99>) {
 		let owner = benchmark_account::<AccountId32>("wallet-owner", 0, 0);

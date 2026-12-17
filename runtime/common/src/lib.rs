@@ -147,7 +147,7 @@ macro_rules! inject_runtime_vars {
 			// `spec_name`,   `spec_version`, and `authoring_version` are the same between Wasm and
 			// native. This value is set to 100 to notify Polkadot-JS App (https://polkadot.js.org/apps) to use
 			//   the compatible custom types.
-			spec_version: 164,
+			spec_version: 165,
 			impl_version: 10,
 			apis: RUNTIME_API_VERSIONS,
 			transaction_version: 8,
@@ -253,7 +253,7 @@ macro_rules! inject_runtime_vars {
 			}
 		}
 
-		/// Spec 164 upgrades the current storage layouts without conversion.
+		/// The current storage layouts do not require conversion.
 		type Migrations = ();
 
 		/// Unchecked extrinsic type as expected by this runtime.
