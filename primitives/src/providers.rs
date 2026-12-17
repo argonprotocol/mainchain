@@ -451,8 +451,7 @@ pub trait AccountSecurityProvider<AccountId: Clone> {
 	}
 	/// Storage-free bound on the complete group, including its primary wallets.
 	fn max_linked_accounts() -> u32;
-	/// Initialize the reverse index from existing registrations during security or commitment
-	/// signup.
+	/// Mark the resolved group as registered without changing its consented fee-wallet membership.
 	fn register_account_group(account: &AccountId) -> DispatchResult;
 	/// Reconcile a registered group's index after an owning pallet changes a role.
 	/// Previous wallets are checked for departure only if no current role still names them.
