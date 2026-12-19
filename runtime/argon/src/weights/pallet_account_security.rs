@@ -8,6 +8,7 @@
 //! WASM-EXECUTION: `Compiled`, CHAIN: `None`, DB CACHE: 1024
 
 // Reproduce with scripts/benchmark.sh for the matching runtime.
+// register_account_group measured 2026-12-17 with 20 repeats; other measurements retained.
 // Unchanged signature-verifier measurements retained from main cdbb34e4b.
 
 #![cfg_attr(rustfmt, rustfmt_skip)]
@@ -22,6 +23,22 @@ use core::marker::PhantomData;
 /// Weight functions for `pallet_account_security`.
 pub struct WeightInfo<T>(PhantomData<T>);
 impl<T: frame_system::Config> pallet_account_security::WeightInfo for WeightInfo<T> {
+	/// Storage: `AccountSecurity::ManagedWalletOwnerByAccount` (r:1 w:1)
+	/// Proof: `AccountSecurity::ManagedWalletOwnerByAccount` (`max_values`: None, `max_size`: Some(80), added: 2555, mode: `MaxEncodedLen`)
+	/// Storage: `OperationalAccounts::OperationalAccounts` (r:2 w:0)
+	/// Proof: `OperationalAccounts::OperationalAccounts` (`max_values`: None, `max_size`: Some(340), added: 2815, mode: `MaxEncodedLen`)
+	/// Storage: `OperationalAccounts::OperationalAccountBySubAccount` (r:1 w:0)
+	/// Proof: `OperationalAccounts::OperationalAccountBySubAccount` (`max_values`: None, `max_size`: Some(80), added: 2555, mode: `MaxEncodedLen`)
+	fn register_account_group() -> Weight {
+		// Proof Size summary in bytes:
+		//  Measured:  `460`
+		//  Estimated: `6620`
+		// Minimum execution time: 11_000_000 picoseconds.
+		Weight::from_parts(12_000_000, 6620)
+			.saturating_add(T::DbWeight::get().reads(4))
+			.saturating_add(T::DbWeight::get().writes(1))
+		}
+
 	/// Storage: `AccountSecurity::ManagedWalletOwnerByAccount` (r:3500 w:198)
 	/// Proof: `AccountSecurity::ManagedWalletOwnerByAccount` (`max_values`: None, `max_size`: Some(80), added: 2555, mode: `Measured`)
 	/// Storage: `AccountSecurity::Registrations` (r:100 w:0)

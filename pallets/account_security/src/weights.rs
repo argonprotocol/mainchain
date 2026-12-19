@@ -2,6 +2,7 @@ use pallet_prelude::Weight;
 
 /// Measured management, proof verification and authorization traversal costs.
 pub trait WeightInfo {
+	fn register_account_group() -> Weight;
 	fn update_wallets(accounts: u32) -> Weight;
 	fn register() -> Weight;
 	fn link_fee_wallets() -> Weight;
@@ -29,6 +30,10 @@ pub trait WeightInfo {
 }
 
 impl WeightInfo for () {
+	fn register_account_group() -> Weight {
+		Weight::zero()
+	}
+
 	fn link_fee_wallets() -> Weight {
 		Weight::zero()
 	}

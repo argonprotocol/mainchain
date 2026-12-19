@@ -1,4 +1,7 @@
-use super::mock::{account, authorized_call, enroll, externalities, link_accounts, signed};
+use super::mock::{
+	account, authorized_call, enroll, externalities, link_accounts, link_fee_wallets_call,
+	register_proxy, set_vault_delegate, sign_call, signed,
+};
 use crate::*;
 use argon_primitives::{
 	block_seal::MiningRegistration,
@@ -37,6 +40,55 @@ use pallet_treasury_positions::{
 use pallet_utility::Call as UtilityCall;
 use sp_core::{ed25519, H160};
 use sp_runtime::traits::Dispatchable;
+
+#[test]
+fn commitment_signup_charges_for_registration_and_preserves_fee_wallet_consent() {
+	for consented in [false, true] {
+		externalities().execute_with(|| {
+			let owner = account(1);
+			set_vault_delegate(1, owner.clone(), account(8));
+			register_proxy(owner.clone(), account(9), ProxyType::MiningBidRealPaysFee, 0);
+			if consented {
+				let consent = sign_call(link_fee_wallets_call(1, &[8, 9]), &[8, 9]);
+				assert_ok!(consent.dispatch(RuntimeOrigin::signed(owner.clone())));
+			}
+
+			let signup = RuntimeCall::AccountCommitments(CommitmentCall::set_commitment {
+				terms: Some(CommitmentTerms {
+					notice_frames: 365,
+					exit_circulation: 1_000_000_000_000 * ARGON,
+				}),
+				withdrawable_argons: 0,
+				withdrawable_argonots: 0,
+			});
+			let balance = Balances::free_balance(&owner);
+			assert_ok!(Executive::apply_extrinsic(signed(1, signup)).unwrap());
+			let fee = System::events()
+				.into_iter()
+				.find_map(|record| match record.event {
+					RuntimeEvent::TransactionPayment(
+						pallet_transaction_payment::Event::TransactionFeePaid {
+							actual_fee, ..
+						},
+					) => Some(actual_fee),
+					_ => None,
+				})
+				.unwrap();
+			// Signup must not charge the replacement of a maximum-size fee-wallet group.
+			assert!(fee < ARGON / 100, "commitment signup charged {fee} microgons");
+			assert_eq!(Balances::free_balance(&owner), balance - fee);
+			assert!(CommitmentsByDefaultAccount::<Runtime>::get(&owner).has_enrolled);
+			assert_eq!(
+				pallet_account_security::ManagedWalletOwnerByAccount::<Runtime>::get(&owner),
+				Some(owner.clone())
+			);
+			for wallet in [account(8), account(9)] {
+				let expected = if consented { owner.clone() } else { wallet.clone() };
+				assert_eq!(AccountSecurity::default_account(&wallet), expected);
+			}
+		});
+	}
+}
 
 #[test]
 fn uncommitted_native_transfers_do_not_require_activation_or_imported_history() {

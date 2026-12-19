@@ -215,7 +215,7 @@ impl<T: Config> AccountSecurityProvider<T::AccountId> for Pallet<T> {
 
 	fn register_account_group(account: &T::AccountId) -> DispatchResult {
 		let default = Self::default_account(account);
-		Self::sync_wallets(account, &default, &[], &[])?;
+		// Signup does not grant fee-wallet consent or change existing membership.
 		ManagedWalletOwnerByAccount::<T>::insert(&default, &default);
 		Ok(())
 	}
@@ -245,7 +245,7 @@ impl<T: Config> AccountSecurityProviderWeightInfo for ProviderWeights<T> {
 	}
 
 	fn register_account_group() -> Weight {
-		Pallet::<T>::wallet_update_weight(0)
+		<T as Config>::WeightInfo::register_account_group()
 	}
 
 	fn update_account_group(removed: u32) -> Weight {
