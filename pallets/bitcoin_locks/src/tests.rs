@@ -4988,9 +4988,9 @@ fn funding_rolls_back_when_positions_reject_the_update() {
 }
 
 #[test]
-fn liquid_creation_keeps_lock_coverage_and_rents_only_the_shortfall() {
-	for (reserved_satoshis, retained_microgons, purchased_microgons) in
-		[(5_000_000, 5_000, 50_000), (60_000_000, 50_000, 40_000), (100_000_000, 50_000, 0)]
+fn liquid_creation_uses_paid_coverage_before_renting_the_shortfall() {
+	for (reserved_satoshis, retained_argons, purchased_argons) in
+		[(5_000_000, 0, 45_000), (60_000_000, 10_000, 0), (100_000_000, 50_000, 0)]
 	{
 		set_bitcoin_height(12);
 		new_test_ext().execute_with(|| {
@@ -5025,7 +5025,7 @@ fn liquid_creation_keeps_lock_coverage_and_rents_only_the_shortfall() {
 					.unwrap();
 			});
 			DefaultVault::mutate(|vault| {
-				vault.securitization = backing + purchased_microgons * MICROGONS_PER_ARGON;
+				vault.securitization = backing + purchased_argons * MICROGONS_PER_ARGON;
 				vault
 					.securitization_release_schedule
 					.get_mut(&maturity)
@@ -5047,7 +5047,7 @@ fn liquid_creation_keeps_lock_coverage_and_rents_only_the_shortfall() {
 			let liquid = FissionByOwnerAndId::<Test>::get(2, 0).unwrap();
 			assert_eq!(
 				lock.cosigner_guarantee.guaranteed_microgons,
-				retained_microgons * MICROGONS_PER_ARGON
+				retained_argons * MICROGONS_PER_ARGON
 			);
 			assert_eq!(
 				liquid.cosigner_guarantee.guaranteed_microgons,
@@ -5058,11 +5058,11 @@ fn liquid_creation_keeps_lock_coverage_and_rents_only_the_shortfall() {
 				DefaultVault::get()
 					.terms
 					.bitcoin_annual_percent_rate
-					.saturating_mul_int(purchased_microgons * MICROGONS_PER_ARGON)
+					.saturating_mul_int(purchased_argons * MICROGONS_PER_ARGON)
 			);
 			assert_eq!(
 				liquid.cosigner_guarantee.fund_hold_extensions.values().sum::<Balance>(),
-				backing - retained_microgons * MICROGONS_PER_ARGON
+				backing - retained_argons * MICROGONS_PER_ARGON
 			);
 			assert_eq!(
 				DefaultVault::get().securitization_release_schedule[&inherited_maturity]
@@ -5073,7 +5073,7 @@ fn liquid_creation_keeps_lock_coverage_and_rents_only_the_shortfall() {
 			assert_eq!(
 				position.allocated_securitization,
 				before.cosigner_guarantee.guaranteed_microgons +
-					purchased_microgons * MICROGONS_PER_ARGON
+					purchased_argons * MICROGONS_PER_ARGON
 			);
 			assert_eq!(
 				position.activated_securitization,
@@ -5264,15 +5264,7 @@ fn failed_liquid_top_up_rolls_back_the_guarantee_split() {
 		DefaultVault::mutate(|vault| vault.securitization = vault.securitization_locked);
 		let vault = DefaultVault::get();
 		assert_noop!(
-			BitcoinFissions::create(
-				RuntimeOrigin::signed(2),
-				0,
-				77,
-				1,
-				SATOSHIS_PER_BITCOIN / 2,
-				rate,
-				None
-			),
+			BitcoinFissions::create(RuntimeOrigin::signed(2), 0, 77, 1, 70_000_000, rate, None),
 			FissionError::<Test>::ResecuritizationFailed
 		);
 		assert_eq!(LocksById::<Test>::get(1).unwrap().encode(), lock.encode());
@@ -5292,7 +5284,7 @@ fn mixed_rate_liquid_settlement_removes_actual_bitcoin_and_covered_bitcoin() {
 			assert_ok!(BitcoinLocks::create_receive_address(
 				RuntimeOrigin::signed(2),
 				1,
-				60_000_000,
+				15_000_000,
 				CompressedBitcoinPubkey([1; 33]),
 				None
 			));
@@ -5313,7 +5305,7 @@ fn mixed_rate_liquid_settlement_removes_actual_bitcoin_and_covered_bitcoin() {
 			let liquid = FissionByOwnerAndId::<Test>::get(2, 0).unwrap();
 			assert_eq!(liquid.satoshis, 50_000_000);
 			assert_eq!(liquid.cosigner_guarantee.basis.satoshis, 25_000_000);
-			assert_eq!(DefaultVault::get().securitized_satoshis, 75_000_000);
+			assert_eq!(DefaultVault::get().securitized_satoshis, 25_000_000);
 			if !externally_spent {
 				let prices = LiquidRepayPrices::new(
 					FixedU128::saturating_from_integer(rate),
@@ -5344,7 +5336,7 @@ fn mixed_rate_liquid_settlement_removes_actual_bitcoin_and_covered_bitcoin() {
 				let remaining = FissionByOwnerAndId::<Test>::get(2, 0).unwrap();
 				assert_eq!(remaining.cosigner_guarantee, liquid.cosigner_guarantee);
 				assert_eq!(remaining.satoshis, 49_999_999);
-				assert_eq!(DefaultVault::get().securitized_satoshis, 75_000_000);
+				assert_eq!(DefaultVault::get().securitized_satoshis, 25_000_000);
 
 				// Actual Bitcoin repaid can exceed the guarantee's whole original capacity.
 				let budget =
@@ -5374,7 +5366,7 @@ fn mixed_rate_liquid_settlement_removes_actual_bitcoin_and_covered_bitcoin() {
 					10_000 * MICROGONS_PER_ARGON
 				);
 				assert_eq!(LocksById::<Test>::get(1).unwrap().fissioned_satoshis, 19_999_999);
-				assert_eq!(DefaultVault::get().securitized_satoshis, 75_000_000);
+				assert_eq!(DefaultVault::get().securitized_satoshis, 25_000_000);
 			}
 			if externally_spent {
 				assert_ok!(spent(1));
@@ -5853,6 +5845,118 @@ fn liquid_repayment_returns_bitcoin_to_lock_and_preserves_pending_mints() {
 		assert_eq!(LocksById::<Test>::get(1).unwrap().fissioned_satoshis, 20_000_000);
 		assert_eq!(Balances::free_balance(2), ExistentialDeposit::get());
 		assert_eq!(Balances::total_issuance(), issuance - budget);
+	});
+}
+
+#[test]
+fn liquid_recreation_reuses_the_repaid_guarantee_with_no_free_collateral() {
+	set_bitcoin_height(12);
+	new_test_ext().execute_with(|| {
+		System::set_block_number(1);
+		BitcoinPriceInUsd::set(Some(FixedU128::from_u32(100_000)));
+		ArgonPriceInUsd::set(Some(FixedU128::one()));
+		set_argons(2, 1_000_000 * MICROGONS_PER_ARGON);
+		ChargeFee::set(true);
+
+		let covered_satoshis = 40_000_000;
+		let backing = 40_000 * MICROGONS_PER_ARGON;
+		assert_ok!(BitcoinLocks::create_receive_address(
+			RuntimeOrigin::signed(2),
+			1,
+			covered_satoshis,
+			CompressedBitcoinPubkey([1; 33]),
+			None
+		));
+		assert_ok!(funding_received(1, covered_satoshis));
+		let lock = LocksById::<Test>::get(1).unwrap();
+		let rate = lock.cosigner_guarantee.basis.microgons_at_target_per_btc;
+		let maturity =
+			argon_primitives::bitcoin::get_rounded_up_bitcoin_day_height(lock.vault_claim_height);
+		let inherited_maturity = maturity + 144;
+		MicrogonsAtTargetPerBtcHistory::<Test>::mutate(|history| {
+			history.try_push((12, rate)).unwrap()
+		});
+
+		// Model paid backing inherited from a longer-lived commitment in the Vault.
+		LocksById::<Test>::mutate(1, |lock| {
+			lock.as_mut()
+				.unwrap()
+				.cosigner_guarantee
+				.fund_hold_extensions
+				.try_insert(inherited_maturity, backing)
+				.unwrap();
+		});
+		DefaultVault::mutate(|vault| {
+			vault.securitization = vault.securitization_locked;
+			vault
+				.securitization_release_schedule
+				.get_mut(&maturity)
+				.unwrap()
+				.locked_commitments = 0;
+			vault.scheduled_release(inherited_maturity).unwrap().locked_commitments = backing;
+		});
+		assert_ok!(BitcoinFissions::create(
+			RuntimeOrigin::signed(2),
+			0,
+			77,
+			1,
+			covered_satoshis,
+			rate,
+			None
+		));
+		let first = FissionByOwnerAndId::<Test>::get(2, 0).unwrap();
+		assert_eq!(first.cosigner_guarantee.fund_hold_extensions[&inherited_maturity], backing);
+		assert_ok!(BitcoinLocks::utxo_detected(
+			1,
+			UtxoRef { txid: H256Le([9; 32]), output_index: 0 },
+			SATOSHIS_PER_BITCOIN - covered_satoshis,
+			12,
+		));
+
+		let issuance = Balances::total_issuance();
+		assert_ok!(BitcoinFissions::close(RuntimeOrigin::signed(2), 0));
+		assert_eq!(Balances::total_issuance(), issuance - backing);
+		assert!(!FissionByOwnerAndId::<Test>::contains_key(2, 0));
+		let repaid_lock = LocksById::<Test>::get(1).unwrap();
+		assert_eq!(repaid_lock.funded_satoshis, SATOSHIS_PER_BITCOIN);
+		assert_eq!(repaid_lock.fissioned_satoshis, 0);
+		assert_eq!(repaid_lock.cosigner_guarantee, first.cosigner_guarantee);
+
+		let vault = DefaultVault::get();
+		assert_eq!(vault.securitization, vault.securitization_locked);
+		assert_eq!(vault.securitized_satoshis, covered_satoshis);
+		let position = MockTreasuryPositionProvider::bitcoin_position(2, 1);
+		let balance = Balances::free_balance(2);
+		let mint_index = pallet_mint::NextPendingBitcoinMintIndex::<Test>::get();
+		assert_ok!(BitcoinFissions::create(
+			RuntimeOrigin::signed(2),
+			1,
+			78,
+			1,
+			covered_satoshis,
+			rate,
+			None
+		));
+
+		let lock = LocksById::<Test>::get(1).unwrap();
+		let recreated = FissionByOwnerAndId::<Test>::get(2, 1).unwrap();
+		assert_eq!(lock.funded_satoshis, SATOSHIS_PER_BITCOIN);
+		assert_eq!(lock.fissioned_satoshis, covered_satoshis);
+		assert_eq!(lock.cosigner_guarantee.basis.satoshis, 0);
+		assert_eq!(lock.cosigner_guarantee.guaranteed_microgons, 0);
+		assert!(lock.cosigner_guarantee.fund_hold_extensions.is_empty());
+		assert_eq!(recreated.satoshis, covered_satoshis);
+		assert_eq!(recreated.cosigner_guarantee, first.cosigner_guarantee);
+		assert_eq!(recreated.liquidity_promised, backing);
+		assert_eq!(lock.security_fees, repaid_lock.security_fees);
+		assert_eq!(Balances::free_balance(2), balance);
+		assert_eq!(DefaultVault::get(), vault);
+		assert_eq!(MockTreasuryPositionProvider::bitcoin_position(2, 1), position);
+
+		let mint = pallet_mint::PendingBitcoinMintsByIndex::<Test>::get(mint_index).unwrap();
+		assert_eq!((mint.account_id, mint.lock_id, mint.fission_id), (2, 1, 1));
+		assert_eq!(mint.remaining_amount, backing);
+		assert_eq!(Balances::total_issuance(), issuance - backing);
 	});
 }
 
