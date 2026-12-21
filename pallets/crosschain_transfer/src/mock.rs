@@ -17,9 +17,10 @@ use argon_primitives::{
 		LostBitcoinCompensation, RegistrationVaultData, ReserveSecuritizationRequest,
 		VaultArgonotSecuritization, VaultError,
 	},
-	AssetKind, EthereumAccountStorageProof, EthereumAccountStorageWitnessRef, EthereumBlockNumber,
-	EthereumExecutionBlockProof, EthereumLog, EthereumProofBlock, EthereumReceiptLogProofBatch,
-	EthereumStorageSlotProof, EthereumVerifyError, EthereumVerifyProvider, GatewayTransferObserver,
+	AccountSecurityProvider, AssetKind, EthereumAccountStorageProof,
+	EthereumAccountStorageWitnessRef, EthereumBlockNumber, EthereumExecutionBlockProof,
+	EthereumLog, EthereumProofBlock, EthereumReceiptLogProofBatch, EthereumStorageSlotProof,
+	EthereumVerifyError, EthereumVerifyProvider, GatewayTransferObserver,
 	GatewayTransferObserverWeightInfo, OperationalAccountsHook, PriceProvider, TickProvider,
 	TreasuryPoolProvider, UniswapPurchase, UniswapPurchaseProvider, VaultId, VotingSchedule,
 };
@@ -94,6 +95,8 @@ parameter_types! {
 	pub static RequestedTransfers: Vec<H256> = Vec::new();
 	pub static FinalizedTransfers: Vec<H256> = Vec::new();
 	pub static RefundedTransfers: Vec<H256> = Vec::new();
+	pub static MigrationOperatorVaults: Vec<TestAccountId> = Vec::new();
+	pub static OperatorFinancialWallets: BTreeMap<TestAccountId, Vec<TestAccountId>> = BTreeMap::new();
 	pub static ArgonFlowUpdates: Vec<(TestAccountId, Balance)> = Vec::new();
 pub static RegistrationVaultDataByOperator:
 	BTreeMap<TestAccountId, RegistrationVaultData<Balance>> = BTreeMap::new();
@@ -103,6 +106,32 @@ pub static ActiveBondAmountsByVaultAndAccount:
 	BTreeMap<(VaultId, TestAccountId), Balance> = BTreeMap::new();
 pub static EncumberedBondMicrogonsByAccount:
 	BTreeMap<TestAccountId, Balance> = BTreeMap::new();
+}
+
+pub struct MigrationAccountSecurity;
+impl AccountSecurityProvider<TestAccountId> for MigrationAccountSecurity {
+	type Weights = ();
+
+	fn default_account(account: &TestAccountId) -> TestAccountId {
+		OperatorFinancialWallets::get()
+			.into_iter()
+			.find_map(|(default, wallets)| wallets.contains(account).then_some(default))
+			.unwrap_or_else(|| account.clone())
+	}
+
+	fn linked_accounts(account: &TestAccountId) -> Vec<TestAccountId> {
+		OperatorFinancialWallets::get()
+			.remove(&Self::default_account(account))
+			.unwrap_or_else(|| vec![account.clone()])
+	}
+
+	fn max_linked_accounts() -> u32 {
+		102
+	}
+
+	fn register_account_group(_: &TestAccountId) -> DispatchResult {
+		Ok(())
+	}
 }
 
 pub struct MockPriceProvider;
@@ -813,6 +842,8 @@ pub fn new_test_ext() -> TestState {
 	RequestedTransfers::set(Vec::new());
 	FinalizedTransfers::set(Vec::new());
 	RefundedTransfers::set(Vec::new());
+	MigrationOperatorVaults::set(Vec::new());
+	OperatorFinancialWallets::set(BTreeMap::new());
 	RegistrationVaultDataByOperator::set(BTreeMap::new());
 	ArgonotSecuritizationByOperator::set(BTreeMap::new());
 	ActiveBondAmountsByVaultAndAccount::set(BTreeMap::new());

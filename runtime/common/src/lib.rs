@@ -261,10 +261,11 @@ macro_rules! inject_runtime_vars {
 					.collect();
 		}
 
-		/// Convert commitment terms and enroll registered operators.
+		/// Enroll operator groups and refund their unsigned outbound requests.
 		type Migrations =
 			(pallet_account_security::migrations::MigrateToV2<Runtime>,
-			 pallet_account_commitments::migrations::MigrateToV2<Runtime, RegisteredOperatorVaults>);
+			 pallet_account_commitments::migrations::MigrateToV2<Runtime, RegisteredOperatorVaults>,
+			 pallet_crosschain_transfer::migrations::MigrateToV6<Runtime, RegisteredOperatorVaults, AccountSecurity>);
 
 		/// Unchecked extrinsic type as expected by this runtime.
 		pub type UncheckedExtrinsic =
