@@ -443,7 +443,7 @@ pub trait AccountSecurityProvider<AccountId: Clone> {
 
 	/// Current group default, or the queried wallet for a standalone account.
 	fn default_account(account: &AccountId) -> AccountId;
-	/// Distinct primary wallets followed by the group's registered fee wallets.
+	/// Every financial member, including wallets without an operational role.
 	fn linked_accounts(account: &AccountId) -> Vec<AccountId>;
 	/// Linked wallets and the weight of the relationship lookups actually performed.
 	fn linked_accounts_with_weight(account: &AccountId) -> (Vec<AccountId>, Weight) {
@@ -451,18 +451,14 @@ pub trait AccountSecurityProvider<AccountId: Clone> {
 	}
 	/// Storage-free bound on the complete group, including its primary wallets.
 	fn max_linked_accounts() -> u32;
-	/// Mark the resolved group as registered without changing its consented fee-wallet membership.
+	/// Initialize the resolved financial group and its existing primary operational wallets.
 	fn register_account_group(account: &AccountId) -> DispatchResult;
-	/// Reconcile a registered group's index after an owning pallet changes a role.
-	/// Previous wallets are checked for departure only if no current role still names them.
-	fn update_account_group(owner: &AccountId, previous: &[AccountId]) -> DispatchResult;
 }
 
 pub trait AccountSecurityProviderWeightInfo {
 	fn default_account() -> Weight;
 	fn linked_accounts() -> Weight;
 	fn register_account_group() -> Weight;
-	fn update_account_group(removed: u32) -> Weight;
 }
 
 impl<AccountId: Clone> AccountSecurityProvider<AccountId> for () {
@@ -480,9 +476,6 @@ impl<AccountId: Clone> AccountSecurityProvider<AccountId> for () {
 	fn register_account_group(_: &AccountId) -> DispatchResult {
 		Ok(())
 	}
-	fn update_account_group(_: &AccountId, _: &[AccountId]) -> DispatchResult {
-		Ok(())
-	}
 }
 
 impl AccountSecurityProviderWeightInfo for () {
@@ -493,9 +486,6 @@ impl AccountSecurityProviderWeightInfo for () {
 		Weight::zero()
 	}
 	fn register_account_group() -> Weight {
-		Weight::zero()
-	}
-	fn update_account_group(_: u32) -> Weight {
 		Weight::zero()
 	}
 }
@@ -520,10 +510,27 @@ pub trait AccountCommitmentsProvider<AccountId, RuntimeCall> {
 	fn merge_account_records(_default: &AccountId, _accounts: &[AccountId]) -> DispatchResult {
 		Ok(())
 	}
+	/// Merge wallets into an operator group that is bound to the maximum rolling notice.
+	fn merge_operational_account_records(
+		_default: &AccountId,
+		_accounts: &[AccountId],
+	) -> DispatchResult {
+		Ok(())
+	}
+	/// No funds, principal credit, holds, positions or unresolved activity may be adopted without
+	/// the wallet's consent. This check never changes storage.
+	fn ensure_wallet_is_empty(_account: &AccountId) -> DispatchResult {
+		Ok(())
+	}
 
 	/// Reject departure while the group has withdrawal reservations, or these wallets still own
 	/// committed funds or unresolved activity.
 	fn ensure_wallets_can_leave(_default: &AccountId, _accounts: &[AccountId]) -> DispatchResult {
+		Ok(())
+	}
+	/// Preserve completed history for cleared wallets becoming standalone, without restoring
+	/// investment credit already merged into their former group.
+	fn on_accounts_unlinked(_default: &AccountId, _accounts: &[AccountId]) -> DispatchResult {
 		Ok(())
 	}
 
@@ -581,7 +588,13 @@ pub trait AccountCommitmentsProviderWeightInfo {
 	fn merge_account_records(_accounts: u32) -> Weight {
 		Weight::zero()
 	}
+	fn ensure_wallet_is_empty() -> Weight {
+		Weight::zero()
+	}
 	fn ensure_wallets_can_leave(_accounts: u32) -> Weight {
+		Weight::zero()
+	}
+	fn on_accounts_unlinked(_accounts: u32) -> Weight {
 		Weight::zero()
 	}
 
@@ -619,9 +632,24 @@ impl<AccountId, RuntimeCall> AccountCommitmentsProvider<AccountId, RuntimeCall> 
 		for_tuples!( #( Tuple::merge_account_records(default, accounts)?; )* );
 		Ok(())
 	}
+	fn merge_operational_account_records(
+		default: &AccountId,
+		accounts: &[AccountId],
+	) -> DispatchResult {
+		for_tuples!( #( Tuple::merge_operational_account_records(default, accounts)?; )* );
+		Ok(())
+	}
+	fn ensure_wallet_is_empty(account: &AccountId) -> DispatchResult {
+		for_tuples!( #( Tuple::ensure_wallet_is_empty(account)?; )* );
+		Ok(())
+	}
 
 	fn ensure_wallets_can_leave(default: &AccountId, accounts: &[AccountId]) -> DispatchResult {
 		for_tuples!( #( Tuple::ensure_wallets_can_leave(default, accounts)?; )* );
+		Ok(())
+	}
+	fn on_accounts_unlinked(default: &AccountId, accounts: &[AccountId]) -> DispatchResult {
+		for_tuples!( #( Tuple::on_accounts_unlinked(default, accounts)?; )* );
 		Ok(())
 	}
 
@@ -696,10 +724,20 @@ impl AccountCommitmentsProviderWeightInfo for Tuple {
 		for_tuples!( #( weight.saturating_accrue(Tuple::merge_account_records(accounts)); )* );
 		weight
 	}
+	fn ensure_wallet_is_empty() -> Weight {
+		let mut weight = Weight::zero();
+		for_tuples!( #( weight.saturating_accrue(Tuple::ensure_wallet_is_empty()); )* );
+		weight
+	}
 
 	fn ensure_wallets_can_leave(accounts: u32) -> Weight {
 		let mut weight = Weight::zero();
 		for_tuples!( #( weight.saturating_accrue(Tuple::ensure_wallets_can_leave(accounts)); )* );
+		weight
+	}
+	fn on_accounts_unlinked(accounts: u32) -> Weight {
+		let mut weight = Weight::zero();
+		for_tuples!( #( weight.saturating_accrue(Tuple::on_accounts_unlinked(accounts)); )* );
 		weight
 	}
 
@@ -1183,6 +1221,27 @@ pub trait PriceProvider<
 	}
 
 	fn get_redemption_r_value() -> Option<FixedU128>;
+}
+
+/// AccountSecurity owns the consent format and reconciliation used by operator registration.
+pub trait OperationalRegistrationProvider<AccountId, RuntimeCall> {
+	type Consent: polkadot_sdk::frame_support::Parameter + codec::MaxEncodedLen;
+	fn registration_weight(consent: &Self::Consent) -> Weight;
+	fn register_group(call: &RuntimeCall) -> DispatchResult;
+	#[cfg(feature = "runtime-benchmarks")]
+	fn benchmark_consent(default: &AccountId) -> Self::Consent;
+}
+
+impl<AccountId, RuntimeCall> OperationalRegistrationProvider<AccountId, RuntimeCall> for () {
+	type Consent = ();
+	fn registration_weight(_: &()) -> Weight {
+		Weight::zero()
+	}
+	fn register_group(_: &RuntimeCall) -> DispatchResult {
+		Ok(())
+	}
+	#[cfg(feature = "runtime-benchmarks")]
+	fn benchmark_consent(_: &AccountId) {}
 }
 
 /// Cost of reconciling group state for the three accounts in an operational registration.

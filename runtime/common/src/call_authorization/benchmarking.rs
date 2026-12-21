@@ -7,7 +7,6 @@ use argon_primitives::{
 		BitcoinVaultProvider, CosignerGuarantee, SecuritizationScheduleEntry, Vault, VaultTerms,
 		MAX_SECURITIZATION_RELEASE_SCHEDULE_ENTRIES,
 	},
-	Signature,
 };
 use codec::{Decode, Encode, MaxEncodedLen};
 use core::marker::PhantomData;
@@ -18,8 +17,8 @@ use pallet_account_security::{
 use pallet_bitcoin_fissions::{Call as FissionsCall, Fission, FissionByOwnerAndId};
 use pallet_bitcoin_locks::{Call as LocksCall, LockedBitcoin, LocksById};
 use pallet_operational_accounts::{
-	AccountOwnershipProof, Call as OperationalCall, OperationalAccountBySubAccount,
-	OperationalAccounts, Registration as OperationalRegistration, RegistrationV1,
+	Call as OperationalCall, OperationalAccountBySubAccount, OperationalAccounts,
+	Registration as OperationalRegistration, RegistrationV2,
 };
 use pallet_vaults::{VaultIdByOperator, VaultsById};
 use polkadot_sdk::{
@@ -30,8 +29,7 @@ use polkadot_sdk::{
 	frame_system::pallet_prelude::BlockNumberFor,
 	pallet_balances, pallet_proxy,
 	sp_arithmetic::FixedU128,
-	sp_core::{crypto::KeyTypeId, hashing::blake2_256},
-	sp_io,
+	sp_core::hashing::blake2_256,
 	sp_runtime::{
 		traits::{Bounded, StaticLookup, TrailingZeroInput},
 		AccountId32,
@@ -71,10 +69,9 @@ mod benchmarks {
 
 	#[benchmark]
 	fn authorization_transfer() {
-		let (destination, _) = protected_account::<T>(1);
-		let unprotected = account("security-unprotected", 0, 0);
-		let unprotected_group = account("security-unprotected-group", 0, 0);
-		prepare_account::<T>(&unprotected, &unprotected_group);
+		let (member, group) = protected_account::<T>(0);
+		let destination = account("security-internal-destination", 0, 0);
+		prepare_account::<T>(&destination, &group);
 		let call = pallet_balances::Call::<T, Instance1>::transfer_keep_alive {
 			dest: T::Lookup::unlookup(destination),
 			value: 1,
@@ -83,33 +80,29 @@ mod benchmarks {
 
 		#[block]
 		{
-			// An unprotected source does not short-circuit the destination's protection read.
-			inspect::<T>(&unprotected, call, unprotected_group);
+			inspect::<T>(&member, call, group);
 		}
 	}
 
 	#[benchmark]
 	fn authorization_link() {
 		let (member, group) = protected_account::<T>(0);
-		let (vault, _) = protected_account::<T>(1);
+		let (vault, vault_group) = protected_account::<T>(1);
 		let (mining, _) = protected_account::<T>(2);
-		let key_type = KeyTypeId(*b"asec");
-		let public = sp_io::crypto::sr25519_generate(key_type, None);
-		let proof = AccountOwnershipProof {
-			signature: Signature::Sr25519(
-				sp_io::crypto::sr25519_sign(key_type, &public, b"ownership").unwrap(),
-			),
-		};
-		// These proofs are call data only: inspection stops before registration dispatch.
+		// Protect only the last participant so all three accounts are inspected.
+		Registrations::<T>::remove(&group);
+		Registrations::<T>::remove(&vault_group);
 		let call = OperationalCall::<T>::register {
-			registration: OperationalRegistration::V1(RegistrationV1 {
+			registration: OperationalRegistration::V2(RegistrationV2 {
+				consent:
+					<<T as pallet_operational_accounts::Config>::AccountSecurity as argon_primitives::OperationalRegistrationProvider<
+						T::AccountId,
+						RuntimeCallOf<T>,
+					>>::benchmark_consent(&vault),
 				operational_account: member.clone(),
 				vault_account: vault,
 				mining_account: mining,
 				encryption_pubkey: Default::default(),
-				operational_account_proof: proof.clone(),
-				vault_account_proof: proof.clone(),
-				mining_account_proof: proof,
 				access_proof: None,
 			}),
 		}
@@ -232,7 +225,7 @@ pub fn prepare_fee_account<T>(
 	prepare_account::<T>(&delegate, &delegate);
 	VaultsById::<T>::insert(vault_id, full_vault(wallet.clone(), Some(delegate)));
 
-	let mut proxies: Vec<_> = (0..u32::from(T::MaxProxies::get()))
+	let mut proxies: Vec<_> = (0..T::MaxProxies::get())
 		.map(|i| {
 			let delegate = account("fee-unaccepted-proxy", index, i);
 			prepare_account::<T>(&delegate, &delegate);

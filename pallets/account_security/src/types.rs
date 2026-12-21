@@ -1,4 +1,5 @@
-use frame_support::{CloneNoBound, DebugNoBound, EqNoBound, PartialEqNoBound};
+use alloc::collections::BTreeSet;
+use frame_support::{CloneNoBound, DebugNoBound, DefaultNoBound, EqNoBound, PartialEqNoBound};
 use pallet_prelude::*;
 
 use super::Config;
@@ -124,6 +125,28 @@ pub struct Approval<T: Config> {
 	pub with_metadata_hash: bool,
 }
 
+/// Consent carried by the owning pallet's operator registration; it creates no second registry.
+#[derive(
+	CloneNoBound,
+	DebugNoBound,
+	EqNoBound,
+	PartialEqNoBound,
+	Encode,
+	Decode,
+	DecodeWithMemTracking,
+	TypeInfo,
+	MaxEncodedLen,
+)]
+#[scale_info(skip_type_params(T))]
+pub struct OperationalRegistrationConsent<T: Config> {
+	/// Additional wallets explicitly accepting this financial group, with no role prerequisite.
+	pub linked_accounts: BoundedVec<T::AccountId, T::MaxLinkedAccounts>,
+	/// Current primary-group policy, nonce and expiry that this signup accepts.
+	pub authorization: Authorization<T>,
+	/// Full-call proofs from every primary wallet, existing quorum and each new member.
+	pub approvals: BoundedVec<Approval<T>, T::MaxApprovals>,
+}
+
 /// Effective identity for one subtree; wrapper-derived origins cannot forge the first factor.
 #[derive(CloneNoBound)]
 pub struct AuthorizationContext<T: Config> {
@@ -143,7 +166,7 @@ pub enum CallRequirement<AccountId> {
 	RequireApproval(AccountId),
 	/// Linking cannot discard existing signing policies or recovery authorities.
 	RequireAccountLinkApproval([AccountId; 3]),
-	/// Internal movement still participates in the mixed-authority batch guard.
+	/// Authorization depends on this account's group even when no approval is required.
 	CheckProtectionForBatch(AccountId),
 	ChangesAuthorization,
 	/// Native voting can make a later child executable, including a hash-only vote.
@@ -159,10 +182,13 @@ pub(super) enum ApprovalStatus {
 
 /// Account-consent findings accumulated across a complete call. Traversal limits and native
 /// dispatch structure belong to the injected runtime filter.
-#[derive(Default)]
-pub struct AuthorizationInspection {
+#[derive(DefaultNoBound)]
+pub struct AuthorizationInspection<AccountId> {
 	pub(super) missing_approval: bool,
-	pub(super) leaf_calls: u32,
+	/// Leaf calls that enforce or depend on authorization; unrelated calls do not count.
+	pub(super) authorization_calls: u32,
 	pub(super) changes_authority: bool,
 	pub(super) touches_protection: bool,
+	/// Wallets whose protected membership may change before subsequent calls are dispatched.
+	pub(super) changed_memberships: BTreeSet<AccountId>,
 }

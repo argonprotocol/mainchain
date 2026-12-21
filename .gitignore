@@ -24,6 +24,7 @@ node_modules
 /oracle/.env
 /scripts/hyperbridge/**/*-messaging-relayer.toml
 /docs/.obsidian
+/docs/plans/
 **/*.tsbuildinfo
 **/nodejs/lib/
 /bitcoin/nodejs/.port-lock

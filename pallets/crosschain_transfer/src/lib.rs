@@ -29,6 +29,7 @@ mod evm;
 mod gateway_activity;
 mod gateway_activity_proof;
 pub use gateway_activity_proof::{GatewayActivityLogs, MAX_GATEWAY_ACTIVITY_LOG_DATA_BYTES};
+pub mod migrations;
 mod minting_authority;
 mod transfer_out;
 
@@ -113,7 +114,7 @@ pub mod pallet {
 		sp_runtime::{transaction_validity::InvalidTransaction, BoundedBTreeMap},
 	};
 
-	const STORAGE_VERSION: StorageVersion = StorageVersion::new(5);
+	const STORAGE_VERSION: StorageVersion = StorageVersion::new(6);
 
 	pub(super) const WEI_PER_ETH: u128 = 1_000_000_000_000_000_000;
 

@@ -52,16 +52,20 @@ fn transfer_out_lifecycle_preserves_principal_notices_and_fee_holds() {
 			assert_ok!(Ownership::mint_into(&other_sender, 6_000));
 			assert_ok!(AccountCommitments::activate(RuntimeOrigin::root()));
 			assert_ok!(AccountCommitments::on_transfer_in(&sender, AssetKind::Argon, 100_000));
-			let (argons, argonots, price) = match asset {
-				AssetKind::Argon => (20_000, 0, 1),
-				AssetKind::Argonot => (0, 20_000, 2),
+			let price = match asset {
+				AssetKind::Argon => 1,
+				AssetKind::Argonot => 2,
 			};
 			assert_ok!(AccountCommitments::set_commitment(
 				RuntimeOrigin::signed(sender.clone()),
-				Some(CommitmentTerms { notice_frames: 30, exit_circulation: 1_000_000_000_000 }),
-				argons,
-				argonots,
+				Some(CommitmentTerms { notice_frames: 30 })
 			));
+			assert_ok!(AccountCommitments::request_withdrawable_funds(
+				RuntimeOrigin::signed(sender.clone()),
+				asset,
+				20_000
+			));
+			CurrentFrameId::set(31);
 			let call = RuntimeCall::CrosschainTransfer(Call::transfer_out {
 				destination_chain: SourceChain::Ethereum,
 				asset,
@@ -161,9 +165,12 @@ fn transfer_out_lifecycle_preserves_principal_notices_and_fee_holds() {
 			);
 			assert_eq!(CommitmentsByDefaultAccount::<Test>::get(&sender), before);
 			assert_eq!(
-				WithdrawableFundsByAccountAndMaturityFrame::<Test>::get(&sender, (asset, 1))
-					.unwrap()
-					.amount,
+				WithdrawableFundsByAccountAndMaturityFrame::<Test>::get(
+					&sender,
+					(asset, CurrentFrameId::get())
+				)
+				.unwrap()
+				.amount,
 				20_000
 			);
 			assert_eq!(WithdrawalNoticeSlotsByAccount::<Test>::get(&sender), 1);
@@ -265,19 +272,16 @@ fn authority_fee_affordability_preserves_unused_notices_holds_and_freezes() {
 					},
 				}
 				assert_ok!(AccountCommitments::activate(RuntimeOrigin::root()));
-				let (argons, argonots) = match asset {
-					AssetKind::Argon => (30_000, 0),
-					AssetKind::Argonot => (0, 30_000),
-				};
 				assert_ok!(AccountCommitments::set_commitment(
 					RuntimeOrigin::signed(sender.clone()),
-					Some(CommitmentTerms {
-						notice_frames: 30,
-						exit_circulation: 1_000_000_000_000
-					}),
-					argons,
-					argonots,
+					Some(CommitmentTerms { notice_frames: 30 })
 				));
+				assert_ok!(AccountCommitments::request_withdrawable_funds(
+					RuntimeOrigin::signed(sender.clone()),
+					asset,
+					30_000
+				));
+				CurrentFrameId::set(31);
 				match asset {
 					AssetKind::Argon => {
 						assert_ok!(Balances::set_freeze(&1, &sender, frozen));
@@ -1192,7 +1196,9 @@ fn outstanding_quotes_preserve_the_cap_without_holding_up_new_quotes() {
 		let first = transfer_out_id(&user, 1);
 		let second = transfer_out_id(&user, 2);
 		assert_eq!(
-			CrosschainTransfer::exempt_wallet_balances(&[user.clone()]).unwrap().microgons,
+			CrosschainTransfer::exempt_wallet_balances(core::slice::from_ref(&user))
+				.unwrap()
+				.microgons,
 			2 * CrosschainTransfer::transfer_out_tip(20_000)
 		);
 		assert_ok!(CrosschainTransfer::collateralize_transfer(
@@ -1231,7 +1237,9 @@ fn outstanding_quotes_preserve_the_cap_without_holding_up_new_quotes() {
 
 		assert_ok!(CrosschainTransfer::cancel_transfer_out_from_gateway(chain, first));
 		assert_eq!(
-			CrosschainTransfer::exempt_wallet_balances(&[user.clone()]).unwrap().microgons,
+			CrosschainTransfer::exempt_wallet_balances(core::slice::from_ref(&user))
+				.unwrap()
+				.microgons,
 			2 * CrosschainTransfer::transfer_out_tip(20_000)
 		);
 		assert_eq!(

@@ -723,7 +723,7 @@ fn gateway_proof_weight_includes_each_authoritys_collateral_work() {
 #[test]
 fn closed_stabilizer_value_finalizes_after_treasury_funds_the_frame() {
 	use argon_primitives::treasury::StabilizerPoolRewardProvider;
-	use pallet_account_commitments::CirculationAtFrameStart;
+	use pallet_account_commitments::{ProgramState, ProgramStatus};
 	use pallet_stabilizer_pools::{ClosedFrameRewardValue, PendingFrameRewardValue};
 	use pallet_treasury::{StabilizerPoolRewardFrame, StabilizerPoolRewardFrames};
 
@@ -742,10 +742,17 @@ fn closed_stabilizer_value_finalizes_after_treasury_funds_the_frame() {
 
 		type SlotEvents = <Runtime as pallet_mining_slot::Config>::SlotEvents;
 		let issuance_before_settlement = Balances::total_issuance();
+		// The settled frame burns enough issuance to stay below the fixed exit threshold.
+		let threshold = CommitmentProgramExitCirculation::get();
+		assert_ok!(<Balances as MutateT<AccountId>>::mint_into(
+			&AccountId::new([42; 32]),
+			threshold - issuance_before_settlement,
+		));
+		ProgramState::<Runtime>::put(ProgramStatus::Active);
 		SlotEvents::on_frame_start(7);
 		let issuance_after_settlement = Balances::total_issuance();
-		assert!(issuance_after_settlement < issuance_before_settlement);
-		assert_eq!(CirculationAtFrameStart::<Runtime>::get(), Some(issuance_after_settlement));
+		assert!(issuance_after_settlement < threshold);
+		assert_eq!(ProgramState::<Runtime>::get(), ProgramStatus::Active);
 
 		// Supply the frozen value independently of this fixture's absent Uniswap prices.
 		PendingFrameRewardValue::<Runtime>::put(ClosedFrameRewardValue {

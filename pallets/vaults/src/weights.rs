@@ -92,13 +92,14 @@ type TreasuryPoolWeights<T> =
 	<<T as crate::Config>::TreasuryPoolProvider as TreasuryPoolProvider<
 		<T as frame_system::Config>::AccountId,
 	>>::Weights;
-type WalletWeights<T> = <<T as crate::Config>::AccountSecurity as AccountSecurityProvider<
-	<T as frame_system::Config>::AccountId,
->>::Weights;
 
 type PositionWeights<T> = <<T as crate::Config>::PositionProvider as TreasuryPositionProvider<
 	<T as frame_system::Config>::AccountId,
 	<T as crate::Config>::Balance,
+>>::Weights;
+
+type WalletWeights<T> = <<T as crate::Config>::AccountSecurity as AccountSecurityProvider<
+	<T as frame_system::Config>::AccountId,
 >>::Weights;
 
 pub struct WithProviderWeights<
@@ -160,6 +161,7 @@ where
 
 	fn create() -> Weight {
 		Base::create()
+			.saturating_add(WalletWeights::<T>::default_account().saturating_mul(2))
 			.saturating_add(TickProviderWeight::current_tick())
 			.saturating_add(OperationalAccountProviderWeight::is_eligible())
 	}
@@ -182,7 +184,8 @@ where
 	}
 
 	fn set_delegate_account() -> Weight {
-		Base::set_delegate_account().saturating_add(WalletWeights::<T>::update_account_group(1))
+		Base::set_delegate_account()
+			.saturating_add(WalletWeights::<T>::default_account().saturating_mul(2))
 	}
 
 	fn set_reserved_securitization_space() -> Weight {

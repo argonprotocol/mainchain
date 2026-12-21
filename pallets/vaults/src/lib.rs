@@ -67,7 +67,8 @@ pub mod pallet {
 	#[pallet::config]
 	pub trait Config: polkadot_sdk::frame_system::Config {
 		type WeightInfo: WeightInfo;
-		/// Checks whether an explicitly linked fee wallet can leave when its delegate role changes.
+		/// Checks that a newly assigned delegate has consented to the vault operator's financial
+		/// group.
 		type AccountSecurity: AccountSecurityProvider<Self::AccountId>;
 
 		type Currency: MutateHold<Self::AccountId, Reason = Self::RuntimeHoldReason, Balance = Self::Balance>
@@ -423,6 +424,8 @@ pub mod pallet {
 		ArgonotsBelowEncumberedBacking,
 		/// The vault's frame ledger differs from its aggregate earnings in Positions.
 		VaultRevenueMismatch,
+		/// A new delegate has not consented to the vault operator's financial account group.
+		DelegateNotAssociated,
 	}
 
 	impl<T> From<VaultError> for Error<T> {
@@ -547,6 +550,13 @@ pub mod pallet {
 			);
 			let VaultConfig { delegate_account_id, securitization, terms, bitcoin_xpubkey } =
 				vault_config;
+			if let Some(delegate) = &delegate_account_id {
+				ensure!(
+					T::AccountSecurity::default_account(delegate) ==
+						T::AccountSecurity::default_account(&who),
+					Error::<T>::DelegateNotAssociated
+				);
+			}
 
 			let xpub: BitcoinXPub = bitcoin_xpubkey.try_into().map_err(|e| {
 				log::error!("Unable to decode xpubkey: {e:?}");
@@ -755,15 +765,19 @@ pub mod pallet {
 		) -> DispatchResult {
 			let who = ensure_signed(origin)?;
 			let vault_id = VaultIdByOperator::<T>::get(&who).ok_or(Error::<T>::VaultNotFound)?;
-			let previous =
-				VaultsById::<T>::get(vault_id).and_then(|vault| vault.delegate_account_id);
+			if let Some(delegate) = &delegate_account_id {
+				ensure!(
+					T::AccountSecurity::default_account(delegate) ==
+						T::AccountSecurity::default_account(&who),
+					Error::<T>::DelegateNotAssociated
+				);
+			}
 
 			VaultsById::<T>::try_mutate(vault_id, |vault| {
 				let vault = vault.as_mut().ok_or::<Error<T>>(Error::<T>::VaultNotFound)?;
 				vault.delegate_account_id = delegate_account_id.clone();
 				Ok::<(), Error<T>>(())
 			})?;
-			T::AccountSecurity::update_account_group(&who, previous.as_slice())?;
 			Ok(())
 		}
 

@@ -11,7 +11,7 @@ use crate::mock::{
 use crate::Pallet as OperationalAccountsPallet;
 use argon_primitives::{
 	vault::BitcoinVaultProvider, OnNewSlot, OperationalAccountProvider, OperationalAccountsHook,
-	TickProvider, MICROGONS_PER_ARGON,
+	OperationalRegistrationProvider, TickProvider, MICROGONS_PER_ARGON,
 };
 use codec::{Decode, Encode};
 use frame_system::RawOrigin;
@@ -46,24 +46,6 @@ const BENCH_VAULT_ACCOUNT: [u8; 32] = [
 const BENCH_MINING_ACCOUNT: [u8; 32] = [
 	142, 229, 4, 20, 142, 117, 195, 78, 143, 5, 24, 153, 179, 198, 228, 36, 31, 241, 141, 193, 201,
 	33, 18, 96, 182, 166, 164, 52, 190, 219, 72, 95,
-];
-const BENCH_OPERATIONAL_SIGNATURE: [u8; 64] = [
-	230, 146, 70, 252, 75, 156, 14, 179, 5, 252, 131, 55, 28, 132, 179, 106, 133, 194, 117, 53, 7,
-	114, 109, 51, 140, 222, 142, 222, 43, 159, 230, 89, 159, 206, 150, 92, 229, 141, 6, 3, 121,
-	207, 240, 213, 196, 141, 121, 5, 161, 224, 2, 153, 56, 45, 192, 84, 130, 92, 152, 65, 16, 0,
-	252, 130,
-];
-const BENCH_VAULT_SIGNATURE: [u8; 64] = [
-	208, 37, 32, 57, 145, 169, 149, 246, 23, 137, 200, 189, 56, 8, 210, 234, 138, 80, 93, 177, 220,
-	97, 176, 197, 92, 69, 194, 70, 52, 195, 122, 2, 92, 108, 24, 222, 71, 106, 164, 170, 122, 11,
-	220, 221, 45, 77, 177, 52, 238, 110, 133, 134, 67, 192, 67, 134, 77, 247, 247, 167, 165, 159,
-	248, 133,
-];
-const BENCH_MINING_ACCOUNT_SIGNATURE: [u8; 64] = [
-	198, 19, 229, 142, 158, 206, 161, 89, 52, 138, 239, 238, 61, 243, 178, 227, 34, 135, 47, 31,
-	131, 165, 92, 199, 109, 211, 96, 42, 32, 41, 17, 33, 44, 252, 182, 102, 104, 87, 223, 157, 11,
-	135, 111, 189, 98, 83, 208, 56, 143, 194, 77, 72, 165, 46, 134, 218, 194, 69, 34, 97, 215, 124,
-	158, 129,
 ];
 
 /// A linked registration with its largest encoded fields for benchmarks that read it.
@@ -173,11 +155,8 @@ mod benchmarks {
 		IsOperationalAccountInviteOnly::<T>::put(false);
 		let caller = benchmark_account_id::<T>(BENCH_OPERATIONAL_ACCOUNT);
 		let upstream = linked_accounts_with_seed::<T>(1);
-		let operational_account_proof = benchmark_account_proof(BENCH_OPERATIONAL_SIGNATURE);
 		let vault = benchmark_account_id::<T>(BENCH_VAULT_ACCOUNT);
 		let mining = benchmark_account_id::<T>(BENCH_MINING_ACCOUNT);
-		let vault_proof = benchmark_account_proof(BENCH_VAULT_SIGNATURE);
-		let mining_proof = benchmark_account_proof(BENCH_MINING_ACCOUNT_SIGNATURE);
 		let mut upstream_account = default_operational_account::<T>(&upstream);
 		upstream_account.available_access_codes = T::MaxAvailableAccessCodes::get();
 		upstream_account.vault_bitcoin_accrual = T::BitcoinLockSizeForAccessCode::get();
@@ -196,14 +175,13 @@ mod benchmarks {
 			record_fission_liquidity(&mock_account_id::<T>(&linked.vault), MinimumBitcoin::get());
 		}
 		set_benchmark_operational_accounts_provider_state(default_provider_state::<T>());
-		let registration = Registration::V1(RegistrationV1 {
+		let registration = Registration::V2(RegistrationV2 {
+			consent: T::AccountSecurity::benchmark_consent(&vault),
 			operational_account: caller.clone(),
 			encryption_pubkey: OpaqueEncryptionPubkey([7u8; 32]),
-			operational_account_proof,
+
 			vault_account: vault.clone(),
 			mining_account: mining.clone(),
-			vault_account_proof: vault_proof,
-			mining_account_proof: mining_proof,
 			access_proof: Some(UpstreamAccessProof {
 				upstream_account: upstream.owner.clone(),
 				signature: sr25519::Signature::from_raw([0u8; 64]).into(),
@@ -652,10 +630,6 @@ mod benchmarks {
 
 	fn benchmark_account_id<T: Config>(bytes: [u8; 32]) -> T::AccountId {
 		T::AccountId::decode(&mut &bytes[..]).expect("benchmark account should decode")
-	}
-
-	fn benchmark_account_proof(signature: [u8; 64]) -> AccountOwnershipProof {
-		AccountOwnershipProof { signature: sr25519::Signature::from_raw(signature).into() }
 	}
 
 	#[cfg(test)]

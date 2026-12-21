@@ -285,7 +285,8 @@ mod benchmarks {
 		let _ =
 			CurrencyOf::<T>::mint_into(&caller, securitization.saturating_add(1_000_000).into());
 		let mut vault_config = benchmark_vault_config::<T>(1, securitization);
-		let delegate: T::AccountId = account("vault-delegate", 0, 0);
+		// Financial-group lookups have separately composed provider weights.
+		let delegate = caller.clone();
 		vault_config.delegate_account_id = Some(delegate);
 
 		#[extrinsic_call]
@@ -407,7 +408,7 @@ mod benchmarks {
 	#[benchmark]
 	fn set_delegate_account() -> Result<(), BenchmarkError> {
 		let caller: T::AccountId = account("set_delegate_caller", 0, 0);
-		let delegate: T::AccountId = account("vault-delegate", 0, 0);
+		let delegate = caller.clone();
 		let vault_id = create_vault::<T>(&caller, 6, 100_000)?;
 
 		#[extrinsic_call]

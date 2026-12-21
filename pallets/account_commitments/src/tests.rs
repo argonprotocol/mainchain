@@ -7,17 +7,33 @@ use frame_support::{
 };
 use polkadot_sdk::{pallet_balances::Call as BalancesCall, sp_runtime::traits::Dispatchable};
 
-crate::transactional_call!(TransactionalCall, RuntimeCall, AccountCommitments);
+#[test]
+fn empty_wallet_consent_checks_balances_principal_and_pending_activity() {
+	new_test_ext().execute_with(|| {
+		assert_ok!(AccountCommitments::ensure_wallet_is_empty(&7));
+		assert_ok!(Balances::mint_into(&8, 1));
+		assert_noop!(AccountCommitments::ensure_wallet_is_empty(&8), Error::<Test>::WalletNotEmpty);
+		assert_ok!(Ownership::mint_into(&9, 1));
+		assert_noop!(AccountCommitments::ensure_wallet_is_empty(&9), Error::<Test>::WalletNotEmpty);
 
-fn terms(notice_frames: FrameId, argons: u128) -> CommitmentTerms {
-	CommitmentTerms { notice_frames, exit_circulation: argons * MICROGONS_PER_ARGON }
-}
-
-fn effective_terms(account: u64) -> Option<CommitmentTerms> {
-	let supply = CirculationAtFrameStart::<Test>::get()?;
-	let record = CommitmentsByDefaultAccount::<Test>::get(LinkedWallets::default_account(&account))
-		.commitment?;
-	AccountCommitments::active_terms_at_frame(record, supply, CurrentFrame::get())
+		assert_ok!(AccountCommitments::record_investment(&7, 10));
+		assert_noop!(AccountCommitments::ensure_wallet_is_empty(&7), Error::<Test>::WalletNotEmpty);
+		CommitmentsByDefaultAccount::<Test>::mutate(7, |record| {
+			record.transfer_out_value_in_microgons = 10
+		});
+		assert_ok!(AccountCommitments::ensure_wallet_is_empty(&7));
+		WithdrawalNoticeSlotsByAccount::<Test>::insert(7, 1);
+		assert_noop!(AccountCommitments::ensure_wallet_is_empty(&7), Error::<Test>::WalletNotEmpty);
+		WithdrawalNoticeSlotsByAccount::<Test>::remove(7);
+		MiningBidFunders::set(vec![7]);
+		assert_noop!(AccountCommitments::ensure_wallet_is_empty(&7), Error::<Test>::WalletNotEmpty);
+		MiningBidFunders::set(Vec::new());
+		UncollectedEarnings::set(BTreeMap::from([(
+			7,
+			CollectAmounts { stake_earnings: 1, ..Default::default() },
+		)]));
+		assert_noop!(AccountCommitments::ensure_wallet_is_empty(&7), Error::<Test>::WalletNotEmpty);
+	});
 }
 
 #[test]
@@ -27,18 +43,13 @@ fn activation_gates_signup_and_rewards_without_blocking_uncommitted_payments() {
 	});
 	ext.execute_with(|| {
 		start_frame(1, 1);
-		assert!(!Activated::<Test>::exists());
+		assert!(!ProgramState::<Test>::exists());
 		assert_eq!(AccountCommitments::reward_share(&1), Permill::one());
 		assert_ok!(Balances::mint_into(&1, 101));
 		InvestmentHistoryBackfilledToBlock::<Test>::put(43);
 
 		assert_noop!(
-			AccountCommitments::set_commitment(
-				RuntimeOrigin::signed(1),
-				Some(terms(30, 1_000)),
-				0,
-				0
-			),
+			AccountCommitments::set_commitment(RuntimeOrigin::signed(1), Some(terms(30))),
 			Error::<Test>::NotActivated
 		);
 		let payment =
@@ -58,14 +69,9 @@ fn activation_gates_signup_and_rewards_without_blocking_uncommitted_payments() {
 			AccountCommitments::activate(RuntimeOrigin::root()),
 			Error::<Test>::AlreadyActivated
 		);
-		assert_eq!(AccountCommitments::reward_share(&1), Permill::from_percent(1));
+		assert_eq!(AccountCommitments::reward_share(&1), Permill::from_percent(50));
 		assert_noop!(
-			AccountCommitments::set_commitment(
-				RuntimeOrigin::signed(1),
-				Some(terms(30, 1_000)),
-				0,
-				0
-			),
+			AccountCommitments::set_commitment(RuntimeOrigin::signed(1), Some(terms(30))),
 			Error::<Test>::InvestmentHistoryIncomplete
 		);
 		assert_ok!(TransactionalCall::from(payment).dispatch(RuntimeOrigin::signed(1)));
@@ -87,34 +93,24 @@ fn activation_gates_signup_and_rewards_without_blocking_uncommitted_payments() {
 			CommitmentsByDefaultAccount::<Test>::get(1).available_investment_in_microgons(),
 			50
 		);
-		assert_ok!(AccountCommitments::set_commitment(
-			RuntimeOrigin::signed(1),
-			Some(terms(30, 1_000)),
-			0,
-			0
-		));
+		assert_ok!(AccountCommitments::set_commitment(RuntimeOrigin::signed(1), Some(terms(30))));
 	});
 }
 
 #[test]
 fn only_default_can_bind_group_and_members_share_its_rate() {
 	new_test_ext().execute_with(|| {
-		let choice = terms(365, 500_000_000_000);
+		let choice = terms(45);
 		assert_eq!(effective_terms(1), None);
 		assert_noop!(
-			AccountCommitments::set_commitment(RuntimeOrigin::signed(2), Some(choice), 0, 0),
+			AccountCommitments::set_commitment(RuntimeOrigin::signed(2), Some(choice)),
 			Error::<Test>::NotDefaultAccount
 		);
-		assert_ok!(AccountCommitments::set_commitment(
-			RuntimeOrigin::signed(1),
-			Some(choice),
-			0,
-			0
-		));
-		assert_eq!(AccountCommitments::reward_share(&2), Permill::from_percent(50));
+		assert_ok!(AccountCommitments::set_commitment(RuntimeOrigin::signed(1), Some(choice)));
+		assert_eq!(AccountCommitments::reward_share(&2), Permill::from_percent(75));
 		assert_eq!(
 			<(AccountCommitments, ()) as AccountCommitmentsProvider<u64, RuntimeCall>>::reward_share(&2),
-			Permill::from_percent(50)
+			Permill::from_percent(75)
 		);
 	});
 }
@@ -125,21 +121,9 @@ fn full_commitment_requires_maximum_rolling_terms_and_no_group_withdrawals() {
 		assert_ok!(Balances::mint_into(&2, 100));
 		assert_ok!(Ownership::mint_into(&2, 100));
 		assert!(!AccountCommitments::is_fully_committed(&1).0);
-		let maximum = CommitmentTerms {
-			notice_frames: MaxNoticeFrames::get(),
-			exit_circulation: ProgramExitCirculation::get(),
-		};
-		for choice in [
-			CommitmentTerms { notice_frames: maximum.notice_frames - 1, ..maximum },
-			CommitmentTerms { exit_circulation: maximum.exit_circulation - 1, ..maximum },
-			maximum,
-		] {
-			assert_ok!(AccountCommitments::set_commitment(
-				RuntimeOrigin::signed(1),
-				Some(choice),
-				0,
-				0
-			));
+		let maximum = CommitmentTerms { notice_frames: MaxNoticeFrames::get() };
+		for choice in [terms(90), terms(maximum.notice_frames - 1), maximum] {
+			assert_ok!(AccountCommitments::set_commitment(RuntimeOrigin::signed(1), Some(choice)));
 			assert_eq!(AccountCommitments::is_fully_committed(&2).0, choice == maximum);
 		}
 
@@ -147,20 +131,18 @@ fn full_commitment_requires_maximum_rolling_terms_and_no_group_withdrawals() {
 		CommitmentsByDefaultAccount::<Test>::mutate(1, |record| {
 			record.transfer_out_value_in_microgons = 100;
 		});
-		for asset in [AssetKind::Argon, AssetKind::Argonot] {
-			assert!(AccountCommitments::is_fully_committed(&1).0);
-			assert_ok!(AccountCommitments::request_withdrawable_funds(
-				RuntimeOrigin::signed(2),
-				asset,
-				10
-			));
-			assert!(!AccountCommitments::is_fully_committed(&1).0);
-			assert_ok!(AccountCommitments::commit_withdrawable_funds(
-				RuntimeOrigin::signed(2),
-				asset,
-				10
-			));
-		}
+		assert!(AccountCommitments::is_fully_committed(&1).0);
+		assert_ok!(AccountCommitments::request_withdrawable_funds(
+			RuntimeOrigin::signed(2),
+			AssetKind::Argon,
+			10
+		));
+		assert!(!AccountCommitments::is_fully_committed(&1).0);
+		assert_ok!(AccountCommitments::commit_withdrawable_funds(
+			RuntimeOrigin::signed(2),
+			AssetKind::Argon,
+			10
+		));
 
 		// Referral funds are withdrawable even though they reserve no investment value.
 		assert_ok!(AccountCommitments::on_referral_reward_paid(&2, 10));
@@ -176,55 +158,184 @@ fn full_commitment_requires_maximum_rolling_terms_and_no_group_withdrawals() {
 		));
 		assert!(AccountCommitments::is_fully_committed(&2).0);
 
-		for change in [
-			None,
-			Some(CommitmentTerms { notice_frames: maximum.notice_frames - 1, ..maximum }),
-			Some(CommitmentTerms { exit_circulation: maximum.exit_circulation - 1, ..maximum }),
-		] {
-			assert_ok!(AccountCommitments::set_commitment(RuntimeOrigin::signed(1), change, 0, 0));
+		for change in [None, Some(terms(maximum.notice_frames - 1))] {
+			assert_ok!(AccountCommitments::set_commitment(RuntimeOrigin::signed(1), change));
 			assert!(!AccountCommitments::is_fully_committed(&2).0);
-			assert_ok!(AccountCommitments::set_commitment(
-				RuntimeOrigin::signed(1),
-				Some(maximum),
-				0,
-				0
-			));
+			assert_ok!(AccountCommitments::set_commitment(RuntimeOrigin::signed(1), Some(maximum)));
 			assert!(AccountCommitments::is_fully_committed(&2).0);
 		}
 
-		CirculationAtFrameStart::<Test>::put(maximum.exit_circulation);
+		ProgramState::<Test>::put(ProgramStatus::Ended);
 		assert!(!AccountCommitments::is_fully_committed(&1).0);
-		CirculationAtFrameStart::<Test>::kill();
+		ProgramState::<Test>::put(ProgramStatus::Inactive);
 		assert!(!AccountCommitments::is_fully_committed(&1).0);
 	});
 }
 
 #[test]
-fn signup_holds_native_tokens_until_sent_or_recommitted() {
+fn operator_registration_binds_a_year_and_preserves_noticed_and_early_principal_exits() {
+	new_test_ext().execute_with(|| {
+		PreviousArgonotQuote::set(Some(2 * MICROGONS_PER_ARGON));
+		assert_ok!(Balances::mint_into(&1, 201));
+		assert_ok!(Balances::mint_into(&2, 51));
+		assert_ok!(Ownership::mint_into(&2, 100));
+		assert_ok!(AccountCommitments::record_investment(&1, 200));
+
+		assert_ok!(AccountCommitments::on_operational_registration(&1, &[1, 2]));
+		RegisteredOperatorAccounts::set(vec![1]);
+		assert_eq!(effective_terms(2), Some(terms(365)));
+		assert_eq!(AccountCommitments::reward_share(&2), Permill::one());
+		assert!(AccountCommitments::is_fully_committed(&2).0);
+		for choice in [None, Some(terms(90)), Some(terms(364))] {
+			assert_noop!(
+				AccountCommitments::set_commitment(RuntimeOrigin::signed(1), choice),
+				Error::<Test>::OperatorCommitmentRequired
+			);
+		}
+		assert_ok!(AccountCommitments::set_commitment(RuntimeOrigin::signed(1), Some(terms(365))));
+
+		assert_ok!(AccountCommitments::request_withdrawable_funds(
+			RuntimeOrigin::signed(1),
+			AssetKind::Argon,
+			50
+		));
+		let payment =
+			RuntimeCall::Balances(BalancesCall::transfer_keep_alive { dest: 7, value: 50 });
+		CurrentFrame::set(365);
+		assert_noop!(
+			TransactionalCall::from(payment.clone()).dispatch(RuntimeOrigin::signed(1)),
+			Error::<Test>::InsufficientNotice
+		);
+		CurrentFrame::set(366);
+		assert_ok!(TransactionalCall::from(payment).dispatch(RuntimeOrigin::signed(1)));
+		assert_eq!(Balances::balance(&7), 50);
+
+		// The group has 150 principal and 252 net earnings, so exiting 25 forfeits 42.
+		assert_ok!(AccountCommitments::approve_principal_exit(
+			RuntimeOrigin::signed(2),
+			AssetKind::Argon,
+			25,
+			0,
+			21
+		));
+		let immediate =
+			RuntimeCall::Balances(BalancesCall::transfer_keep_alive { dest: 7, value: 25 });
+		assert_ok!(TransactionalCall::from(immediate).dispatch(RuntimeOrigin::signed(2)));
+		assert_eq!(Ownership::total_balance(&2), 79);
+		assert_eq!(Balances::balance(&7), 75);
+		let record = CommitmentsByDefaultAccount::<Test>::get(1);
+		assert_eq!(record.available_investment_in_microgons(), 125);
+		assert_eq!(record.transfer_out_value_in_microgons, 75);
+		assert_eq!(record.forfeited_earnings_in_microgons, 42);
+		assert_eq!(record.reserved_withdrawable_value_in_microgons, 0);
+		assert_eq!(effective_terms(2), Some(terms(365)));
+	});
+}
+
+#[test]
+fn operator_registration_before_activation_binds_on_activation_but_not_after_program_end() {
+	for status in [ProgramStatus::Inactive, ProgramStatus::Ended] {
+		new_test_ext().execute_with(|| {
+			ProgramState::<Test>::put(status);
+			assert_ok!(Balances::mint_into(&1, 101));
+			assert_ok!(AccountCommitments::on_operational_registration(&1, &[1, 2]));
+			RegisteredOperatorAccounts::set(vec![1]);
+			assert_eq!(effective_terms(1), None);
+			let payment =
+				RuntimeCall::Balances(BalancesCall::transfer_keep_alive { dest: 7, value: 10 });
+			assert_ok!(TransactionalCall::from(payment.clone()).dispatch(RuntimeOrigin::signed(1)));
+			if status == ProgramStatus::Inactive {
+				assert_eq!(
+					CommitmentsByDefaultAccount::<Test>::get(1).commitment.unwrap().initial,
+					terms(365)
+				);
+				assert_ok!(AccountCommitments::activate(RuntimeOrigin::root()));
+				assert_eq!(effective_terms(2), Some(terms(365)));
+				assert_noop!(
+					TransactionalCall::from(payment).dispatch(RuntimeOrigin::signed(1)),
+					Error::<Test>::InsufficientNotice
+				);
+			} else {
+				assert_eq!(CommitmentsByDefaultAccount::<Test>::get(1).commitment, None);
+				assert_noop!(
+					AccountCommitments::activate(RuntimeOrigin::root()),
+					Error::<Test>::AlreadyActivated
+				);
+			}
+		});
+	}
+}
+
+#[test]
+fn an_operator_already_linked_as_a_fee_wallet_keeps_its_financial_group_committed() {
+	new_test_ext().execute_with(|| {
+		RegisteredOperatorAccounts::set(vec![2]);
+		assert_ok!(AccountCommitments::set_commitment(RuntimeOrigin::signed(1), Some(terms(365))));
+		for choice in [None, Some(terms(90))] {
+			assert_noop!(
+				AccountCommitments::set_commitment(RuntimeOrigin::signed(1), choice),
+				Error::<Test>::OperatorCommitmentRequired
+			);
+		}
+		assert_noop!(
+			AccountCommitments::ensure_wallets_can_leave(&1, &[2]),
+			Error::<Test>::AccountAlreadyCommitted
+		);
+		ProgramState::<Test>::put(ProgramStatus::Ended);
+		assert_ok!(AccountCommitments::ensure_wallets_can_leave(&1, &[2]));
+	});
+}
+
+#[test]
+fn enrollment_creates_no_withdrawal_allowance_and_tokens_require_notice() {
 	new_test_ext().execute_with(|| {
 		let wallet = RuntimeOrigin::signed(1);
 		assert_ok!(Balances::mint_into(&1, 101));
 		assert_ok!(Ownership::mint_into(&1, 51));
 		assert_ok!(AccountCommitments::record_investment(&1, 200));
-		PreviousArgonotQuote::set(Some(2 * MICROGONS_PER_ARGON));
+		PreviousArgonotQuote::set(None);
 
-		assert_ok!(AccountCommitments::set_commitment(
-			wallet.clone(),
-			Some(terms(30, 1_000)),
-			60,
-			20
-		));
+		assert_ok!(AccountCommitments::set_commitment(wallet.clone(), Some(terms(30))));
 		let reason = HoldReason::WithdrawableFunds.into();
+		assert_eq!(Balances::balance_on_hold(&reason, &1), 0);
+		assert_eq!(Ownership::balance_on_hold(&reason, &1), 0);
+		assert_eq!(WithdrawalNoticeSlotsByAccount::<Test>::get(1), 0);
+		assert_eq!(
+			CommitmentsByDefaultAccount::<Test>::get(1).available_investment_in_microgons(),
+			200
+		);
+		let payment =
+			RuntimeCall::Balances(BalancesCall::transfer_keep_alive { dest: 7, value: 20 });
+		assert_noop!(
+			TransactionalCall::from(payment).dispatch(wallet.clone()),
+			Error::<Test>::InsufficientNotice
+		);
+
+		PreviousArgonotQuote::set(Some(2 * MICROGONS_PER_ARGON));
+		assert_ok!(AccountCommitments::request_withdrawable_funds(
+			wallet.clone(),
+			AssetKind::Argon,
+			60
+		));
 		assert_eq!(Balances::balance_on_hold(&reason, &1), 60);
-		assert_eq!(Ownership::balance_on_hold(&reason, &1), 20);
+		assert_eq!(Ownership::balance_on_hold(&reason, &1), 0);
 		let record = CommitmentsByDefaultAccount::<Test>::get(1);
-		assert_eq!(record.available_investment_in_microgons(), 100);
+		assert_eq!(record.available_investment_in_microgons(), 140);
 		assert_eq!(record.transfer_out_value_in_microgons, 0);
-		// The reserved ARGON cannot also back a product position.
 		assert!(<Balances as ReservableCurrency<u64>>::reserve(&1, 50).is_err());
 
 		let payment =
 			RuntimeCall::Ownership(BalancesCall::transfer_keep_alive { dest: 5, value: 20 });
+		assert_noop!(
+			TransactionalCall::from(payment.clone()).dispatch(wallet.clone()),
+			Error::<Test>::InsufficientNotice
+		);
+		assert_ok!(AccountCommitments::request_withdrawable_funds(
+			wallet.clone(),
+			AssetKind::Argonot,
+			20
+		));
+		CurrentFrame::set(31);
 		assert_ok!(TransactionalCall::from(payment).dispatch(wallet.clone()));
 		assert_eq!(Ownership::balance(&5), 20);
 		assert_eq!(Ownership::balance_on_hold(&reason, &1), 0);
@@ -238,153 +349,122 @@ fn signup_holds_native_tokens_until_sent_or_recommitted() {
 }
 
 #[test]
-fn signup_rolls_back_both_reservations_if_the_second_asset_cannot_be_held() {
-	new_test_ext().execute_with(|| {
-		let wallet = RuntimeOrigin::signed(1);
-		let choice = Some(terms(30, 1_000));
-		assert_ok!(Balances::mint_into(&1, 101));
-		assert_ok!(Ownership::mint_into(&1, 11));
-		assert_noop!(
-			AccountCommitments::set_commitment(wallet.clone(), choice, 50, 20),
-			TokenError::FundsUnavailable
-		);
-		assert_ok!(AccountCommitments::set_commitment(wallet, choice, 50, 10));
-		assert_eq!(WithdrawalNoticeSlotsByAccount::<Test>::get(1), 2);
-	});
-}
-
-#[test]
-fn editing_or_rejoining_cannot_repeat_the_signup_choice() {
-	new_test_ext().execute_with(|| {
-		let wallet = RuntimeOrigin::signed(1);
-		let choice = Some(terms(30, 1_000));
-		assert_ok!(Balances::mint_into(&1, 101));
-		assert_noop!(
-			AccountCommitments::set_commitment(wallet.clone(), None, 50, 0),
-			Error::<Test>::WithdrawableFundsOnlyAtSignup
-		);
-		assert_ok!(AccountCommitments::set_commitment(wallet.clone(), choice, 0, 0));
-		assert_noop!(
-			AccountCommitments::set_commitment(wallet.clone(), choice, 50, 0),
-			Error::<Test>::WithdrawableFundsOnlyAtSignup
-		);
-		assert_ok!(AccountCommitments::set_commitment(wallet.clone(), None, 0, 0));
-		CurrentFrame::set(31);
-		assert_ok!(AccountCommitments::set_commitment(wallet.clone(), None, 0, 0));
-		assert_noop!(
-			AccountCommitments::set_commitment(wallet.clone(), choice, 50, 0),
-			Error::<Test>::WithdrawableFundsOnlyAtSignup
-		);
-		assert_ok!(AccountCommitments::set_commitment(wallet, choice, 0, 0));
-	});
-}
-
-#[test]
 fn early_withdrawal_values_the_group_and_burns_only_the_explicitly_approved_assets() {
-	new_test_ext().execute_with(|| {
-		assert_ok!(Balances::mint_into(&1, 200));
-		assert_ok!(Balances::mint_into(&2, 1_000));
-		assert_ok!(Ownership::mint_into(&2, 100));
-		PreviousArgonotQuote::set(Some(2 * MICROGONS_PER_ARGON));
-		UncollectedEarnings::set(BTreeMap::from([(
-			1,
-			CollectAmounts { stake_earnings: 100, mining_micronots: 50, ..Default::default() },
-		)]));
-		MiningBidFunders::set(vec![1]);
-		UnclaimedActivationGrants::set(BTreeMap::from([(1, 60)]));
-		assert_ok!(AccountCommitments::set_commitment(
-			RuntimeOrigin::signed(1),
-			Some(terms(30, 1_000)),
-			0,
-			0
-		));
-		CommitmentsByDefaultAccount::<Test>::mutate(1, |record| {
-			record.transfer_in_value_in_microgons = 600;
-			record.investment_history_backfilled_to_block = Some(0);
+	for (asset, amount) in [(AssetKind::Argon, 100), (AssetKind::Argonot, 50)] {
+		new_test_ext().execute_with(|| {
+			assert_ok!(Balances::mint_into(&1, 200));
+			assert_ok!(Balances::mint_into(&2, 800));
+			assert_ok!(Ownership::mint_into(&2, 200));
+			PreviousArgonotQuote::set(Some(2 * MICROGONS_PER_ARGON));
+			UncollectedEarnings::set(BTreeMap::from([(
+				1,
+				CollectAmounts { stake_earnings: 100, mining_micronots: 50, ..Default::default() },
+			)]));
+			MiningBidFunders::set(vec![1]);
+			UnclaimedActivationGrants::set(BTreeMap::from([(1, 60)]));
+			assert_ok!(AccountCommitments::set_commitment(
+				RuntimeOrigin::signed(1),
+				Some(terms(30))
+			));
+			CommitmentsByDefaultAccount::<Test>::mutate(1, |record| {
+				record.transfer_in_value_in_microgons = 600;
+				record.investment_history_backfilled_to_block = Some(0);
+			});
+
+			let origin = RuntimeOrigin::signed(2);
+			assert_noop!(
+				AccountCommitments::approve_principal_exit(origin.clone(), asset, amount, 100, 55),
+				Error::<Test>::OutstandingMiningBid
+			);
+
+			// The linked wallet wins the seat. Its funded bid is now part of the active seat basis.
+			MiningBidFunders::set(Vec::new());
+			ActiveMiningBidCosts::set(BTreeMap::from([(1, 200)]));
+			assert_noop!(
+				AccountCommitments::approve_principal_exit(origin.clone(), asset, amount, 100, 55),
+				Error::<Test>::UncollectedEarnings
+			);
+
+			// After Collect, the wallets hold 1,600. The active seat adds 200 and the unpaid grant
+			// adds 60.
+			UncollectedEarnings::set(BTreeMap::new());
+			assert_ok!(Balances::mint_into(&1, 100));
+			assert_ok!(Ownership::mint_into(&1, 50));
+			assert_noop!(
+				AccountCommitments::approve_principal_exit(origin.clone(), asset, amount, 100, 54),
+				Error::<Test>::InsufficientForfeiture
+			);
+			let issuance = Balances::total_issuance();
+			let ownership_issuance = Ownership::total_issuance();
+			assert_ok!(AccountCommitments::approve_principal_exit(
+				origin.clone(),
+				asset,
+				amount,
+				100,
+				55
+			));
+			assert_eq!(Balances::total_issuance(), issuance - 100);
+			assert_eq!(Ownership::total_issuance(), ownership_issuance - 55);
+			let reason = HoldReason::WithdrawableFunds.into();
+			match asset {
+				AssetKind::Argon => {
+					assert_eq!(Balances::balance_on_hold(&reason, &2), amount);
+					assert_eq!(Ownership::balance_on_hold(&reason, &2), 0);
+				},
+				AssetKind::Argonot => {
+					assert_eq!(Ownership::balance_on_hold(&reason, &2), amount);
+					assert_eq!(Balances::balance_on_hold(&reason, &2), 0);
+				},
+			}
+			assert_eq!(
+				WithdrawableFundsByAccountAndMaturityFrame::<Test>::get(2, (asset, 1)),
+				Some(WithdrawableFunds { amount, value_in_microgons: 100 })
+			);
+			let record = CommitmentsByDefaultAccount::<Test>::get(1);
+			assert_eq!(record.available_investment_in_microgons(), 500);
+			assert_eq!(record.forfeited_earnings_in_microgons, 210);
+			assert_eq!(record.transfer_out_value_in_microgons, 0);
+
+			// Recommitting restores the original principal. The approved burn stays paid.
+			assert_ok!(AccountCommitments::commit_withdrawable_funds(
+				origin.clone(),
+				asset,
+				amount / 2
+			));
+			assert_eq!(
+				CommitmentsByDefaultAccount::<Test>::get(1).available_investment_in_microgons(),
+				550
+			);
+			assert_eq!(
+				WithdrawableFundsByAccountAndMaturityFrame::<Test>::get(2, (asset, 1)),
+				Some(WithdrawableFunds { amount: amount / 2, value_in_microgons: 50 })
+			);
+			let payment = match asset {
+				AssetKind::Argon => RuntimeCall::Balances(BalancesCall::transfer_keep_alive {
+					dest: 7,
+					value: amount / 2,
+				}),
+				AssetKind::Argonot => RuntimeCall::Ownership(BalancesCall::transfer_keep_alive {
+					dest: 7,
+					value: amount / 2,
+				}),
+			};
+			assert_ok!(TransactionalCall::from(payment).dispatch(origin));
+			match asset {
+				AssetKind::Argon => assert_eq!(Balances::balance(&7), amount / 2),
+				AssetKind::Argonot => assert_eq!(Ownership::balance(&7), amount / 2),
+			}
+			assert_eq!(Balances::balance_on_hold(&reason, &2), 0);
+			assert_eq!(Ownership::balance_on_hold(&reason, &2), 0);
+			assert_eq!(WithdrawalNoticeSlotsByAccount::<Test>::get(2), 0);
+			let record = CommitmentsByDefaultAccount::<Test>::get(1);
+			assert_eq!(record.available_investment_in_microgons(), 550);
+			assert_eq!(record.forfeited_earnings_in_microgons, 210);
+			assert_eq!(record.transfer_out_value_in_microgons, 50);
+			assert_eq!(Balances::total_issuance(), issuance - 100);
+			assert_eq!(Ownership::total_issuance(), ownership_issuance - 55);
 		});
-
-		let origin = RuntimeOrigin::signed(2);
-		assert_noop!(
-			AccountCommitments::approve_principal_exit(
-				origin.clone(),
-				AssetKind::Argon,
-				100,
-				100,
-				55
-			),
-			Error::<Test>::OutstandingMiningBid
-		);
-
-		// The linked wallet wins the seat. Its funded bid is now part of the active seat basis.
-		MiningBidFunders::set(Vec::new());
-		ActiveMiningBidCosts::set(BTreeMap::from([(1, 200)]));
-		assert_noop!(
-			AccountCommitments::approve_principal_exit(
-				origin.clone(),
-				AssetKind::Argon,
-				100,
-				100,
-				55
-			),
-			Error::<Test>::UncollectedEarnings
-		);
-
-		// After Collect, the wallets hold 1,600. The active seat adds 200 and the unpaid grant adds
-		// 60.
-		UncollectedEarnings::set(BTreeMap::new());
-		assert_ok!(Balances::mint_into(&1, 100));
-		assert_ok!(Ownership::mint_into(&1, 50));
-		assert_noop!(
-			AccountCommitments::approve_principal_exit(
-				origin.clone(),
-				AssetKind::Argon,
-				100,
-				100,
-				54
-			),
-			Error::<Test>::InsufficientForfeiture
-		);
-		let issuance = Balances::total_issuance();
-		let ownership_issuance = Ownership::total_issuance();
-		assert_ok!(AccountCommitments::approve_principal_exit(
-			origin.clone(),
-			AssetKind::Argon,
-			100,
-			100,
-			55
-		));
-		assert_eq!(Balances::total_issuance(), issuance - 100);
-		assert_eq!(Ownership::total_issuance(), ownership_issuance - 55);
-		assert_eq!(Balances::balance_on_hold(&HoldReason::WithdrawableFunds.into(), &2), 100);
-		assert_eq!(
-			WithdrawableFundsByAccountAndMaturityFrame::<Test>::get(2, (AssetKind::Argon, 1)),
-			Some(WithdrawableFunds { amount: 100, value_in_microgons: 100 })
-		);
-		let record = CommitmentsByDefaultAccount::<Test>::get(1);
-		assert_eq!(record.available_investment_in_microgons(), 500);
-		assert_eq!(record.forfeited_earnings_in_microgons, 210);
-		assert_eq!(record.transfer_out_value_in_microgons, 0);
-
-		// Recommitting restores the original principal. The approved burn stays paid.
-		assert_ok!(AccountCommitments::commit_withdrawable_funds(
-			origin.clone(),
-			AssetKind::Argon,
-			50
-		));
-		assert_eq!(
-			CommitmentsByDefaultAccount::<Test>::get(1).available_investment_in_microgons(),
-			550
-		);
-		let payment =
-			RuntimeCall::Balances(BalancesCall::transfer_keep_alive { dest: 7, value: 50 });
-		assert_ok!(TransactionalCall::from(payment).dispatch(origin));
-		assert_eq!(Balances::balance(&7), 50);
-		let record = CommitmentsByDefaultAccount::<Test>::get(1);
-		assert_eq!(record.available_investment_in_microgons(), 550);
-		assert_eq!(record.forfeited_earnings_in_microgons, 210);
-		assert_eq!(record.transfer_out_value_in_microgons, 50);
-		assert_eq!(Balances::total_issuance(), issuance - 100);
-	});
+	}
 }
 
 #[test]
@@ -516,11 +596,11 @@ fn backfill_adds_history_before_enrollment_and_retries_failed_entries() {
 		assert_ok!(AccountCommitments::ensure_investment_history_complete(&7));
 
 		// This account can enroll after its own import while the global job is still open.
-		assert_ok!(AccountCommitments::set_commitment(
+		assert_ok!(AccountCommitments::set_commitment(RuntimeOrigin::signed(1), Some(terms(30))));
+		assert_ok!(AccountCommitments::request_withdrawable_funds(
 			RuntimeOrigin::signed(1),
-			Some(terms(30, 1_000)),
-			60,
-			0
+			AssetKind::Argon,
+			60
 		));
 		assert_eq!(Balances::balance_on_hold(&TestHoldReason::WithdrawableFunds, &1), 60);
 		assert_eq!(
@@ -548,11 +628,9 @@ fn incomplete_history_blocks_enrollment_and_linking_but_allows_uncommitted_payme
 		assert_ok!(Balances::mint_into(&1, 100));
 		assert_ok!(Ownership::mint_into(&1, 100));
 		let origin = RuntimeOrigin::signed(1);
-		for (terms, argons, argonots) in
-			[(Some(terms(30, 1_000)), 0, 0), (Some(terms(30, 1_000)), 10, 10), (None, 0, 0)]
-		{
+		for terms in [Some(terms(30)), None] {
 			assert_noop!(
-				AccountCommitments::set_commitment(origin.clone(), terms, argons, argonots),
+				AccountCommitments::set_commitment(origin.clone(), terms),
 				Error::<Test>::InvestmentHistoryIncomplete
 			);
 		}
@@ -620,12 +698,7 @@ fn early_withdrawal_counts_locked_capital_but_cannot_burn_or_release_it() {
 		assert_ok!(Balances::hold(&TestHoldReason::GatewayTip, &1, 100));
 		assert_ok!(Ownership::mint_into(&2, 51));
 		assert_ok!(Ownership::hold(&TestHoldReason::GatewayTip, &2, 50));
-		assert_ok!(AccountCommitments::set_commitment(
-			RuntimeOrigin::signed(1),
-			Some(terms(30, 1_000)),
-			0,
-			0
-		));
+		assert_ok!(AccountCommitments::set_commitment(RuntimeOrigin::signed(1), Some(terms(30))));
 		CommitmentsByDefaultAccount::<Test>::mutate(1, |record| {
 			record.transfer_in_value_in_microgons = 100;
 			record.investment_history_backfilled_to_block = Some(0);
@@ -661,12 +734,7 @@ fn early_withdrawal_counts_locked_capital_but_cannot_burn_or_release_it() {
 fn early_withdrawal_requires_sufficient_investment_and_rounds_the_burn_up() {
 	new_test_ext().execute_with(|| {
 		assert_ok!(Balances::mint_into(&2, 10));
-		assert_ok!(AccountCommitments::set_commitment(
-			RuntimeOrigin::signed(1),
-			Some(terms(30, 1_000)),
-			0,
-			0
-		));
+		assert_ok!(AccountCommitments::set_commitment(RuntimeOrigin::signed(1), Some(terms(30))));
 		CommitmentsByDefaultAccount::<Test>::mutate(1, |record| {
 			record.transfer_in_value_in_microgons = 3
 		});
@@ -715,9 +783,7 @@ fn releasing_all_investment_forfeits_all_net_earnings_and_a_loss_requires_no_bur
 			System::inc_providers(&2);
 			assert_ok!(AccountCommitments::set_commitment(
 				RuntimeOrigin::signed(1),
-				Some(terms(30, 1_000)),
-				0,
-				0
+				Some(terms(30))
 			));
 			CommitmentsByDefaultAccount::<Test>::mutate(1, |record| {
 				record.transfer_in_value_in_microgons = 30;
@@ -745,12 +811,7 @@ fn ordinary_withdrawals_recover_principal_before_earnings() {
 	new_test_ext().execute_with(|| {
 		let wallet = RuntimeOrigin::signed(2);
 		assert_ok!(Balances::mint_into(&2, 120));
-		assert_ok!(AccountCommitments::set_commitment(
-			RuntimeOrigin::signed(1),
-			Some(terms(30, 1_000)),
-			0,
-			0
-		));
+		assert_ok!(AccountCommitments::set_commitment(RuntimeOrigin::signed(1), Some(terms(30))));
 		CommitmentsByDefaultAccount::<Test>::mutate(1, |record| {
 			record.transfer_in_value_in_microgons = 60;
 			record.investment_history_backfilled_to_block = Some(0);
@@ -800,12 +861,7 @@ fn sending_and_recommitting_withdrawals_repays_principal_across_the_account() {
 			assert_ok!(Balances::mint_into(&1, 65));
 			assert_ok!(Balances::mint_into(&sending_wallet, 55));
 			let owner = RuntimeOrigin::signed(1);
-			assert_ok!(AccountCommitments::set_commitment(
-				owner.clone(),
-				Some(terms(30, 1_000)),
-				0,
-				0
-			));
+			assert_ok!(AccountCommitments::set_commitment(owner.clone(), Some(terms(30))));
 			CommitmentsByDefaultAccount::<Test>::mutate(1, |record| {
 				record.transfer_in_value_in_microgons = 60;
 				record.investment_history_backfilled_to_block = Some(0);
@@ -845,424 +901,221 @@ fn sending_and_recommitting_withdrawals_repays_principal_across_the_account() {
 }
 
 #[test]
-fn repeated_edits_preserve_original_notice_and_cannot_lower_target_immediately() {
+fn repeated_shortening_and_opt_out_preserve_served_notice() {
 	new_test_ext().execute_with(|| {
 		let origin = RuntimeOrigin::signed(1);
-		assert_ok!(AccountCommitments::set_commitment(
-			origin.clone(),
-			Some(terms(365, 1_000_000_000_000)),
-			0,
-			0
-		));
-		assert_ok!(AccountCommitments::set_commitment(
-			origin.clone(),
-			Some(terms(90, 1_000_000_000_000)),
-			0,
-			0
-		));
-		assert_eq!(AccountCommitments::reward_share(&1), Permill::one());
-		CurrentFrame::set(2);
-		assert_eq!(effective_terms(1), Some(terms(364, 1_000_000_000_000)));
-		assert_eq!(AccountCommitments::reward_share(&1), Permill::from_parts(997_260));
-		assert_ok!(AccountCommitments::set_commitment(
-			origin.clone(),
-			Some(terms(30, 500_000_000_000)),
-			0,
-			0
-		));
-		CurrentFrame::set(101);
-		assert_eq!(AccountCommitments::reward_share(&1), Permill::from_parts(726_027));
-		assert_ok!(AccountCommitments::set_commitment(
-			origin.clone(),
-			Some(terms(30, 100_000_000_000)),
-			0,
-			0
-		));
-		assert_eq!(AccountCommitments::reward_share(&1), Permill::from_parts(726_027));
-		CurrentFrame::set(365);
-		assert_eq!(effective_terms(1), Some(terms(1, 1_000_000_000_000)));
-		assert_eq!(AccountCommitments::reward_share(&1), Permill::from_percent(1));
-		CurrentFrame::set(366);
-		assert_eq!(effective_terms(1), Some(terms(30, 100_000_000_000)));
-		assert_ok!(AccountCommitments::set_commitment(origin.clone(), None, 0, 0));
-		CurrentFrame::set(395);
-		assert_ok!(AccountCommitments::set_commitment(origin.clone(), None, 0, 0));
-		assert_eq!(effective_terms(1), Some(terms(1, 100_000_000_000)));
-		CurrentFrame::set(396);
-		assert_ok!(AccountCommitments::set_commitment(origin, None, 0, 0));
-		assert_eq!(CommitmentsByDefaultAccount::<Test>::get(1).commitment, None);
+		assert_ok!(AccountCommitments::set_commitment(origin.clone(), Some(terms(90))));
+		assert_ok!(AccountCommitments::set_commitment(origin.clone(), Some(terms(30))));
+		CurrentFrame::set(16);
+		assert_ok!(AccountCommitments::set_commitment(origin.clone(), Some(terms(30))));
+		assert_eq!(effective_terms(1), Some(terms(75)));
+		assert_eq!(AccountCommitments::reward_share(&1), Permill::from_parts(916_667));
+		CurrentFrame::set(61);
+		assert_eq!(effective_terms(1), Some(terms(30)));
+		assert_eq!(AccountCommitments::reward_share(&1), Permill::from_parts(666_667));
+		assert_ok!(AccountCommitments::set_commitment(origin.clone(), None));
+		CurrentFrame::set(90);
+		assert_ok!(AccountCommitments::set_commitment(origin, None));
+		assert_eq!(effective_terms(1), Some(terms(1)));
+		CurrentFrame::set(91);
+		assert_eq!(effective_terms(1), None);
+		assert_eq!(AccountCommitments::reward_share(&1), Permill::from_percent(50));
 	});
 }
 
 #[test]
-fn activation_samples_issuance_before_first_frame_enrollment() {
+fn activation_at_the_program_threshold_ends_it_without_enrollment() {
 	new_test_with_genesis::<Test>(|_| {}).execute_with(|| {
 		System::set_block_number(1);
-		Balances::mint_into(&5, 100 * MICROGONS_PER_ARGON).unwrap();
+		assert_ok!(Balances::mint_into(&5, ProgramExitCirculation::get()));
 		assert_ok!(AccountCommitments::activate(RuntimeOrigin::root()));
-		InvestmentHistoryBackfilledToBlock::<Test>::put(0);
-		let choice = terms(365, 500_000_000_000);
-		assert_ok!(AccountCommitments::set_commitment(
-			RuntimeOrigin::signed(1),
-			Some(choice),
-			0,
-			0
-		));
-		assert_eq!(CirculationAtFrameStart::<Test>::get(), Some(Balances::total_issuance()));
-		assert_eq!(AccountCommitments::reward_share(&1), Permill::from_percent(50));
-
-		start_frame(1, 5);
-		assert_eq!(AccountCommitments::reward_share(&1), Permill::from_percent(50));
+		assert_eq!(ProgramState::<Test>::get(), ProgramStatus::Ended);
+		assert_noop!(
+			AccountCommitments::set_commitment(RuntimeOrigin::signed(1), Some(terms(90))),
+			Error::<Test>::ProgramEnded
+		);
+		assert_noop!(
+			AccountCommitments::activate(RuntimeOrigin::root()),
+			Error::<Test>::AlreadyActivated
+		);
+		assert_eq!(AccountCommitments::reward_share(&1), Permill::one());
 	});
 }
 
 #[test]
-fn intra_frame_crossings_do_not_release_commitments_or_change_payouts() {
+fn intra_frame_crossings_do_not_end_the_program() {
 	new_test_ext().execute_with(|| {
-		let choice = terms(365, 500_000_000_000);
-		assert_ok!(AccountCommitments::set_commitment(
-			RuntimeOrigin::signed(1),
-			Some(choice),
-			0,
-			0
-		));
+		let choice = terms(30);
+		assert_ok!(AccountCommitments::set_commitment(RuntimeOrigin::signed(1), Some(choice)));
 		let opening = Balances::total_issuance();
 		let spike = ProgramExitCirculation::get() - opening;
-		Balances::mint_into(&5, spike).unwrap();
+		assert_ok!(Balances::mint_into(&5, spike));
 		System::set_block_number(2);
 		AccountCommitments::on_initialize(2);
 		assert_eq!(effective_terms(1), Some(choice));
-		assert_eq!(AccountCommitments::reward_share(&1), Permill::from_percent(50));
-
-		Balances::burn_from(&5, spike, Preservation::Preserve, Precision::Exact, Fortitude::Force)
-			.unwrap();
+		assert_eq!(AccountCommitments::reward_share(&1), Permill::from_parts(666_667));
+		assert_ok!(Balances::burn_from(
+			&5,
+			spike,
+			Preservation::Preserve,
+			Precision::Exact,
+			Fortitude::Force
+		));
 		start_frame(2, 4);
-		assert_eq!(CirculationAtFrameStart::<Test>::get(), Some(opening));
+		assert_eq!(ProgramState::<Test>::get(), ProgramStatus::Active);
 		assert_eq!(effective_terms(1), Some(choice));
-		assert_eq!(AccountCommitments::reward_share(&1), Permill::from_percent(50));
 	});
 }
 
 #[test]
-fn a_wallet_can_exit_at_its_target_or_keep_its_terms_if_circulation_falls() {
+fn a_frame_boundary_ends_commitments_permanently_even_if_supply_later_falls() {
 	new_test_ext().execute_with(|| {
-		let choice = terms(365, 500_000_000_000);
-		for owner in [1, 7] {
-			assert_ok!(AccountCommitments::set_commitment(
-				RuntimeOrigin::signed(owner),
-				Some(choice),
-				0,
-				0
-			));
-		}
-
-		let increase = choice.exit_circulation - Balances::total_issuance();
-		Balances::mint_into(&5, increase).unwrap();
+		assert_ok!(AccountCommitments::set_commitment(RuntimeOrigin::signed(1), Some(terms(365))));
+		let spike = ProgramExitCirculation::get() - Balances::total_issuance();
+		assert_ok!(Balances::mint_into(&5, spike));
 		start_frame(2, 2);
+		assert_eq!(ProgramState::<Test>::get(), ProgramStatus::Ended);
 		assert_eq!(effective_terms(1), None);
-		assert_eq!(AccountCommitments::reward_share(&1), Permill::from_percent(1));
-		assert_ok!(AccountCommitments::set_commitment(RuntimeOrigin::signed(7), None, 0, 0));
-
-		Balances::burn_from(
-			&5,
-			increase,
-			Preservation::Preserve,
-			Precision::Exact,
-			Fortitude::Force,
-		)
-		.unwrap();
-		start_frame(3, 3);
-		assert_eq!(effective_terms(1), Some(choice));
-		assert_eq!(AccountCommitments::reward_share(&1), Permill::from_percent(50));
-		assert_eq!(effective_terms(7), None);
-		assert_eq!(AccountCommitments::reward_share(&7), Permill::from_percent(1));
-	});
-}
-
-#[test]
-fn all_wallets_receive_full_rewards_while_circulation_meets_the_program_threshold() {
-	new_test_ext().execute_with(|| {
-		let choice = terms(365, 500_000_000_000);
-		assert_ok!(AccountCommitments::set_commitment(
-			RuntimeOrigin::signed(1),
-			Some(choice),
-			0,
-			0
-		));
-
-		let increase = ProgramExitCirculation::get() - Balances::total_issuance();
-		Balances::mint_into(&5, increase).unwrap();
-		start_frame(2, 2);
-		assert_eq!(AccountCommitments::reward_share(&2), Permill::one());
-		assert_eq!(AccountCommitments::reward_share(&7), Permill::one());
-
-		Balances::burn_from(
-			&5,
-			increase,
-			Preservation::Preserve,
-			Precision::Exact,
-			Fortitude::Force,
-		)
-		.unwrap();
-		start_frame(3, 3);
-		assert_eq!(AccountCommitments::reward_share(&2), Permill::from_percent(50));
-		assert_eq!(AccountCommitments::reward_share(&7), Permill::from_percent(1));
-	});
-}
-
-#[test]
-fn lower_notice_maximum_preserves_existing_terms_and_limits_their_time_multiplier() {
-	new_test_ext().execute_with(|| {
-		let owner = RuntimeOrigin::signed(1);
-		let choice = terms(365, 500_000_000_000);
-		assert_ok!(AccountCommitments::set_commitment(owner.clone(), Some(choice), 0, 0));
-
-		MaxNoticeFrames::set(90);
-		assert_eq!(effective_terms(1), Some(choice));
-		assert_eq!(AccountCommitments::reward_share(&1), Permill::from_percent(50));
-		assert_noop!(
-			AccountCommitments::set_commitment(
-				owner.clone(),
-				Some(terms(91, 500_000_000_000)),
-				0,
-				0
-			),
-			Error::<Test>::InvalidNotice
-		);
-		assert_ok!(AccountCommitments::set_commitment(
-			owner,
-			Some(terms(90, 500_000_000_000)),
-			0,
-			0
-		));
-		CurrentFrame::set(276);
-		assert_eq!(effective_terms(1), Some(terms(90, 500_000_000_000)));
-		assert_eq!(AccountCommitments::reward_share(&1), Permill::from_percent(50));
-	});
-}
-
-#[test]
-fn an_existing_commitment_can_exit_when_the_runtime_lowers_the_program_threshold() {
-	new_test_ext().execute_with(|| {
-		assert_ok!(AccountCommitments::set_commitment(
-			RuntimeOrigin::signed(1),
-			Some(terms(90, 1_000)),
-			0,
-			0
-		));
-		let supply = Balances::total_issuance();
-		ProgramExitCirculation::set(supply);
-		start_frame(2, 2);
-
-		assert_ok!(AccountCommitments::set_commitment(RuntimeOrigin::signed(1), None, 0, 0));
-		assert_eq!(CommitmentsByDefaultAccount::<Test>::get(1).commitment, None);
+		assert!(!AccountCommitments::is_fully_committed(&1).0);
 		assert_eq!(AccountCommitments::reward_share(&1), Permill::one());
+		assert_eq!(AccountCommitments::reward_share(&7), Permill::one());
+		assert_ok!(Balances::burn_from(
+			&5,
+			spike,
+			Preservation::Preserve,
+			Precision::Exact,
+			Fortitude::Force
+		));
+		start_frame(3, 3);
+		assert_eq!(ProgramState::<Test>::get(), ProgramStatus::Ended);
+		assert_eq!(effective_terms(1), None);
+		assert_eq!(AccountCommitments::reward_share(&7), Permill::one());
+		assert_noop!(
+			AccountCommitments::set_commitment(RuntimeOrigin::signed(1), Some(terms(30))),
+			Error::<Test>::ProgramEnded
+		);
 	});
 }
 
 #[test]
-fn a_wallet_can_link_after_serving_its_exit_notice() {
+fn linking_requires_an_equal_or_stronger_rolling_commitment() {
 	new_test_ext().execute_with(|| {
-		let choice = terms(90, 500);
-		assert_ok!(AccountCommitments::set_commitment(
-			RuntimeOrigin::signed(1),
-			Some(choice),
-			0,
-			0
-		));
-		assert_ok!(AccountCommitments::set_commitment(
-			RuntimeOrigin::signed(7),
-			Some(choice),
-			0,
-			0
-		));
+		let choice = terms(30);
+		assert_ok!(AccountCommitments::set_commitment(RuntimeOrigin::signed(1), Some(choice)));
+		assert_ok!(AccountCommitments::set_commitment(RuntimeOrigin::signed(7), Some(terms(90))));
+		assert_ok!(AccountCommitments::record_investment(&7, 60));
 		assert_noop!(
-			AccountCommitments::on_operational_registration(&1, &[1, 7]),
+			AccountCommitments::merge_account_records(&1, &[1, 7], false),
 			Error::<Test>::AccountAlreadyCommitted
 		);
-
-		assert_ok!(AccountCommitments::set_commitment(RuntimeOrigin::signed(7), None, 0, 0));
-		CurrentFrame::set(90);
+		assert_ok!(AccountCommitments::set_commitment(RuntimeOrigin::signed(7), None));
+		CurrentFrame::set(60);
 		assert_noop!(
-			AccountCommitments::on_operational_registration(&1, &[1, 7]),
+			AccountCommitments::merge_account_records(&1, &[1, 7], false),
 			Error::<Test>::AccountAlreadyCommitted
 		);
-
-		CurrentFrame::set(91);
-		assert_ok!(AccountCommitments::on_operational_registration(&1, &[1, 7]));
+		CurrentFrame::set(61);
+		assert_ok!(AccountCommitments::merge_account_records(&1, &[1, 7], false));
 		assert!(!CommitmentsByDefaultAccount::<Test>::contains_key(7));
 		assert_eq!(effective_terms(1), Some(choice));
+		assert_ok!(AccountCommitments::set_commitment(RuntimeOrigin::signed(8), Some(choice)));
+		assert_ok!(AccountCommitments::record_investment(&8, 10));
+		assert_ok!(AccountCommitments::merge_account_records(&1, &[8], false));
+		assert!(!CommitmentsByDefaultAccount::<Test>::contains_key(8));
+		assert_eq!(
+			CommitmentsByDefaultAccount::<Test>::get(1).available_investment_in_microgons(),
+			70
+		);
 	});
 }
 
 #[test]
-fn weak_notice_or_exit_target_limits_early_payouts() {
-	for (notice, exit, payout) in [
-		(30, 1_000_000_000_000, 82_194),
-		(180, 1_000_000_000_000, 493_152),
-		(365, 1_000_000_000_000, 1_000_000),
-		(365, 100_000_000, 10_002),
-		(30, 100_000_000, 10_002),
-	] {
-		new_test_ext().execute_with(|| {
-			let supply = 2_000_000 * MICROGONS_PER_ARGON;
-			Balances::mint_into(&5, supply - Balances::total_issuance()).unwrap();
-			start_frame(2, 2);
+fn return_share_is_linear_from_fifty_percent_to_full_at_ninety_days() {
+	new_test_ext().execute_with(|| {
+		assert_eq!(AccountCommitments::reward_share(&1), Permill::from_parts(500_000));
+		for (notice_frames, payout) in [
+			(1, 505_556),
+			(30, 666_667),
+			(45, 750_000),
+			(60, 833_333),
+			(90, 1_000_000),
+			(365, 1_000_000),
+		] {
 			assert_ok!(AccountCommitments::set_commitment(
 				RuntimeOrigin::signed(1),
-				Some(terms(notice, exit)),
-				0,
-				0
+				Some(terms(notice_frames))
 			));
 			assert_eq!(AccountCommitments::reward_share(&1), Permill::from_parts(payout));
-		});
-	}
-}
-
-#[test]
-fn existing_and_new_commitments_receive_the_same_rising_rate() {
-	new_test_ext().execute_with(|| {
-		let choice = terms(180, 1_000_000_000_000);
-		let initial = 2_000_000 * MICROGONS_PER_ARGON;
-		Balances::mint_into(&5, initial - Balances::total_issuance()).unwrap();
-		start_frame(2, 2);
-		assert_ok!(AccountCommitments::set_commitment(
-			RuntimeOrigin::signed(1),
-			Some(choice),
-			0,
-			0
-		));
-		assert_eq!(AccountCommitments::reward_share(&1), Permill::from_parts(493_152));
-
-		let halfway = 500_000_000_000 * MICROGONS_PER_ARGON;
-		Balances::mint_into(&5, halfway - Balances::total_issuance()).unwrap();
-		start_frame(3, 3);
-		assert_eq!(AccountCommitments::reward_share(&1), Permill::from_parts(746_575));
-		assert_eq!(AccountCommitments::reward_share(&7), Permill::from_percent(1));
-
-		let near_exit = 999_000_000_000 * MICROGONS_PER_ARGON;
-		Balances::mint_into(&5, near_exit - Balances::total_issuance()).unwrap();
-		start_frame(4, 4);
-		assert_ok!(AccountCommitments::set_commitment(
-			RuntimeOrigin::signed(7),
-			Some(choice),
-			0,
-			0
-		));
-		assert_eq!(AccountCommitments::reward_share(&1), Permill::from_parts(999_493));
-		assert_eq!(AccountCommitments::reward_share(&7), AccountCommitments::reward_share(&1));
-
-		let program_exit = ProgramExitCirculation::get();
-		Balances::mint_into(&5, program_exit - Balances::total_issuance()).unwrap();
-		start_frame(5, 5);
-		assert_eq!(AccountCommitments::reward_share(&1), Permill::one());
-		assert_eq!(AccountCommitments::reward_share(&7), Permill::one());
-		assert_eq!(AccountCommitments::reward_share(&9), Permill::one());
+			assert_ok!(AccountCommitments::set_commitment(RuntimeOrigin::signed(1), None));
+			CurrentFrame::set(CurrentFrame::get() + notice_frames);
+		}
 	});
 }
 
 #[test]
-fn repeating_a_lower_target_keeps_the_original_notice_deadline() {
+fn circulation_below_the_program_threshold_does_not_change_returns() {
+	new_test_ext().execute_with(|| {
+		assert_ok!(AccountCommitments::set_commitment(RuntimeOrigin::signed(1), Some(terms(30))));
+		for supply in [2_000_000, 500_000_000_000, 999_000_000_000] {
+			assert_ok!(Balances::mint_into(
+				&5,
+				supply * MICROGONS_PER_ARGON - Balances::total_issuance()
+			));
+			start_frame(CurrentFrame::get() + 1, System::block_number() + 1);
+			assert_ok!(AccountCommitments::set_commitment(
+				RuntimeOrigin::signed(7),
+				Some(terms(30))
+			));
+			assert_eq!(AccountCommitments::reward_share(&1), Permill::from_parts(666_667));
+			assert_eq!(AccountCommitments::reward_share(&7), AccountCommitments::reward_share(&1));
+			assert_eq!(AccountCommitments::reward_share(&9), Permill::from_percent(50));
+		}
+	});
+}
+
+#[test]
+fn invalid_notice_changes_leave_the_current_commitment_in_force() {
 	new_test_ext().execute_with(|| {
 		let owner = RuntimeOrigin::signed(1);
-		let next = terms(90, 200);
-		assert_ok!(AccountCommitments::set_commitment(owner.clone(), Some(terms(30, 2_000)), 0, 0));
-		assert_ok!(AccountCommitments::set_commitment(owner.clone(), Some(next), 0, 0));
-
-		let extra = 150 * MICROGONS_PER_ARGON;
-		Balances::mint_into(&5, extra).unwrap();
-		start_frame(2, 2);
-		Balances::burn_from(&5, extra, Preservation::Preserve, Precision::Exact, Fortitude::Force)
-			.unwrap();
-		start_frame(3, 3);
-
-		assert_ok!(AccountCommitments::set_commitment(owner, Some(next), 0, 0));
-		assert_eq!(effective_terms(1), Some(terms(28, 2_000)));
-		CurrentFrame::set(31);
-		assert_eq!(effective_terms(1), Some(next));
-	});
-}
-
-#[test]
-fn short_notices_and_small_unrounded_exit_targets_are_valid() {
-	new_test_ext().execute_with(|| {
-		let supply = 2_000_000 * MICROGONS_PER_ARGON;
-		Balances::mint_into(&5, supply - Balances::total_issuance()).unwrap();
-		start_frame(2, 2);
-
-		let choice = CommitmentTerms { notice_frames: 1, exit_circulation: supply + 1 };
-		assert_ok!(AccountCommitments::set_commitment(
-			RuntimeOrigin::signed(1),
-			Some(choice),
-			0,
-			0
-		));
-		assert_eq!(effective_terms(1), Some(choice));
-	});
-}
-
-#[test]
-fn invalid_changes_leave_the_current_commitment_in_force() {
-	new_test_ext().execute_with(|| {
-		let owner = RuntimeOrigin::signed(1);
-		let choice = terms(90, 1_000);
-		assert_ok!(AccountCommitments::set_commitment(owner.clone(), Some(choice), 0, 0));
-		for (bad, error) in [
-			(terms(0, 1_000), Error::<Test>::InvalidNotice),
-			(terms(366, 1_000), Error::<Test>::InvalidNotice),
-			(terms(90, 100), Error::<Test>::InvalidExitCirculation),
-			(terms(90, 1_000_000_000_001), Error::<Test>::InvalidExitCirculation),
-		] {
-			assert_noop!(AccountCommitments::set_commitment(owner.clone(), Some(bad), 0, 0), error);
+		let choice = terms(90);
+		assert_ok!(AccountCommitments::set_commitment(owner.clone(), Some(choice)));
+		for notice in [0, 366] {
+			assert_noop!(
+				AccountCommitments::set_commitment(owner.clone(), Some(terms(notice))),
+				Error::<Test>::InvalidNotice
+			);
 		}
 		assert_eq!(effective_terms(1), Some(choice));
 	});
 }
 
 #[test]
-fn released_commitments_are_cleared_only_when_all_members_can_link() {
+fn released_commitments_are_merged_only_when_all_members_can_link() {
 	new_test_ext().execute_with(|| {
 		CommitmentsByDefaultAccount::<Test>::mutate(7, |record| {
 			record.transfer_in_value_in_microgons = 60
 		});
-		assert_ok!(AccountCommitments::set_commitment(
-			RuntimeOrigin::signed(7),
-			Some(terms(90, 200)),
-			0,
-			0
-		));
-		assert_ok!(AccountCommitments::set_commitment(
-			RuntimeOrigin::signed(8),
-			Some(terms(90, 300)),
-			0,
-			0
-		));
-
-		Balances::mint_into(&5, 100 * MICROGONS_PER_ARGON).unwrap();
-		start_frame(2, 2);
+		for (member, notice) in [(7, 30), (8, 60)] {
+			assert_ok!(AccountCommitments::set_commitment(
+				RuntimeOrigin::signed(member),
+				Some(terms(notice))
+			));
+			assert_ok!(AccountCommitments::set_commitment(RuntimeOrigin::signed(member), None));
+		}
+		start_frame(31, 2);
 		assert_noop!(
-			AccountCommitments::on_operational_registration(&1, &[7, 1, 8]),
+			AccountCommitments::merge_account_records(&1, &[7, 1, 8], false),
 			Error::<Test>::AccountAlreadyCommitted
 		);
-
-		Balances::mint_into(&5, 100 * MICROGONS_PER_ARGON).unwrap();
-		start_frame(3, 3);
-		assert_ok!(AccountCommitments::on_operational_registration(&1, &[7, 1, 8]));
+		start_frame(61, 3);
+		assert_ok!(AccountCommitments::merge_account_records(&1, &[7, 1, 8], false));
 		assert!(!CommitmentsByDefaultAccount::<Test>::contains_key(7));
 		assert!(!CommitmentsByDefaultAccount::<Test>::contains_key(8));
 		assert_eq!(
 			CommitmentsByDefaultAccount::<Test>::get(1).available_investment_in_microgons(),
 			60
 		);
-		assert_noop!(
-			AccountCommitments::set_commitment(
-				RuntimeOrigin::signed(1),
-				Some(terms(90, 500)),
-				1,
-				0
-			),
-			Error::<Test>::WithdrawableFundsOnlyAtSignup
-		);
+		assert_ok!(AccountCommitments::set_commitment(RuntimeOrigin::signed(1), Some(terms(90))));
 	});
 }
 
@@ -1285,7 +1138,7 @@ fn linking_counts_investment_and_transfer_history_once_per_wallet() {
 			record.transfer_out_value_in_microgons = 50;
 		});
 
-		assert_ok!(AccountCommitments::on_operational_registration(&1, &[7, 1, 7, 8]));
+		assert_ok!(AccountCommitments::merge_account_records(&1, &[7, 1, 7, 8], false));
 		assert!(!CommitmentsByDefaultAccount::<Test>::contains_key(7));
 		assert!(!CommitmentsByDefaultAccount::<Test>::contains_key(8));
 		assert_eq!(
@@ -1293,7 +1146,7 @@ fn linking_counts_investment_and_transfer_history_once_per_wallet() {
 			Some(0)
 		);
 		assert_eq!(CommitmentsByDefaultAccount::<Test>::get(1).forfeited_earnings_in_microgons, 7);
-		assert_ok!(AccountCommitments::set_commitment(RuntimeOrigin::signed(1), None, 0, 0));
+		assert_ok!(AccountCommitments::set_commitment(RuntimeOrigin::signed(1), None));
 		assert_eq!(
 			CommitmentsByDefaultAccount::<Test>::get(1).available_investment_in_microgons(),
 			100
@@ -1315,12 +1168,7 @@ fn paid_referrals_are_held_by_the_claimant_and_can_be_sent_or_recommitted() {
 		assert_eq!(Balances::balance_on_hold(&reason, &2), 0);
 
 		assert_ok!(AccountCommitments::record_investment(&1, 100));
-		assert_ok!(AccountCommitments::set_commitment(
-			RuntimeOrigin::signed(1),
-			Some(terms(30, 1_000)),
-			0,
-			0,
-		));
+		assert_ok!(AccountCommitments::set_commitment(RuntimeOrigin::signed(1), Some(terms(30))));
 		assert_ok!(AccountCommitments::on_referral_reward_paid(&2, 15));
 		assert_eq!(Balances::balance_on_hold(&reason, &2), 15);
 		assert!(<Balances as ReservableCurrency<u64>>::reserve(&2, 5).is_err());
@@ -1357,7 +1205,7 @@ fn paid_referrals_are_held_by_the_claimant_and_can_be_sent_or_recommitted() {
 			95
 		);
 
-		assert_ok!(AccountCommitments::set_commitment(RuntimeOrigin::signed(1), None, 0, 0));
+		assert_ok!(AccountCommitments::set_commitment(RuntimeOrigin::signed(1), None));
 		assert_ok!(AccountCommitments::on_referral_reward_paid(&2, 3));
 		assert_eq!(Balances::balance_on_hold(&reason, &2), 3);
 		CurrentFrame::set(31);
@@ -1367,7 +1215,7 @@ fn paid_referrals_are_held_by_the_claimant_and_can_be_sent_or_recommitted() {
 }
 
 #[test]
-fn a_notice_reserves_only_the_requested_asset_and_preserves_the_remaining_commitment() {
+fn both_asset_notices_and_payments_preserve_the_commitment() {
 	new_test_ext().execute_with(|| {
 		let origin = RuntimeOrigin::signed(2);
 		assert_ok!(Balances::mint_into(&2, 501));
@@ -1376,12 +1224,7 @@ fn a_notice_reserves_only_the_requested_asset_and_preserves_the_remaining_commit
 			record.transfer_in_value_in_microgons = 702;
 		});
 		PreviousArgonotQuote::set(Some(3 * MICROGONS_PER_ARGON));
-		assert_ok!(AccountCommitments::set_commitment(
-			RuntimeOrigin::signed(1),
-			Some(terms(90, 10_000)),
-			0,
-			0
-		));
+		assert_ok!(AccountCommitments::set_commitment(RuntimeOrigin::signed(1), Some(terms(90))));
 		let share = AccountCommitments::reward_share(&2);
 
 		assert_ok!(AccountCommitments::request_withdrawable_funds(
@@ -1394,22 +1237,13 @@ fn a_notice_reserves_only_the_requested_asset_and_preserves_the_remaining_commit
 			AssetKind::Argon,
 			40
 		));
-		assert_ok!(AccountCommitments::request_withdrawable_funds(
-			origin.clone(),
-			AssetKind::Argonot,
-			50
-		));
 		let reason = HoldReason::WithdrawableFunds.into();
 		assert_eq!(Balances::balance_on_hold(&reason, &2), 100);
-		assert_eq!(Ownership::balance_on_hold(&reason, &2), 50);
+		assert_eq!(Ownership::balance_on_hold(&reason, &2), 0);
 		assert_eq!(Balances::balance(&2), 401);
 		assert_eq!(
 			CommitmentsByDefaultAccount::<Test>::get(1).available_investment_in_microgons(),
-			452
-		);
-		assert_eq!(
-			WithdrawableFundsByAccountAndMaturityFrame::<Test>::get(2, (AssetKind::Argonot, 91)),
-			Some(WithdrawableFunds { amount: 50, value_in_microgons: 150 })
+			602
 		);
 
 		let pay = |amount| {
@@ -1436,7 +1270,7 @@ fn a_notice_reserves_only_the_requested_asset_and_preserves_the_remaining_commit
 		assert_eq!(AccountCommitments::reward_share(&2), share);
 		assert_eq!(
 			CommitmentsByDefaultAccount::<Test>::get(1).available_investment_in_microgons(),
-			452
+			602
 		);
 		assert_noop!(
 			TransactionalCall::from(pay(1)).dispatch(origin.clone()),
@@ -1444,17 +1278,18 @@ fn a_notice_reserves_only_the_requested_asset_and_preserves_the_remaining_commit
 		);
 
 		PreviousArgonotQuote::set(Some(7 * MICROGONS_PER_ARGON));
-		assert_ok!(AccountCommitments::commit_withdrawable_funds(
-			origin.clone(),
-			AssetKind::Argonot,
-			20
-		));
-		assert_eq!(
-			CommitmentsByDefaultAccount::<Test>::get(1).available_investment_in_microgons(),
-			512
-		);
 		let pay_argonot =
 			RuntimeCall::Ownership(BalancesCall::transfer_keep_alive { dest: 7, value: 30 });
+		assert_noop!(
+			TransactionalCall::from(pay_argonot.clone()).dispatch(origin.clone()),
+			Error::<Test>::InsufficientNotice
+		);
+		assert_ok!(AccountCommitments::request_withdrawable_funds(
+			origin.clone(),
+			AssetKind::Argonot,
+			30
+		));
+		CurrentFrame::set(181);
 		assert_ok!(TransactionalCall::from(pay_argonot).dispatch(origin));
 		assert_eq!(Ownership::balance(&7), 30);
 		assert_eq!(Ownership::balance_on_hold(&reason, &2), 0);
@@ -1480,15 +1315,15 @@ fn a_failed_payment_preserves_the_notice_and_a_reached_target_releases_it_early(
 		CommitmentsByDefaultAccount::<Test>::mutate(1, |record| {
 			record.transfer_in_value_in_microgons = 200;
 		});
-		let choice = terms(30, 1_000);
-		assert_ok!(AccountCommitments::set_commitment(origin.clone(), Some(choice), 0, 0));
+		let choice = terms(30);
+		assert_ok!(AccountCommitments::set_commitment(origin.clone(), Some(choice)));
 		assert_ok!(Balances::mint_into(&1, 501));
 		assert_ok!(AccountCommitments::request_withdrawable_funds(
 			origin.clone(),
 			AssetKind::Argon,
 			100
 		));
-		CirculationAtFrameStart::<Test>::put(choice.exit_circulation);
+		ProgramState::<Test>::put(ProgramStatus::Ended);
 
 		let blocked = RuntimeCall::System(frame_system::Call::remark { remark: vec![] });
 		assert_ok!(TransactionalCall::from(blocked).dispatch(origin.clone()));
@@ -1517,80 +1352,103 @@ fn a_failed_payment_preserves_the_notice_and_a_reached_target_releases_it_early(
 }
 
 #[test]
-fn fractional_argonot_notices_round_principal_up_at_approval() {
+fn argonot_outflows_reduce_principal_before_burn_and_exit_now() {
 	new_test_ext().execute_with(|| {
-		let wallet = RuntimeOrigin::signed(2);
-		let choice = terms(30, 1_000);
-		PreviousArgonotQuote::set(Some(MICROGONS_PER_ARGON / 2));
-		assert_ok!(Ownership::mint_into(&2, 20_000));
-		assert_ok!(AccountCommitments::set_commitment(
+		assert_ok!(Balances::mint_into(&1, 201));
+		assert_ok!(Ownership::mint_into(&2, 100));
+		PreviousArgonotQuote::set(Some(2 * MICROGONS_PER_ARGON));
+		assert_ok!(AccountCommitments::record_investment(&1, 200));
+		assert_ok!(AccountCommitments::set_commitment(RuntimeOrigin::signed(1), Some(terms(365))));
+
+		let internal =
+			RuntimeCall::Ownership(BalancesCall::transfer_keep_alive { dest: 1, value: 10 });
+		assert_ok!(TransactionalCall::from(internal).dispatch(RuntimeOrigin::signed(2)));
+		assert_eq!(CommitmentsByDefaultAccount::<Test>::get(1).transfer_out_value_in_microgons, 0);
+
+		let external =
+			RuntimeCall::Ownership(BalancesCall::transfer_keep_alive { dest: 7, value: 50 });
+		assert_noop!(
+			TransactionalCall::from(external.clone()).dispatch(RuntimeOrigin::signed(2)),
+			Error::<Test>::InsufficientNotice
+		);
+		assert_ok!(AccountCommitments::request_withdrawable_funds(
+			RuntimeOrigin::signed(2),
+			AssetKind::Argonot,
+			50
+		));
+		CurrentFrame::set(366);
+		assert_ok!(TransactionalCall::from(external).dispatch(RuntimeOrigin::signed(2)));
+		let record = CommitmentsByDefaultAccount::<Test>::get(1);
+		assert_eq!(record.transfer_out_value_in_microgons, 100);
+		assert_eq!(record.available_investment_in_microgons(), 100);
+		assert_eq!(WithdrawalNoticeSlotsByAccount::<Test>::get(2), 0);
+		assert_eq!(Ownership::balance_on_hold(&HoldReason::WithdrawableFunds.into(), &2), 0);
+		assert_eq!(CommitmentsByDefaultAccount::<Test>::get(7).transfer_in_value_in_microgons, 100);
+
+		// The group has 301 of value and 100 principal left: exiting 50 burns ceil(50 * 201 / 100).
+		assert_noop!(
+			AccountCommitments::approve_principal_exit(
+				RuntimeOrigin::signed(1),
+				AssetKind::Argon,
+				50,
+				100,
+				0
+			),
+			Error::<Test>::InsufficientForfeiture
+		);
+		assert_ok!(AccountCommitments::approve_principal_exit(
 			RuntimeOrigin::signed(1),
-			Some(choice),
-			0,
+			AssetKind::Argon,
+			50,
+			101,
 			0
 		));
-		CommitmentsByDefaultAccount::<Test>::mutate(1, |record| {
-			record.transfer_in_value_in_microgons = 10_000;
-		});
-
-		// Each notice recovers investment at the approval price, rounded up to a microgon.
-		for remaining in [9_999, 9_998] {
-			assert_ok!(AccountCommitments::request_withdrawable_funds(
-				wallet.clone(),
-				AssetKind::Argonot,
-				1
-			));
-			assert_eq!(
-				CommitmentsByDefaultAccount::<Test>::get(1).available_investment_in_microgons(),
-				remaining
-			);
-		}
-		assert_eq!(
-			WithdrawableFundsByAccountAndMaturityFrame::<Test>::get(2, (AssetKind::Argonot, 31)),
-			Some(WithdrawableFunds { amount: 2, value_in_microgons: 2 })
-		);
-
-		CirculationAtFrameStart::<Test>::put(choice.exit_circulation);
-		assert_ok!(AccountCommitments::commit_withdrawable_funds(wallet, AssetKind::Argonot, 2));
-		assert_eq!(Ownership::balance_on_hold(&HoldReason::WithdrawableFunds.into(), &2), 0);
-		assert_eq!(
-			CommitmentsByDefaultAccount::<Test>::get(1).available_investment_in_microgons(),
-			10_000
-		);
+		let record = CommitmentsByDefaultAccount::<Test>::get(1);
+		assert_eq!(record.forfeited_earnings_in_microgons, 101);
+		assert_eq!(record.available_investment_in_microgons(), 50);
 	});
 }
 
 #[test]
-fn repeated_partial_argonot_payments_consume_their_reserved_principal() {
+fn argonot_payments_round_external_outflows_up_after_notice() {
 	new_test_ext().execute_with(|| {
-		let wallet = RuntimeOrigin::signed(2);
 		PreviousArgonotQuote::set(Some(MICROGONS_PER_ARGON / 2));
 		assert_ok!(Ownership::mint_into(&2, 5));
-		assert_ok!(AccountCommitments::set_commitment(
-			RuntimeOrigin::signed(1),
-			Some(terms(1, 1_000)),
-			0,
-			0
-		));
-		CommitmentsByDefaultAccount::<Test>::mutate(1, |record| {
-			record.transfer_in_value_in_microgons = 2
-		});
+		assert_ok!(AccountCommitments::record_investment(&1, 2));
+		assert_ok!(AccountCommitments::set_commitment(RuntimeOrigin::signed(1), Some(terms(365))));
+		let payment =
+			RuntimeCall::Ownership(BalancesCall::transfer_keep_alive { dest: 7, value: 1 });
 		assert_ok!(AccountCommitments::request_withdrawable_funds(
-			wallet.clone(),
+			RuntimeOrigin::signed(2),
 			AssetKind::Argonot,
-			4
+			2
 		));
-		CurrentFrame::set(2);
-		for _ in 0..2 {
-			let call =
-				RuntimeCall::Ownership(BalancesCall::transfer_keep_alive { dest: 7, value: 1 });
-			assert_ok!(TransactionalCall::from(call).dispatch(wallet.clone()));
+		CurrentFrame::set(366);
+		for outflow in [1, 2] {
+			assert_ok!(TransactionalCall::from(payment.clone()).dispatch(RuntimeOrigin::signed(2)));
+			assert_eq!(
+				CommitmentsByDefaultAccount::<Test>::get(1).transfer_out_value_in_microgons,
+				outflow
+			);
+			assert_eq!(WithdrawalNoticeSlotsByAccount::<Test>::get(2), u32::from(outflow == 1));
 		}
-		assert_ok!(AccountCommitments::commit_withdrawable_funds(wallet, AssetKind::Argonot, 2));
 		assert_eq!(
 			CommitmentsByDefaultAccount::<Test>::get(1).available_investment_in_microgons(),
 			0
 		);
+		assert!(AccountCommitments::is_fully_committed(&2).0);
+		assert_ok!(AccountCommitments::request_withdrawable_funds(
+			RuntimeOrigin::signed(2),
+			AssetKind::Argonot,
+			1
+		));
+		CurrentFrame::set(731);
+		PreviousArgonotQuote::set(None);
+		assert_noop!(
+			TransactionalCall::from(payment).dispatch(RuntimeOrigin::signed(2)),
+			Error::<Test>::MissingArgonotPrice
+		);
+		assert_eq!(Ownership::total_balance(&2), 3);
 	});
 }
 
@@ -1601,12 +1459,7 @@ fn partial_recommitments_restore_the_original_principal_and_rounding_remainder()
 		CommitmentsByDefaultAccount::<Test>::mutate(1, |record| {
 			record.transfer_in_value_in_microgons = 2;
 		});
-		assert_ok!(AccountCommitments::set_commitment(
-			RuntimeOrigin::signed(1),
-			Some(terms(1, 1_000)),
-			0,
-			0
-		));
+		assert_ok!(AccountCommitments::set_commitment(RuntimeOrigin::signed(1), Some(terms(1))));
 		assert_ok!(AccountCommitments::request_withdrawable_funds(
 			RuntimeOrigin::signed(2),
 			AssetKind::Argon,
@@ -1658,9 +1511,7 @@ fn transfer_all_preserves_the_existential_deposit_and_unused_frozen_notices() {
 			}
 			assert_ok!(AccountCommitments::set_commitment(
 				RuntimeOrigin::signed(1),
-				Some(terms(1, 1_000)),
-				0,
-				0
+				Some(terms(1))
 			));
 			assert_ok!(AccountCommitments::request_withdrawable_funds(
 				RuntimeOrigin::signed(2),
@@ -1699,14 +1550,9 @@ fn transfer_all_preserves_the_existential_deposit_and_unused_frozen_notices() {
 #[test]
 fn refunding_loose_funds_cannot_restore_principal_repaid_by_another_wallet() {
 	new_test_ext().execute_with(|| {
-		let choice = terms(30, 1_000);
+		let choice = terms(30);
 		assert_ok!(Balances::mint_into(&1, 61));
-		assert_ok!(AccountCommitments::set_commitment(
-			RuntimeOrigin::signed(1),
-			Some(choice),
-			0,
-			0
-		));
+		assert_ok!(AccountCommitments::set_commitment(RuntimeOrigin::signed(1), Some(choice)));
 		CommitmentsByDefaultAccount::<Test>::mutate(1, |record| {
 			record.transfer_in_value_in_microgons = 60
 		});
@@ -1715,7 +1561,7 @@ fn refunding_loose_funds_cannot_restore_principal_repaid_by_another_wallet() {
 			AssetKind::Argon,
 			60
 		));
-		CirculationAtFrameStart::<Test>::put(choice.exit_circulation);
+		ProgramState::<Test>::put(ProgramStatus::Ended);
 
 		// A second wallet has a loose transfer in flight when the first wallet spends its notice.
 		let id = WithdrawalTransferId::Localchain(1);
@@ -1787,149 +1633,120 @@ fn legacy_gateway_refund_and_history_import_can_arrive_in_either_order() {
 
 #[test]
 fn a_full_notice_refund_stays_spendable_after_a_failed_hold_and_retry() {
-	for asset in [AssetKind::Argon, AssetKind::Argonot] {
-		new_test_ext().execute_with(|| {
-			let notices = <<Test as Config>::MaxWithdrawalNotices as Get<u32>>::get();
-			let total = Balance::from(notices) * 10;
-			CurrentFrame::set(FrameId::from(notices));
-			assert_ok!(AccountCommitments::set_commitment(
-				RuntimeOrigin::signed(1),
-				Some(terms(30, 1_000)),
-				0,
-				0,
-			));
-			CommitmentsByDefaultAccount::<Test>::mutate(1, |record| {
-				record.transfer_in_value_in_microgons = total * 2;
-				record.reserved_withdrawable_value_in_microgons = total;
-			});
-			let id = WithdrawalTransferId::Gateway(H256::repeat_byte(8));
-			PendingWithdrawalsByTransferId::<Test>::insert(
-				id,
-				PendingWithdrawal::<Test> {
-					account: 2,
-					asset,
-					value_in_microgons: total,
-					funds_by_maturity_frame: (0..notices)
-						.map(|frame| {
-							(
-								FrameId::from(frame),
-								WithdrawableFunds { amount: 10, value_in_microgons: 10 },
-							)
-						})
-						.collect::<Vec<_>>()
-						.try_into()
-						.unwrap(),
-					additional_reserved_value_in_microgons: 0,
-				},
-			);
-			WithdrawalNoticeSlotsByAccount::<Test>::insert(2, notices);
-
-			// A failed refund cannot consume the reservation or leave a partial notice behind.
-			assert!(AccountCommitments::refund_withdrawal(id).is_err());
-			assert!(PendingWithdrawalsByTransferId::<Test>::contains_key(id));
-			assert_eq!(
-				WithdrawableFundsByAccountAndMaturityFrame::<Test>::iter_prefix(2).count(),
-				0
-			);
-			assert_eq!(WithdrawalNoticeSlotsByAccount::<Test>::get(2), notices);
-
-			let call = match asset {
-				AssetKind::Argon => {
-					assert_ok!(Balances::mint_into(&2, total + 1));
-					RuntimeCall::Balances(BalancesCall::transfer_keep_alive {
-						dest: 7,
-						value: total,
-					})
-				},
-				AssetKind::Argonot => {
-					assert_ok!(Ownership::mint_into(&2, total + 1));
-					RuntimeCall::Ownership(BalancesCall::transfer_keep_alive {
-						dest: 7,
-						value: total,
-					})
-				},
-			};
-			assert_ok!(AccountCommitments::refund_withdrawal(id));
-			assert_ok!(AccountCommitments::refund_withdrawal(id));
-			assert_eq!(WithdrawalNoticeSlotsByAccount::<Test>::get(2), 1);
-			assert_eq!(
-				WithdrawableFundsByAccountAndMaturityFrame::<Test>::iter_prefix(2).count(),
-				1
-			);
-			assert_eq!(
-				CommitmentsByDefaultAccount::<Test>::get(1)
-					.reserved_withdrawable_value_in_microgons,
-				total,
-			);
-
-			assert_ok!(TransactionalCall::from(call).dispatch(RuntimeOrigin::signed(2)));
-			assert_eq!(WithdrawalNoticeSlotsByAccount::<Test>::get(2), 0);
-			let record = CommitmentsByDefaultAccount::<Test>::get(1);
-			assert_eq!(record.reserved_withdrawable_value_in_microgons, 0);
-			assert_eq!(record.transfer_out_value_in_microgons, total);
+	let asset = AssetKind::Argon;
+	new_test_ext().execute_with(|| {
+		let notices = <<Test as Config>::MaxWithdrawalNotices as Get<u32>>::get();
+		let total = Balance::from(notices) * 10;
+		CurrentFrame::set(FrameId::from(notices));
+		assert_ok!(AccountCommitments::set_commitment(RuntimeOrigin::signed(1), Some(terms(30))));
+		CommitmentsByDefaultAccount::<Test>::mutate(1, |record| {
+			record.transfer_in_value_in_microgons = total * 2;
+			record.reserved_withdrawable_value_in_microgons = total;
 		});
-	}
+		let id = WithdrawalTransferId::Gateway(H256::repeat_byte(8));
+		PendingWithdrawalsByTransferId::<Test>::insert(
+			id,
+			PendingWithdrawal::<Test> {
+				account: 2,
+				asset,
+				value_in_microgons: total,
+				funds_by_maturity_frame: (0..notices)
+					.map(|frame| {
+						(
+							FrameId::from(frame),
+							WithdrawableFunds { amount: 10, value_in_microgons: 10 },
+						)
+					})
+					.collect::<Vec<_>>()
+					.try_into()
+					.unwrap(),
+				additional_reserved_value_in_microgons: 0,
+			},
+		);
+		WithdrawalNoticeSlotsByAccount::<Test>::insert(2, notices);
+
+		// A failed refund cannot consume the reservation or leave a partial notice behind.
+		assert!(AccountCommitments::refund_withdrawal(id).is_err());
+		assert!(PendingWithdrawalsByTransferId::<Test>::contains_key(id));
+		assert_eq!(WithdrawableFundsByAccountAndMaturityFrame::<Test>::iter_prefix(2).count(), 0);
+		assert_eq!(WithdrawalNoticeSlotsByAccount::<Test>::get(2), notices);
+
+		assert_ok!(Balances::mint_into(&2, total + 1));
+		let call =
+			RuntimeCall::Balances(BalancesCall::transfer_keep_alive { dest: 7, value: total });
+		assert_ok!(AccountCommitments::refund_withdrawal(id));
+		assert_ok!(AccountCommitments::refund_withdrawal(id));
+		assert_eq!(WithdrawalNoticeSlotsByAccount::<Test>::get(2), 1);
+		assert_eq!(WithdrawableFundsByAccountAndMaturityFrame::<Test>::iter_prefix(2).count(), 1);
+		assert_eq!(
+			CommitmentsByDefaultAccount::<Test>::get(1).reserved_withdrawable_value_in_microgons,
+			total,
+		);
+
+		assert_ok!(TransactionalCall::from(call).dispatch(RuntimeOrigin::signed(2)));
+		assert_eq!(WithdrawalNoticeSlotsByAccount::<Test>::get(2), 0);
+		let record = CommitmentsByDefaultAccount::<Test>::get(1);
+		assert_eq!(record.reserved_withdrawable_value_in_microgons, 0);
+		assert_eq!(record.transfer_out_value_in_microgons, total);
+	});
 }
 
 #[test]
 fn gateway_requests_from_before_the_fee_exemption_keep_their_full_notice_reservation() {
-	for asset in [AssetKind::Argon, AssetKind::Argonot] {
-		for finalized in [false, true] {
-			new_test_ext().execute_with(|| {
-				assert_ok!(Balances::mint_into(&2, 20_301));
-				assert_ok!(Ownership::mint_into(&2, 20_301));
-				let id = WithdrawalTransferId::Gateway(H256::repeat_byte(7));
-				// The previous producer consumed notices for 20,000 principal plus a 300 fee.
-				// Encode its stored fields independently of the current PendingWithdrawal type.
-				let snapshot = (
-					2u64,
-					asset,
-					20_300u128,
-					vec![(1u64, WithdrawableFunds { amount: 20_300, value_in_microgons: 20_300 })],
-					0u128,
-				)
-					.encode();
-				frame_support::storage::unhashed::put_raw(
-					&PendingWithdrawalsByTransferId::<Test>::hashed_key_for(id),
-					&snapshot,
-				);
-				WithdrawalNoticeSlotsByAccount::<Test>::insert(2, 1);
-				CommitmentsByDefaultAccount::<Test>::mutate(1, |record| {
-					record.transfer_in_value_in_microgons = 30_000;
-					record.reserved_withdrawable_value_in_microgons = 20_300;
-				});
-				PreviousArgonotQuote::set(None);
-
-				if finalized {
-					AccountCommitments::finalize_withdrawal(id);
-					let record = CommitmentsByDefaultAccount::<Test>::get(1);
-					assert_eq!(record.transfer_out_value_in_microgons, 20_300);
-					assert_eq!(record.reserved_withdrawable_value_in_microgons, 0);
-					assert_eq!(WithdrawalNoticeSlotsByAccount::<Test>::get(2), 0);
-				} else {
-					assert_ok!(AccountCommitments::refund_withdrawal(id));
-					assert_eq!(
-						WithdrawableFundsByAccountAndMaturityFrame::<Test>::get(2, (asset, 1))
-							.unwrap()
-							.amount,
-						20_300
-					);
-					let reason = HoldReason::WithdrawableFunds.into();
-					match asset {
-						AssetKind::Argon =>
-							assert_eq!(Balances::balance_on_hold(&reason, &2), 20_300),
-						AssetKind::Argonot =>
-							assert_eq!(Ownership::balance_on_hold(&reason, &2), 20_300),
-					}
-					let record = CommitmentsByDefaultAccount::<Test>::get(1);
-					assert_eq!(record.transfer_in_value_in_microgons, 30_000);
-					assert_eq!(record.transfer_out_value_in_microgons, 0);
-					assert_eq!(record.reserved_withdrawable_value_in_microgons, 20_300);
-					assert_eq!(WithdrawalNoticeSlotsByAccount::<Test>::get(2), 1);
-				}
-				assert!(!PendingWithdrawalsByTransferId::<Test>::contains_key(id));
+	let asset = AssetKind::Argon;
+	for finalized in [false, true] {
+		new_test_ext().execute_with(|| {
+			assert_ok!(Balances::mint_into(&2, 20_301));
+			assert_ok!(Ownership::mint_into(&2, 20_301));
+			let id = WithdrawalTransferId::Gateway(H256::repeat_byte(7));
+			// The previous producer consumed notices for 20,000 principal plus a 300 fee.
+			// Encode its stored fields independently of the current PendingWithdrawal type.
+			let snapshot = (
+				2u64,
+				asset,
+				20_300u128,
+				vec![(1u64, WithdrawableFunds { amount: 20_300, value_in_microgons: 20_300 })],
+				0u128,
+			)
+				.encode();
+			frame_support::storage::unhashed::put_raw(
+				&PendingWithdrawalsByTransferId::<Test>::hashed_key_for(id),
+				&snapshot,
+			);
+			WithdrawalNoticeSlotsByAccount::<Test>::insert(2, 1);
+			CommitmentsByDefaultAccount::<Test>::mutate(1, |record| {
+				record.transfer_in_value_in_microgons = 30_000;
+				record.reserved_withdrawable_value_in_microgons = 20_300;
 			});
-		}
+			PreviousArgonotQuote::set(None);
+
+			if finalized {
+				AccountCommitments::finalize_withdrawal(id);
+				let record = CommitmentsByDefaultAccount::<Test>::get(1);
+				assert_eq!(record.transfer_out_value_in_microgons, 20_300);
+				assert_eq!(record.reserved_withdrawable_value_in_microgons, 0);
+				assert_eq!(WithdrawalNoticeSlotsByAccount::<Test>::get(2), 0);
+			} else {
+				assert_ok!(AccountCommitments::refund_withdrawal(id));
+				assert_eq!(
+					WithdrawableFundsByAccountAndMaturityFrame::<Test>::get(
+						2,
+						(AssetKind::Argon, 1)
+					)
+					.unwrap()
+					.amount,
+					20_300
+				);
+				let reason = HoldReason::WithdrawableFunds.into();
+				assert_eq!(Balances::balance_on_hold(&reason, &2), 20_300);
+				let record = CommitmentsByDefaultAccount::<Test>::get(1);
+				assert_eq!(record.transfer_in_value_in_microgons, 30_000);
+				assert_eq!(record.transfer_out_value_in_microgons, 0);
+				assert_eq!(record.reserved_withdrawable_value_in_microgons, 20_300);
+				assert_eq!(WithdrawalNoticeSlotsByAccount::<Test>::get(2), 1);
+			}
+			assert!(!PendingWithdrawalsByTransferId::<Test>::contains_key(id));
+		});
 	}
 }
 
@@ -2004,8 +1821,8 @@ fn a_gateway_refund_restores_notices_and_investment_once_after_linking() {
 		);
 		System::assert_last_event(
 			Event::<Test>::WithdrawableFundsCommitted {
-				account: 2,
 				asset: AssetKind::Argon,
+				account: 2,
 				amount: 70,
 				investment_in_microgons: 70,
 			}
@@ -2076,12 +1893,7 @@ fn group_boundary_transfers_value_investment_once_and_preserve_exempt_rewards() 
 			104 * argon
 		);
 
-		assert_ok!(AccountCommitments::set_commitment(
-			RuntimeOrigin::signed(1),
-			Some(terms(1, 1_000)),
-			0,
-			0
-		));
+		assert_ok!(AccountCommitments::set_commitment(RuntimeOrigin::signed(1), Some(terms(1))));
 		assert_ok!(AccountCommitments::on_referral_reward_paid(&2, 21 * argon));
 		let exempt =
 			RuntimeCall::Balances(BalancesCall::transfer_keep_alive { dest: 3, value: 20 * argon });
@@ -2159,11 +1971,11 @@ fn negative_history_offsets_interim_and_later_investment() {
 		assert_eq!(record.transfer_out_value_in_microgons, 26_000);
 		assert_eq!(record.reserved_withdrawable_value_in_microgons, 0);
 		assert_eq!(record.available_investment_in_microgons(), 0);
-		assert_ok!(AccountCommitments::set_commitment(
+		assert_ok!(AccountCommitments::set_commitment(RuntimeOrigin::signed(1), Some(terms(1))));
+		assert_ok!(AccountCommitments::request_withdrawable_funds(
 			RuntimeOrigin::signed(1),
-			Some(terms(1, 1_000)),
-			1_000,
-			0
+			AssetKind::Argon,
+			1_000
 		));
 		assert_ok!(AccountCommitments::commit_withdrawable_funds(
 			RuntimeOrigin::signed(1),
@@ -2218,13 +2030,13 @@ fn linking_offsets_one_wallets_deficit_against_anothers_funded_reservations() {
 		assert_ok!(TransactionalCall::from(payment).dispatch(RuntimeOrigin::signed(1)));
 		assert_ok!(Balances::mint_into(&3, 31));
 		assert_ok!(AccountCommitments::record_investment(&3, 30));
-		assert_ok!(AccountCommitments::set_commitment(
+		assert_ok!(AccountCommitments::set_commitment(RuntimeOrigin::signed(3), Some(terms(1))));
+		assert_ok!(AccountCommitments::request_withdrawable_funds(
 			RuntimeOrigin::signed(3),
-			Some(terms(1, 1_000)),
-			10,
-			0
+			AssetKind::Argon,
+			10
 		));
-		CirculationAtFrameStart::<Test>::put(ProgramExitCirculation::get());
+		ProgramState::<Test>::put(ProgramStatus::Ended);
 		assert_ok!(AccountCommitments::on_operational_registration(&1, &[1, 3, 3]));
 		let record = CommitmentsByDefaultAccount::<Test>::get(1);
 		assert_eq!(record.transfer_in_value_in_microgons, 35);
@@ -2266,26 +2078,17 @@ fn a_historical_deficit_can_use_the_full_unsigned_balance_range() {
 }
 
 #[test]
-fn burning_matured_tokens_does_not_turn_an_internal_burn_into_an_external_outflow() {
+fn burning_argonots_does_not_turn_an_internal_burn_into_an_external_outflow() {
 	new_test_ext().execute_with(|| {
 		assert_ok!(Ownership::mint_into(&2, 21));
 		assert_ok!(AccountCommitments::record_investment(&1, 100));
-		assert_ok!(AccountCommitments::set_commitment(
-			RuntimeOrigin::signed(1),
-			Some(terms(1, 1_000)),
-			0,
-			0
-		));
+		assert_ok!(AccountCommitments::set_commitment(RuntimeOrigin::signed(1), Some(terms(1))));
 		PreviousArgonotQuote::set(Some(2 * MICROGONS_PER_ARGON));
 		assert_ok!(AccountCommitments::request_withdrawable_funds(
 			RuntimeOrigin::signed(2),
 			AssetKind::Argonot,
 			20
 		));
-		assert_eq!(
-			CommitmentsByDefaultAccount::<Test>::get(1).available_investment_in_microgons(),
-			60
-		);
 		CurrentFrame::set(2);
 		PreviousArgonotQuote::set(None);
 		let burn = RuntimeCall::Ownership(BalancesCall::burn { value: 20, keep_alive: true });

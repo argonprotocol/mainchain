@@ -1184,7 +1184,7 @@ fn a_p256_approval_accepts_and_executes_without_a_funded_signer() {
 			quorum: configuration.quorum,
 			recovery_account: configuration.recovery_account,
 			recovery_delay: configuration.recovery_delay,
-			fee_wallets: Default::default(),
+			linked_accounts: Default::default(),
 			authorization: authorization(&signer),
 			approvals: Default::default(),
 		}
@@ -1432,7 +1432,7 @@ fn p256_ml_dsa_and_slh_dsa_authorize_one_exit_signer_together() {
 }
 
 #[test]
-fn enrollment_does_not_claim_unsigned_fee_wallets() {
+fn enrollment_does_not_claim_unsigned_linked_accounts() {
 	externalities().execute_with(|| {
 		register_proxy(account(1), account(7), ProxyType::Mining, 0);
 		enroll(1, 2, 3);
@@ -1446,10 +1446,11 @@ fn enrollment_accepts_only_consented_wallets_and_keeps_policy_keys_independent()
 	externalities().execute_with(|| {
 		register_proxy(account(1), account(7), ProxyType::Mining, 0);
 		let mut register = registration_call(1, enrollment(2, 3));
-		let RuntimeCall::AccountSecurity(Call::register { fee_wallets, .. }) = &mut register else {
+		let RuntimeCall::AccountSecurity(Call::register { linked_accounts, .. }) = &mut register
+		else {
 			unreachable!()
 		};
-		fee_wallets.try_push(account(7)).unwrap();
+		linked_accounts.try_push(account(7)).unwrap();
 		assert_noop!(
 			sign_call(register.clone(), &[2, 3]).dispatch(RuntimeOrigin::signed(account(1))),
 			SecurityError::ApprovalRequired
@@ -1462,10 +1463,11 @@ fn enrollment_accepts_only_consented_wallets_and_keeps_policy_keys_independent()
 	externalities().execute_with(|| {
 		register_proxy(account(1), account(2), ProxyType::Mining, 0);
 		let mut register = registration_call(1, enrollment(2, 3));
-		let RuntimeCall::AccountSecurity(Call::register { fee_wallets, .. }) = &mut register else {
+		let RuntimeCall::AccountSecurity(Call::register { linked_accounts, .. }) = &mut register
+		else {
 			unreachable!()
 		};
-		fee_wallets.try_push(account(2)).unwrap();
+		linked_accounts.try_push(account(2)).unwrap();
 		assert_noop!(
 			sign_call(register, &[2, 3]).dispatch(RuntimeOrigin::signed(account(1))),
 			SecurityError::KeysNotIndependent
@@ -1479,16 +1481,14 @@ fn fee_wallet_consent_works_without_security_and_cannot_be_replayed_or_substitut
 	externalities().execute_with(|| {
 		register_proxy(account(1), account(7), ProxyType::Mining, 0);
 		register_proxy(account(6), account(7), ProxyType::Mining, 0);
-		let call = sign_call(link_fee_wallets_call(1, &[7]), &[7]);
+		let call = sign_call(link_accounts_call(1, &[7]), &[7]);
 		assert_noop!(
 			call.clone().dispatch(RuntimeOrigin::signed(account(6))),
 			SecurityError::ApprovalRequired
 		);
 		let mut substituted = call.clone();
-		let RuntimeCall::AccountSecurity(Call::link_fee_wallets {
-			account: owner,
-			authorization,
-			..
+		let RuntimeCall::AccountSecurity(Call::link_accounts {
+			account: owner, authorization, ..
 		}) = &mut substituted
 		else {
 			unreachable!()
@@ -1504,7 +1504,7 @@ fn fee_wallet_consent_works_without_security_and_cannot_be_replayed_or_substitut
 		assert_eq!(NextNonce::<Test>::get(account(1)), 1);
 		assert_noop!(call.dispatch(RuntimeOrigin::signed(account(1))), SecurityError::InvalidNonce);
 		assert_noop!(
-			sign_call(link_fee_wallets_call(6, &[7]), &[7])
+			sign_call(link_accounts_call(6, &[7]), &[7])
 				.dispatch(RuntimeOrigin::signed(account(6))),
 			SecurityError::ManagedWalletAlreadyLinked
 		);
@@ -1514,28 +1514,49 @@ fn fee_wallet_consent_works_without_security_and_cannot_be_replayed_or_substitut
 }
 
 #[test]
-fn linking_requires_current_roles_and_protected_owner_approval() {
+fn association_without_roles_requires_wallet_consent_and_protected_group_approval() {
 	externalities().execute_with(|| {
-		assert_noop!(
-			sign_call(link_fee_wallets_call(1, &[7]), &[7])
-				.dispatch(RuntimeOrigin::signed(account(1))),
-			SecurityError::NotFeeWallet
-		);
-		register_proxy(account(1), account(7), ProxyType::Mining, 0);
 		enroll(1, 2, 3);
+		assert_ok!(Balances::force_set_balance(RuntimeOrigin::root(), account(7), 0));
 		assert_noop!(
-			sign_call(link_fee_wallets_call(1, &[7]), &[7])
+			sign_call(link_accounts_call(1, &[7]), &[7])
 				.dispatch(RuntimeOrigin::signed(account(1))),
 			SecurityError::ApprovalRequired
 		);
 		assert_noop!(
-			sign_call(link_fee_wallets_call(1, &[7]), &[2])
+			sign_call(link_accounts_call(1, &[7]), &[2])
 				.dispatch(RuntimeOrigin::signed(account(1))),
 			SecurityError::ApprovalRequired
 		);
-		assert_ok!(sign_call(link_fee_wallets_call(1, &[7]), &[2, 7])
+		assert_ok!(sign_call(link_accounts_call(1, &[7]), &[2, 7])
 			.dispatch(RuntimeOrigin::signed(account(1))));
 		assert_eq!(AccountSecurity::default_account(&account(7)), account(1));
+		let stale_enrollment = sign_call(registration_call(11, enrollment(20, 21)), &[11, 20, 21]);
+		let fill =
+			sign_call(link_accounts_call(1, &[4, 5, 6, 8, 9, 10, 11]), &[2, 4, 5, 6, 8, 9, 10, 11]);
+		assert_ok!(fill.dispatch(RuntimeOrigin::signed(account(1))));
+		assert_noop!(
+			sign_call(link_accounts_call(1, &[12]), &[2, 12])
+				.dispatch(RuntimeOrigin::signed(account(1))),
+			SecurityError::TooManyLinkedAccounts
+		);
+		let unlink = RuntimeCall::AccountSecurity(Call::unlink_accounts {
+			account: account(1),
+			linked_accounts: vec![account(11)].try_into().unwrap(),
+			authorization: authorization(&account(1)),
+			approvals: Default::default(),
+		});
+		assert_noop!(
+			unlink.clone().dispatch(RuntimeOrigin::signed(account(1))),
+			SecurityError::ApprovalRequired
+		);
+		assert_ok!(sign_call(unlink, &[2]).dispatch(RuntimeOrigin::signed(account(1))));
+		assert_eq!(AccountSecurity::default_account(&account(11)), account(11));
+		assert_eq!(NextNonce::<Test>::get(account(11)), 2);
+		assert_noop!(
+			stale_enrollment.dispatch(RuntimeOrigin::signed(account(4))),
+			SecurityError::InvalidNonce
+		);
 	});
 }
 
@@ -1554,7 +1575,7 @@ fn unsigned_child_roles_do_not_make_a_fee_wallet_own_another_group() {
 	externalities().execute_with(|| {
 		register_proxy(account(1), account(7), ProxyType::Mining, 0);
 		register_proxy(account(7), account(8), ProxyType::Mining, 0);
-		assert_ok!(sign_call(link_fee_wallets_call(1, &[7]), &[7])
+		assert_ok!(sign_call(link_accounts_call(1, &[7]), &[7])
 			.dispatch(RuntimeOrigin::signed(account(1))));
 		assert_eq!(AccountSecurity::default_account(&account(7)), account(1));
 		assert_eq!(AccountSecurity::default_account(&account(8)), account(8));
@@ -1562,10 +1583,10 @@ fn unsigned_child_roles_do_not_make_a_fee_wallet_own_another_group() {
 	externalities().execute_with(|| {
 		register_proxy(account(1), account(7), ProxyType::Mining, 0);
 		register_proxy(account(7), account(8), ProxyType::Mining, 0);
-		assert_ok!(sign_call(link_fee_wallets_call(7, &[8]), &[8])
+		assert_ok!(sign_call(link_accounts_call(7, &[8]), &[8])
 			.dispatch(RuntimeOrigin::signed(account(7))));
 		assert_noop!(
-			sign_call(link_fee_wallets_call(1, &[7]), &[7])
+			sign_call(link_accounts_call(1, &[7]), &[7])
 				.dispatch(RuntimeOrigin::signed(account(1))),
 			SecurityError::ManagedWalletAlreadyLinked
 		);

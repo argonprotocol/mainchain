@@ -5,7 +5,7 @@ pub trait WeightInfo {
 	fn register_account_group() -> Weight;
 	fn update_wallets(accounts: u32) -> Weight;
 	fn register() -> Weight;
-	fn link_fee_wallets() -> Weight;
+	fn link_accounts() -> Weight;
 	fn update_policy() -> Weight;
 	fn schedule_policy_update() -> Weight;
 	fn complete_policy_update() -> Weight;
@@ -34,7 +34,7 @@ impl WeightInfo for () {
 		Weight::zero()
 	}
 
-	fn link_fee_wallets() -> Weight {
+	fn link_accounts() -> Weight {
 		Weight::zero()
 	}
 	fn update_wallets(_: u32) -> Weight {

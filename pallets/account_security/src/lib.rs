@@ -2,11 +2,14 @@
 
 extern crate alloc;
 
+pub mod migrations;
+
 use alloc::{boxed::Box, vec, vec::Vec};
 use argon_primitives::{
 	account_security::{composite::KeySignature, ApprovalSignature},
-	AccountCommitmentsProvider, AccountSecurityProvider, CallDispatcher,
-	OperationalRegistrationHook, OperationalRegistrationHookWeightInfo,
+	AccountCommitmentsProvider, AccountCommitmentsProviderWeightInfo, AccountSecurityProvider,
+	AccountSecurityProviderWeightInfo, CallDispatcher, OperationalRegistrationHook,
+	OperationalRegistrationHookWeightInfo, OperationalRegistrationProvider,
 };
 use core::{iter::once, marker::PhantomData};
 use frame_support::{
@@ -46,12 +49,13 @@ pub use weights::WeightInfo;
 use types::ApprovalStatus;
 pub use types::{
 	Approval, Authorization, AuthorizationContext, AuthorizationInspection, CallRequirement,
-	PendingPolicyUpdate, Policy, Registration,
+	OperationalRegistrationConsent, PendingPolicyUpdate, Policy, Registration,
 };
+use wallets::CommitmentWeights;
 
 pub type RuntimeCallOf<T> = <T as SystemConfig>::RuntimeCall;
 
-const STORAGE_VERSION: StorageVersion = StorageVersion::new(1);
+const STORAGE_VERSION: StorageVersion = StorageVersion::new(2);
 
 /// Runtime-owned call access and account roles. This pallet owns consent, proofs and nonces.
 pub trait AccountCallFilter<T: Config> {
@@ -63,18 +67,19 @@ pub trait AccountCallFilter<T: Config> {
 	) -> Result<(), Error<T>>;
 	/// Upper bound for call traversal, account lookups and authorization checks.
 	fn weight(call: &RuntimeCallOf<T>) -> Weight;
+	/// Clone a direct operator registration with its AccountSecurity approval vector cleared.
+	fn canonical_operational_registration(call: &RuntimeCallOf<T>) -> Option<RuntimeCallOf<T>>;
+	/// Primary role wallets and the consent carried by the exact registration package.
+	fn operational_registration(
+		call: &RuntimeCallOf<T>,
+	) -> Option<([T::AccountId; 3], &OperationalRegistrationConsent<T>)>;
 
 	/// Resolve primary operational roles using their existing registration indexes.
 	fn primary_account(account: &T::AccountId) -> T::AccountId;
 	fn primary_accounts(account: &T::AccountId) -> Vec<T::AccountId>;
-	/// Current vault delegates and mining-bid fee proxies eligible for consented financial linking.
-	fn fee_accounts(owner: &T::AccountId) -> Vec<T::AccountId>;
-	fn max_primary_accounts() -> u32;
-	fn max_fee_accounts() -> u32;
 	/// Source reads outside the registry's measured index-update operation.
 	fn primary_account_weight() -> Weight;
 	fn primary_accounts_weight() -> Weight;
-	fn fee_accounts_weight() -> Weight;
 
 	/// Populate the owning pallets' largest valid records for a singleton fee wallet.
 	#[cfg(feature = "runtime-benchmarks")]
@@ -121,7 +126,11 @@ pub mod pallet {
 			+ AsRef<ApprovalSignature>
 			+ Verify<Signer: IdentifyAccount<AccountId = Self::AccountId>>;
 		type MaxSigners: Get<u32>;
-		/// Allows the old quorum, new signers and a relayed main-account proof in one update.
+		/// Maximum financial group size, including the default and every associated wallet.
+		#[pallet::constant]
+		type MaxLinkedAccounts: Get<u32>;
+		/// Bounds complete group consent, including member wallets and policy authorities.
+		#[pallet::constant]
 		type MaxApprovals: Get<u32>;
 		type MaxApprovalLifetime: Get<BlockNumberFor<Self>>;
 		/// Consensus clock for recovery windows; independent of signature-expiry blocks.
@@ -141,12 +150,22 @@ pub mod pallet {
 	pub type Registrations<T: Config> =
 		StorageMap<_, Blake2_128Concat, T::AccountId, Registration<T>>;
 
-	/// Consented fee wallet to its owning primary wallet. Group defaults map to themselves.
-	/// The self entry marks index initialization; membership grants no signing authority.
-	/// Forward relationships remain in operational, vault and proxy registrations.
+	/// Financial member to its group default, including a self entry for the default.
+	/// Membership applies commitment and accounting rules; it grants no operational permissions.
 	#[pallet::storage]
 	pub type ManagedWalletOwnerByAccount<T: Config> =
 		StorageMap<_, Blake2_128Concat, T::AccountId, T::AccountId>;
+
+	/// Complete financial membership, including the default, independent of proxies or vaults.
+	/// A member remains here until explicitly unlinked after its funds and obligations clear.
+	#[pallet::storage]
+	pub type AccountsByDefaultAccount<T: Config> = StorageMap<
+		_,
+		Blake2_128Concat,
+		T::AccountId,
+		BoundedBTreeSet<T::AccountId, T::MaxLinkedAccounts>,
+		ValueQuery,
+	>;
 
 	/// Next group authorization nonce. Never removed or reset by policy changes or linking.
 	#[pallet::storage]
@@ -168,7 +187,7 @@ pub mod pallet {
 		UnsupportedComposition,
 		/// Nested depth, call count, or a native multisig's signatory count exceeds its limit.
 		CallLimitExceeded,
-		/// A fee wallet is already owned by another group, protected independently, or owns other
+		/// A wallet is already owned by another group, protected independently, or owns other
 		/// wallets.
 		ManagedWalletAlreadyLinked,
 		/// Linking would discard a participant's policy or backup authority.
@@ -207,9 +226,15 @@ pub mod pallet {
 		RecoveryDelayActive,
 		/// Adding the configured delay to the current tick would overflow.
 		TickOverflow,
-		/// A requested wallet is not a current vault delegate or mining-bid fee proxy of this
-		/// group.
+		/// Historical role-gating error retained for decoding; association is now
+		/// role-independent.
 		NotFeeWallet,
+		/// Adding these wallets would exceed the bounded financial group size.
+		TooManyLinkedAccounts,
+		/// An unlink request names a wallet outside this financial group.
+		AccountNotLinked,
+		/// The default and registered primary operator wallets cannot be financially unlinked.
+		PrimaryAccountRequired,
 	}
 
 	#[pallet::event]
@@ -239,10 +264,15 @@ pub mod pallet {
 			account: T::AccountId,
 			nonce: u64,
 		},
-		/// Fee wallets explicitly accepted financial membership; no signing authority is granted.
-		FeeWalletsLinked {
+		/// Wallets explicitly accepted financial membership; no operational authority is granted.
+		AccountsLinked {
 			account: T::AccountId,
-			wallets: BoundedVec<T::AccountId, T::MaxApprovals>,
+			wallets: Vec<T::AccountId>,
+		},
+		/// Empty, settled wallets were explicitly removed from financial membership.
+		AccountsUnlinked {
+			account: T::AccountId,
+			wallets: Vec<T::AccountId>,
 		},
 	}
 
@@ -250,10 +280,12 @@ pub mod pallet {
 	impl<T: Config> Pallet<T> {
 		/// Enroll the approval policy and backup atomically; every initial authority must accept.
 		/// Policy fields stay flat so hardware wallets can label the choices being approved.
-		/// Optional fee wallets must hold a current delegate/proxy role and also sign this call.
+		/// Associated wallets accept the same financial rules, without requiring operational roles.
+		/// Every newly associated wallet signs this exact call, including empty wallets.
 		#[pallet::call_index(0)]
 		#[pallet::weight(
-			<T as Config>::WeightInfo::register().saturating_add(Pallet::<T>::wallet_update_weight(0))
+			<T as Config>::WeightInfo::register()
+				.saturating_add(Pallet::<T>::wallet_update_weight(linked_accounts.len() as u32))
 				.saturating_add(Pallet::<T>::approval_weight(approvals))
 		)]
 		pub fn register(
@@ -263,7 +295,7 @@ pub mod pallet {
 			quorum: u16,
 			recovery_account: ApprovalSigner<T::AccountId>,
 			recovery_delay: Tick,
-			fee_wallets: BoundedVec<T::AccountId, T::MaxApprovals>,
+			linked_accounts: BoundedVec<T::AccountId, T::MaxLinkedAccounts>,
 			authorization: Authorization<T>,
 			approvals: BoundedVec<Approval<T>, T::MaxApprovals>,
 		) -> DispatchResult {
@@ -281,7 +313,7 @@ pub mod pallet {
 				quorum: policy.quorum,
 				recovery_account: policy.recovery_account.clone(),
 				recovery_delay,
-				fee_wallets: fee_wallets.clone(),
+				linked_accounts: linked_accounts.clone(),
 				authorization: authorization.clone(),
 				approvals: BoundedVec::default(),
 			}
@@ -296,13 +328,15 @@ pub mod pallet {
 				Error::<T>::ApprovalRequired
 			);
 
-			for wallet in &fee_wallets {
-				ensure!(
-					ApprovalSigner::from(wallet.clone()).is_approved_by(&signers),
-					Error::<T>::ApprovalRequired
-				);
+			for wallet in &linked_accounts {
+				if Self::default_account(wallet) != account {
+					ensure!(
+						ApprovalSigner::from(wallet.clone()).is_approved_by(&signers),
+						Error::<T>::ApprovalRequired
+					);
+				}
 			}
-			Self::sync_wallets(&account, &account, &[], &fee_wallets)?;
+			Self::extend_group(&account, &linked_accounts, false)?;
 			ManagedWalletOwnerByAccount::<T>::insert(&account, &account);
 			Self::validate_policy(&account, &policy)?;
 
@@ -413,6 +447,7 @@ pub mod pallet {
 		/// signs the outer transaction or supplies its own proof when a relayer submits.
 		/// Every execution consumes the group's approval nonce and therefore requires quorum,
 		/// even when the child could also be submitted directly without approval.
+		/// Association and policy-management calls must be submitted outside this wrapper.
 		#[pallet::call_index(2)]
 		#[pallet::weight(
 			<T as Config>::WeightInfo::execute(call.encoded_size() as u32)
@@ -549,19 +584,21 @@ pub mod pallet {
 			Ok(())
 		}
 
-		/// Accept current vault delegates or mining fee proxies into the financial account group.
-		/// Every supplied wallet signs this exact call. Protected groups also require quorum.
+		/// Associate wallets with this financial group, independently of operational permissions.
+		/// Every newly associated wallet signs this exact call, including empty wallets.
+		/// Protected groups also require quorum.
 		/// This works without enrolling an approval policy.
+		/// Cannot be nested inside an approved `execute` call.
 		#[pallet::call_index(5)]
 		#[pallet::weight(
-			<T as Config>::WeightInfo::link_fee_wallets()
-				.saturating_add(Pallet::<T>::wallet_update_weight(0))
+			<T as Config>::WeightInfo::link_accounts()
+				.saturating_add(Pallet::<T>::wallet_update_weight(linked_accounts.len() as u32))
 				.saturating_add(Pallet::<T>::approval_weight(approvals))
 		)]
-		pub fn link_fee_wallets(
+		pub fn link_accounts(
 			origin: OriginFor<T>,
 			account: T::AccountId,
-			fee_wallets: BoundedVec<T::AccountId, T::MaxApprovals>,
+			linked_accounts: BoundedVec<T::AccountId, T::MaxLinkedAccounts>,
 			authorization: Authorization<T>,
 			approvals: BoundedVec<Approval<T>, T::MaxApprovals>,
 		) -> DispatchResult {
@@ -569,9 +606,9 @@ pub mod pallet {
 			Self::ensure_default(&account)?;
 			Self::check_authorization(&account, &authorization)?;
 
-			let call = Call::<T>::link_fee_wallets {
+			let call = Call::<T>::link_accounts {
 				account: account.clone(),
-				fee_wallets: fee_wallets.clone(),
+				linked_accounts: linked_accounts.clone(),
 				authorization: authorization.clone(),
 				approvals: BoundedVec::default(),
 			}
@@ -584,17 +621,68 @@ pub mod pallet {
 					Error::<T>::ApprovalRequired
 				);
 			}
-			for wallet in &fee_wallets {
+			for wallet in &linked_accounts {
+				if Self::default_account(wallet) != account {
+					ensure!(
+						ApprovalSigner::from(wallet.clone()).is_approved_by(&signers),
+						Error::<T>::ApprovalRequired
+					);
+				}
+			}
+
+			Self::extend_group(&account, &linked_accounts, false)?;
+			ManagedWalletOwnerByAccount::<T>::insert(&account, &account);
+			Self::consume_nonce(&authorization)?;
+			Self::deposit_event(Event::AccountsLinked {
+				account,
+				wallets: linked_accounts.into_inner(),
+			});
+			Ok(())
+		}
+
+		/// Remove settled wallets from financial membership without changing operational roles.
+		/// Cannot be nested inside an approved `execute` call.
+		#[pallet::call_index(6)]
+		#[pallet::weight(
+			<T as Config>::WeightInfo::link_accounts()
+				.saturating_add(Pallet::<T>::wallet_update_weight(0))
+				.saturating_add(Pallet::<T>::approval_weight(approvals))
+				.saturating_add(CommitmentWeights::<T>::ensure_wallet_is_empty().saturating_mul(linked_accounts.len() as u64))
+				.saturating_add(CommitmentWeights::<T>::ensure_wallets_can_leave(linked_accounts.len() as u32))
+				.saturating_add(CommitmentWeights::<T>::on_accounts_unlinked(linked_accounts.len() as u32))
+		)]
+		pub fn unlink_accounts(
+			origin: OriginFor<T>,
+			account: T::AccountId,
+			linked_accounts: BoundedVec<T::AccountId, T::MaxLinkedAccounts>,
+			authorization: Authorization<T>,
+			approvals: BoundedVec<Approval<T>, T::MaxApprovals>,
+		) -> DispatchResult {
+			let submitter = ensure_signed(origin)?;
+			Self::ensure_default(&account)?;
+			Self::check_authorization(&account, &authorization)?;
+
+			let call = Call::<T>::unlink_accounts {
+				account: account.clone(),
+				linked_accounts: linked_accounts.clone(),
+				authorization: authorization.clone(),
+				approvals: BoundedVec::default(),
+			}
+			.into();
+			let signers = Self::verify_approvals(&call, &approvals)?;
+			Self::ensure_main_consent(&submitter, &account, &signers)?;
+			if let Some(registration) = Registrations::<T>::get(&account) {
 				ensure!(
-					ApprovalSigner::from(wallet.clone()).is_approved_by(&signers),
+					Self::has_quorum(&registration.policy, &signers),
 					Error::<T>::ApprovalRequired
 				);
 			}
-
-			Self::sync_wallets(&account, &account, &[], &fee_wallets)?;
-			ManagedWalletOwnerByAccount::<T>::insert(&account, &account);
+			Self::remove_group_accounts(&account, &linked_accounts)?;
 			Self::consume_nonce(&authorization)?;
-			Self::deposit_event(Event::FeeWalletsLinked { account, wallets: fee_wallets });
+			Self::deposit_event(Event::AccountsUnlinked {
+				account,
+				wallets: linked_accounts.into_inner(),
+			});
 			Ok(())
 		}
 	}
@@ -672,12 +760,29 @@ impl<T: Config> Pallet<T> {
 		depth: u32,
 		is_leaf: bool,
 		requirements: Vec<CallRequirement<T::AccountId>>,
-		inspection: &mut AuthorizationInspection,
+		inspection: &mut AuthorizationInspection<T::AccountId>,
 	) -> Result<bool, Error<T>> {
 		let security: Option<&Call<T>> = call.is_sub_type();
 		if let Some(security) = security {
-			if context.authorized_group.is_some() {
-				return Err(Error::<T>::UnsupportedComposition)
+			ensure!(context.authorized_group.is_none(), Error::<T>::UnsupportedComposition);
+			if let Call::link_accounts { account, linked_accounts, .. } |
+			Call::unlink_accounts { account, linked_accounts, .. } = security
+			{
+				let group = Self::default_account(account);
+				let protected = Registrations::<T>::contains_key(&group);
+				if protected {
+					for wallet in linked_accounts {
+						if matches!(security, Call::link_accounts { .. }) &&
+							Self::default_account(wallet) == group
+						{
+							continue
+						}
+						inspection.changed_memberships.insert(wallet.clone());
+					}
+				}
+				inspection.touches_protection |= protected;
+				inspection.authorization_calls = inspection.authorization_calls.saturating_add(1);
+				return Ok(false)
 			}
 			if depth != 0 {
 				// Only recovery origins may come through native Proxy/Multisig. Main-account
@@ -702,14 +807,24 @@ impl<T: Config> Pallet<T> {
 				if !recovery_origin {
 					return Err(Error::<T>::IndirectAuthorization)
 				}
-				inspection.leaf_calls = inspection.leaf_calls.saturating_add(1);
+				inspection.authorization_calls = inspection.authorization_calls.saturating_add(1);
 				inspection.changes_authority = true;
 				inspection.touches_protection = true;
 			}
 			return Ok(false)
 		}
 
+		let checks_authorization = !requirements.is_empty();
 		for requirement in requirements {
+			if let CallRequirement::RequireApproval(account) |
+			CallRequirement::CheckProtectionForBatch(account) = &requirement
+			{
+				ensure!(
+					!inspection.changed_memberships.contains(account),
+					Error::<T>::UnsupportedComposition
+				);
+			}
+
 			match requirement {
 				CallRequirement::ChangesMultisigApprovals(account) => {
 					inspection.changes_authority = true;
@@ -767,8 +882,8 @@ impl<T: Config> Pallet<T> {
 			}
 		}
 
-		if is_leaf {
-			inspection.leaf_calls = inspection.leaf_calls.saturating_add(1);
+		if is_leaf && checks_authorization {
+			inspection.authorization_calls = inspection.authorization_calls.saturating_add(1);
 		}
 		Ok(true)
 	}
@@ -776,9 +891,9 @@ impl<T: Config> Pallet<T> {
 	/// Reject a composition whose earlier authority changes can invalidate later checks,
 	/// then require approval for every protected operation that can execute.
 	pub fn ensure_inspection_authorized(
-		inspection: &AuthorizationInspection,
+		inspection: &AuthorizationInspection<T::AccountId>,
 	) -> Result<(), Error<T>> {
-		if inspection.leaf_calls > 1 && inspection.changes_authority {
+		if inspection.authorization_calls > 1 && inspection.changes_authority {
 			ensure!(!inspection.touches_protection, Error::<T>::UnsupportedComposition);
 		}
 		ensure!(!inspection.missing_approval, Error::<T>::ApprovalRequired);
@@ -794,10 +909,17 @@ impl<T: Config> Pallet<T> {
 		with_metadata_hash: bool,
 	) -> Result<Vec<u8>, Error<T>> {
 		let security: Option<&Call<T>> = call.is_sub_type();
-		let mut canonical = security.ok_or(Error::<T>::InvalidSigningPayload)?.clone();
+		let Some(security) = security else {
+			let canonical = T::CallFilter::canonical_operational_registration(call)
+				.ok_or(Error::<T>::InvalidSigningPayload)?;
+			return T::SigningPayload::signing_payload(canonical, with_metadata_hash)
+				.map_err(|_| Error::<T>::InvalidSigningPayload)
+		};
+		let mut canonical = security.clone();
 		match &mut canonical {
 			Call::register { approvals, .. } |
-			Call::link_fee_wallets { approvals, .. } |
+			Call::link_accounts { approvals, .. } |
+			Call::unlink_accounts { approvals, .. } |
 			Call::update_policy { approvals, .. } |
 			Call::cancel_policy_update { approvals, .. } |
 			Call::execute { approvals, .. } => approvals.clear(),
@@ -928,6 +1050,27 @@ impl<T: Config> Pallet<T> {
 			submitter == account || ApprovalSigner::from(account.clone()).is_approved_by(signers),
 			Error::<T>::ApprovalRequired
 		);
+		Ok(())
+	}
+
+	/// A wallet's own signature can reclaim its empty financial identity. Other groups' balances,
+	/// accounting and policies stay with their existing default; primary operator roles cannot
+	/// move.
+	fn reclaim_empty_account(account: &T::AccountId) -> DispatchResult {
+		if T::CallFilter::primary_account(account) != *account {
+			return Ok(())
+		}
+		if ManagedWalletOwnerByAccount::<T>::get(account).is_some_and(|owner| owner != *account) {
+			let default = Self::default_account(account);
+			let accounts = core::slice::from_ref(account);
+			T::AccountCommitments::ensure_wallet_is_empty(account)?;
+			T::AccountCommitments::ensure_wallets_can_leave(&default, accounts)?;
+			T::AccountCommitments::on_accounts_unlinked(&default, accounts)?;
+			AccountsByDefaultAccount::<T>::mutate(default, |members| {
+				members.remove(account);
+			});
+			ManagedWalletOwnerByAccount::<T>::remove(account);
+		}
 		Ok(())
 	}
 
@@ -1067,10 +1210,120 @@ impl<T: Config> OperationalRegistrationHookWeightInfo for ProviderWeights<T> {
 	}
 }
 
+impl<T: Config> OperationalRegistrationProvider<T::AccountId, RuntimeCallOf<T>> for Pallet<T> {
+	type Consent = OperationalRegistrationConsent<T>;
+
+	fn registration_weight(consent: &Self::Consent) -> Weight {
+		let wallets = T::MaxLinkedAccounts::get();
+		<ProviderWeights<T> as OperationalRegistrationHookWeightInfo>::on_operational_registration()
+			.saturating_add(CommitmentWeights::<T>::merge_account_records(
+				consent.linked_accounts.len() as u32,
+			))
+			.saturating_add(Self::approval_weight(&consent.approvals))
+			.saturating_add(
+				<ProviderWeights<T> as AccountSecurityProviderWeightInfo>::linked_accounts()
+					.saturating_mul(3),
+			)
+			.saturating_add(
+				ProviderWeights::<T>::default_account().saturating_mul(u64::from(wallets + 3)),
+			)
+			.saturating_add(CommitmentWeights::<T>::ensure_wallet_is_empty().saturating_mul(3))
+			.saturating_add(CommitmentWeights::<T>::ensure_wallets_can_leave(1).saturating_mul(3))
+			.saturating_add(CommitmentWeights::<T>::on_accounts_unlinked(1).saturating_mul(3))
+			.saturating_add(T::CallFilter::primary_account_weight().saturating_mul(3))
+			.saturating_add(T::DbWeight::get().reads_writes(3, 3))
+	}
+
+	fn register_group(call: &RuntimeCallOf<T>) -> DispatchResult {
+		let (participants, consent) = T::CallFilter::operational_registration(call)
+			.ok_or(Error::<T>::InvalidSigningPayload)?;
+		let default = &participants[1];
+		let OperationalRegistrationConsent { linked_accounts, authorization, approvals } = consent;
+		let signers = Self::verify_approvals(call, approvals)?;
+		for participant in &participants {
+			ensure!(
+				ApprovalSigner::from(participant.clone()).is_approved_by(&signers),
+				Error::<T>::ApprovalRequired
+			);
+		}
+		for participant in &participants {
+			if !participants.contains(&Self::default_account(participant)) {
+				Self::reclaim_empty_account(participant)?;
+			}
+		}
+		let groups = participants.iter().map(Self::default_account).collect::<Vec<_>>();
+		ensure!(groups.contains(&authorization.group), Error::<T>::StalePolicy);
+		Self::check_authorization(&authorization.group, authorization)?;
+
+		let registration = Registrations::<T>::get(&authorization.group);
+		for group in &groups {
+			if let Some(existing) = Registrations::<T>::get(group) {
+				ensure!(
+					registration
+						.as_ref()
+						.is_some_and(|authorized| authorized.policy == existing.policy),
+					Error::<T>::IncompatibleAccountProtection
+				);
+			}
+		}
+		if let Some(registration) = registration {
+			ensure!(Self::has_quorum(&registration.policy, &signers), Error::<T>::ApprovalRequired);
+		}
+
+		let mut new_wallets = Vec::new();
+		for wallet in linked_accounts {
+			if groups.contains(&Self::default_account(wallet)) || participants.contains(wallet) {
+				continue
+			}
+			ensure!(
+				ApprovalSigner::from(wallet.clone()).is_approved_by(&signers),
+				Error::<T>::ApprovalRequired
+			);
+			new_wallets.push(wallet.clone());
+		}
+
+		Self::consume_nonce(authorization)?;
+		Self::link_operational_group(default, &participants)?;
+		Self::extend_group(default, linked_accounts, true)?;
+		if !new_wallets.is_empty() {
+			Self::deposit_event(Event::AccountsLinked {
+				account: default.clone(),
+				wallets: new_wallets,
+			});
+		}
+		Ok(())
+	}
+
+	#[cfg(feature = "runtime-benchmarks")]
+	fn benchmark_consent(default: &T::AccountId) -> Self::Consent {
+		let group = Self::default_account(default);
+		let policy = Registrations::<T>::get(&group).map(|registration| registration.policy);
+		OperationalRegistrationConsent {
+			authorization: Authorization {
+				nonce: NextNonce::<T>::get(&group),
+				group,
+				expires_at: System::<T>::block_number(),
+				policy_hash: policy.using_encoded(blake2_256),
+			},
+			linked_accounts: Default::default(),
+			approvals: Default::default(),
+		}
+	}
+}
+
 impl<T: Config> OperationalRegistrationHook<T::AccountId> for Pallet<T> {
 	type Weights = ProviderWeights<T>;
 
 	fn on_operational_registration(
+		default_account: &T::AccountId,
+		participants: &[T::AccountId],
+	) -> DispatchResult {
+		Self::link_operational_group(default_account, participants)
+	}
+}
+
+impl<T: Config> Pallet<T> {
+	fn link_operational_group(
 		default_account: &T::AccountId,
 		participants: &[T::AccountId],
 	) -> DispatchResult {
@@ -1079,14 +1332,14 @@ impl<T: Config> OperationalRegistrationHook<T::AccountId> for Pallet<T> {
 		accounts.sort();
 		accounts.dedup();
 
+		let mut members = BoundedBTreeSet::<T::AccountId, T::MaxLinkedAccounts>::new();
 		for account in &accounts {
-			ensure!(
-				ManagedWalletOwnerByAccount::<T>::get(account)
-					.is_none_or(|owner| owner == *account),
-				Error::<T>::ManagedWalletAlreadyLinked
-			);
+			let group = Self::default_account(account);
+			ensure!(accounts.contains(&group), Error::<T>::ManagedWalletAlreadyLinked);
+			for wallet in Self::linked_accounts(&group) {
+				members.try_insert(wallet).map_err(|_| Error::<T>::TooManyLinkedAccounts)?;
+			}
 		}
-
 		let mut registrations: Vec<(T::AccountId, Registration<T>)> = vec![];
 		let mut next_nonces = vec![];
 		for account in &accounts {
@@ -1105,21 +1358,6 @@ impl<T: Config> OperationalRegistrationHook<T::AccountId> for Pallet<T> {
 			registrations.push((account.clone(), registration));
 		}
 
-		let enrolled = !registrations.is_empty() ||
-			accounts.iter().any(|account| {
-				ManagedWalletOwnerByAccount::<T>::get(account).as_ref() == Some(account)
-			});
-		let mut sources = Vec::new();
-		if enrolled {
-			for owner in &accounts {
-				sources.extend(
-					Self::accepted_fee_wallets(owner)
-						.into_iter()
-						.map(|wallet| (wallet, owner.clone())),
-				);
-			}
-		}
-
 		if let Some((_, registration)) = registrations.first() {
 			let policy = &registration.policy;
 			for account in &accounts {
@@ -1127,7 +1365,7 @@ impl<T: Config> OperationalRegistrationHook<T::AccountId> for Pallet<T> {
 			}
 			// Incoming roles may not have a reverse entry yet. Their keys still cannot be
 			// independent approval or recovery factors for the combined group.
-			for (wallet, _) in &sources {
+			for wallet in &members {
 				ensure!(wallet != &policy.recovery_account.id, Error::<T>::KeysNotIndependent);
 				ensure!(
 					!policy.signers.iter().any(|signer| &signer.id == wallet),
@@ -1147,10 +1385,15 @@ impl<T: Config> OperationalRegistrationHook<T::AccountId> for Pallet<T> {
 			Self::deposit_event(Event::GroupLinked { default_account: default_account.clone() });
 		}
 
-		if enrolled {
-			Self::apply_wallets(default_account, default_account, &accounts, sources, &[])?;
-			ManagedWalletOwnerByAccount::<T>::insert(default_account, default_account);
+		for wallet in &members {
+			ManagedWalletOwnerByAccount::<T>::insert(wallet, default_account);
 		}
+		for account in &accounts {
+			if account != default_account {
+				AccountsByDefaultAccount::<T>::remove(account);
+			}
+		}
+		AccountsByDefaultAccount::<T>::insert(default_account, members);
 
 		for (account, nonce) in next_nonces {
 			Self::clear_pending_policy(&account);

@@ -116,12 +116,13 @@ impl pallet_utility::Config for Test {
 
 impl Config for Test {
 	type CallDispatcher = ();
-	type AccountCommitments = ();
+	type AccountCommitments = MockCommitments;
 	type CurrentTick = CurrentTick;
 	type CallFilter = TestPolicy;
 	type Signature = ApprovalSignature;
 	type SigningPayload = SigningPayload;
 	type MaxSigners = ConstU32<8>;
+	type MaxLinkedAccounts = ConstU32<9>;
 	type MaxApprovals = ConstU32<26>;
 	type MaxApprovalLifetime = ConstU64<100>;
 	type SecurityCurrency = Balances;
@@ -131,6 +132,18 @@ impl Config for Test {
 }
 
 pub struct SigningPayload;
+
+pub struct MockCommitments;
+impl argon_primitives::AccountCommitmentsProvider<AccountId, RuntimeCall> for MockCommitments {
+	type Weights = ();
+	fn ensure_wallet_is_empty(account: &AccountId) -> DispatchResult {
+		ensure!(
+			Balances::total_balance(account) == 0,
+			polkadot_sdk::sp_runtime::TokenError::FundsUnavailable
+		);
+		Ok(())
+	}
+}
 
 parameter_types! {
 	pub static CurrentTick: Tick = 0;
@@ -161,7 +174,17 @@ impl ApprovalPayloadProvider<RuntimeCall> for SigningPayload {
 /// Argon's business rules and linked-account lookups are tested against the real runtimes.
 pub struct TestPolicy;
 
+parameter_types! { pub static PrimaryGroups: Vec<(AccountId, Vec<AccountId>)> = Vec::new(); }
+
 impl AccountCallFilter<Test> for TestPolicy {
+	fn operational_registration(
+		_: &RuntimeCall,
+	) -> Option<([AccountId; 3], &OperationalRegistrationConsent<Test>)> {
+		None
+	}
+	fn canonical_operational_registration(_: &RuntimeCall) -> Option<RuntimeCall> {
+		None
+	}
 	fn ensure_allowed(
 		account: &AccountId,
 		call: &RuntimeCall,
@@ -206,28 +229,19 @@ impl AccountCallFilter<Test> for TestPolicy {
 		Weight::zero()
 	}
 	fn primary_account(account: &AccountId) -> AccountId {
-		account.clone()
+		PrimaryGroups::get()
+			.into_iter()
+			.find(|(_, members)| members.contains(account))
+			.map(|(default, _)| default)
+			.unwrap_or_else(|| account.clone())
 	}
 
 	fn primary_accounts(account: &AccountId) -> Vec<AccountId> {
-		vec![account.clone()]
-	}
-
-	fn fee_accounts(owner: &AccountId) -> Vec<AccountId> {
-		pallet_proxy::Proxies::<Test>::get(owner)
-			.0
+		PrimaryGroups::get()
 			.into_iter()
-			.filter(|proxy| proxy.proxy_type == ProxyType::Mining)
-			.map(|proxy| proxy.delegate)
-			.collect()
-	}
-
-	fn max_primary_accounts() -> u32 {
-		1
-	}
-
-	fn max_fee_accounts() -> u32 {
-		8
+			.find(|(default, _)| default == account)
+			.map(|(_, members)| members)
+			.unwrap_or_else(|| vec![account.clone()])
 	}
 
 	fn primary_account_weight() -> Weight {
@@ -235,10 +249,6 @@ impl AccountCallFilter<Test> for TestPolicy {
 	}
 
 	fn primary_accounts_weight() -> Weight {
-		Weight::zero()
-	}
-
-	fn fee_accounts_weight() -> Weight {
 		Weight::zero()
 	}
 
@@ -295,6 +305,7 @@ pub fn externalities() -> TestState {
 	let mut ext = new_test_with_genesis::<Test>(|_| {});
 	ext.execute_with(|| {
 		CurrentTick::set(0);
+		PrimaryGroups::set(Vec::new());
 		SecurityDepositBase::set(10);
 		System::set_block_number(1);
 		for seed in 1..=8 {
@@ -359,16 +370,16 @@ pub fn registration_call(main: u8, policy: Policy<Test>) -> RuntimeCall {
 		quorum: policy.quorum,
 		recovery_account: policy.recovery_account,
 		recovery_delay: policy.recovery_delay,
-		fee_wallets: Default::default(),
+		linked_accounts: Default::default(),
 		authorization: authorization(&account(main)),
 		approvals: Default::default(),
 	})
 }
 
-pub fn link_fee_wallets_call(main: u8, wallets: &[u8]) -> RuntimeCall {
-	RuntimeCall::AccountSecurity(Call::link_fee_wallets {
+pub fn link_accounts_call(main: u8, wallets: &[u8]) -> RuntimeCall {
+	RuntimeCall::AccountSecurity(Call::link_accounts {
 		account: account(main),
-		fee_wallets: wallets
+		linked_accounts: wallets
 			.iter()
 			.map(|wallet| account(*wallet))
 			.collect::<Vec<_>>()
@@ -429,7 +440,8 @@ pub fn sign_call(mut call: RuntimeCall, seeds: &[u8]) -> RuntimeCall {
 	};
 	match security {
 		Call::register { approvals, .. } |
-		Call::link_fee_wallets { approvals, .. } |
+		Call::link_accounts { approvals, .. } |
+		Call::unlink_accounts { approvals, .. } |
 		Call::update_policy { approvals, .. } |
 		Call::cancel_policy_update { approvals, .. } |
 		Call::execute { approvals, .. } => *approvals = signatures,

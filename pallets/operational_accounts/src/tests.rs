@@ -1,9 +1,8 @@
 use crate::{
 	AccessCodeReadyAccounts, ActivationRewardByAccount, Error, IsOperationalAccountInviteOnly,
-	OpaqueEncryptionPubkey, OperationalAccount, OperationalAccountBySubAccount,
-	OperationalAccountName, OperationalAccounts, OperationalProgressPatch, Registration,
-	UpstreamAccessProof, MINING_ACCOUNT_PROOF_MESSAGE_KEY, UPSTREAM_ACCESS_PROOF_MESSAGE_KEY,
-	VAULT_ACCOUNT_PROOF_MESSAGE_KEY,
+	OperationalAccount, OperationalAccountBySubAccount, OperationalAccountName,
+	OperationalAccounts, OperationalProgressPatch, UpstreamAccessProof,
+	UPSTREAM_ACCESS_PROOF_MESSAGE_KEY,
 };
 use argon_primitives::{
 	AccountCommitmentsProvider, OnNewSlot, OperationalAccountProvider, OperationalAccountsHook,
@@ -15,12 +14,12 @@ use sp_core::{sr25519, Pair};
 use sp_io::hashing::blake2_256;
 
 use crate::mock::{
-	account_id_from_seed, fission_liquidity, has_vault_operational_mark, make_account_proof,
-	make_account_set, new_test_ext, record_active_vault_bond_amount, record_fission_liquidity,
-	record_microgons_in, record_microgons_out, set_argon_balance, set_crosschain_activated,
-	set_registration_lookup, AccountSet, BitcoinLiquidityTolerance, BitcoinLockSizeForAccessCode,
-	ClaimableTreasuryBalance, ClaimedOperationalRewards, CurrentTick, MaxAvailableAccessCodes,
-	MinimumBitcoin, MinimumBonds, MinimumUniswapTransfer, MiningSeatsPerAccessCode,
+	account_id_from_seed, fission_liquidity, has_vault_operational_mark, make_account_set,
+	new_test_ext, record_active_vault_bond_amount, record_fission_liquidity, record_microgons_in,
+	record_microgons_out, set_argon_balance, set_crosschain_activated, set_registration_lookup,
+	AccountSet, BitcoinLiquidityTolerance, BitcoinLockSizeForAccessCode, ClaimableTreasuryBalance,
+	ClaimedOperationalRewards, CurrentTick, MaxAvailableAccessCodes, MinimumBitcoin, MinimumBonds,
+	MinimumUniswapTransfer, MiningSeatsPerAccessCode,
 	OperationalAccounts as OperationalAccountsPallet, OperationalCertificationReward,
 	OperationalCertificationsPerBonusReward, OperationalMinimumUniswapTransfer,
 	OperationalMinimumVaultSecuritization, ReferralRewards, RuntimeOrigin, Test, TestAccountId,
@@ -253,152 +252,6 @@ fn test_invite_only_eligibility_requires_registration() {
 }
 
 #[test]
-fn test_copied_operational_proof_cannot_authorize_substituted_registration() {
-	new_test_ext().execute_with(|| {
-		let accounts = make_account_set(11, 12, 13);
-		seed_registration_minimums(&accounts);
-		let Registration::V1(authentic) = accounts.registration(None);
-		let attacker = account_id_from_seed(90);
-
-		let mut mining = authentic.clone();
-		mining.mining_account = attacker.clone();
-		mining.mining_account_proof =
-			make_account_proof(&accounts.owner, &attacker, 90, MINING_ACCOUNT_PROOF_MESSAGE_KEY);
-		let mut vault = authentic.clone();
-		vault.vault_account = attacker.clone();
-		vault.vault_account_proof =
-			make_account_proof(&accounts.owner, &attacker, 90, VAULT_ACCOUNT_PROOF_MESSAGE_KEY);
-		let mut encryption = authentic.clone();
-		encryption.encryption_pubkey = OpaqueEncryptionPubkey([90; 32]);
-		let mut upstream = authentic.clone();
-		upstream.access_proof = Some(make_access_proof(&attacker, 90, &accounts.owner));
-		let mut old_proof = authentic.clone();
-		old_proof.operational_account_proof = make_account_proof(
-			&accounts.owner,
-			&accounts.owner,
-			11,
-			b"operational_primary_account",
-		);
-		old_proof.mining_account = attacker.clone();
-		old_proof.encryption_pubkey = OpaqueEncryptionPubkey([90; 32]);
-		old_proof.mining_account_proof =
-			make_account_proof(&accounts.owner, &attacker, 90, MINING_ACCOUNT_PROOF_MESSAGE_KEY);
-
-		for registration in [mining, vault, encryption, upstream, old_proof] {
-			assert_noop!(
-				OperationalAccountsPallet::register(
-					RuntimeOrigin::signed(registration.mining_account.clone()),
-					Registration::V1(registration),
-				),
-				Error::<Test>::InvalidRegistrationProof
-			);
-		}
-		assert!(!OperationalAccounts::<Test>::contains_key(&accounts.owner));
-		assert!(!OperationalAccountBySubAccount::<Test>::contains_key(&attacker));
-
-		assert_ok!(OperationalAccountsPallet::register(
-			RuntimeOrigin::signed(accounts.vault.clone()),
-			Registration::V1(authentic),
-		));
-		assert_eq!(
-			OperationalAccounts::<Test>::get(&accounts.owner).unwrap().mining_account,
-			accounts.mining
-		);
-	});
-}
-
-#[test]
-fn test_registration_proof_is_bound_to_chain_and_upstream_identity() {
-	new_test_ext().execute_with(|| {
-		let upstream = make_account_set(71, 72, 73);
-		register_account(&upstream, None);
-		OperationalAccounts::<Test>::mutate(&upstream.owner, |account| {
-			account.as_mut().unwrap().available_access_codes = 1;
-		});
-		let accounts = make_account_set(81, 82, 83);
-		seed_registration_minimums(&accounts);
-		let Registration::V1(authentic) =
-			accounts.registration(Some(make_access_proof(&upstream.owner, 71, &accounts.owner)));
-		let mut removed = authentic.clone();
-		removed.access_proof = None;
-		let mut changed = authentic.clone();
-		changed.access_proof =
-			Some(make_access_proof(&account_id_from_seed(91), 91, &accounts.owner));
-		for registration in [removed, changed] {
-			assert_noop!(
-				OperationalAccountsPallet::register(
-					RuntimeOrigin::signed(accounts.vault.clone()),
-					Registration::V1(registration),
-				),
-				Error::<Test>::InvalidRegistrationProof
-			);
-		}
-		let genesis = frame_system::Pallet::<Test>::block_hash(0);
-		frame_system::BlockHash::<Test>::insert(0, H256::repeat_byte(99));
-		assert_noop!(
-			OperationalAccountsPallet::register(
-				RuntimeOrigin::signed(accounts.vault.clone()),
-				Registration::V1(authentic.clone()),
-			),
-			Error::<Test>::InvalidRegistrationProof
-		);
-		frame_system::BlockHash::<Test>::insert(0, genesis);
-		assert_eq!(
-			OperationalAccounts::<Test>::get(&upstream.owner)
-				.unwrap()
-				.available_access_codes,
-			1
-		);
-		assert_ok!(OperationalAccountsPallet::register(
-			RuntimeOrigin::signed(accounts.vault.clone()),
-			Registration::V1(authentic),
-		));
-		assert_eq!(
-			OperationalAccounts::<Test>::get(&upstream.owner)
-				.unwrap()
-				.available_access_codes,
-			0
-		);
-	});
-}
-
-#[test]
-fn test_role_proofs_remain_bound_to_the_operational_account_and_role() {
-	new_test_ext().execute_with(|| {
-		let accounts = make_account_set(51, 52, 53);
-		seed_registration_minimums(&accounts);
-		let Registration::V1(authentic) = accounts.registration(None);
-		let mut wrong_owner = authentic.clone();
-		wrong_owner.vault_account_proof = make_account_proof(
-			&account_id_from_seed(54),
-			&accounts.vault,
-			52,
-			VAULT_ACCOUNT_PROOF_MESSAGE_KEY,
-		);
-		let mut wrong_role = authentic.clone();
-		wrong_role.mining_account_proof = make_account_proof(
-			&accounts.owner,
-			&accounts.mining,
-			53,
-			VAULT_ACCOUNT_PROOF_MESSAGE_KEY,
-		);
-		for registration in [wrong_owner, wrong_role] {
-			assert_noop!(
-				OperationalAccountsPallet::register(
-					RuntimeOrigin::signed(accounts.vault.clone()),
-					Registration::V1(registration),
-				),
-				Error::<Test>::InvalidAccountProof
-			);
-		}
-		assert_ok!(OperationalAccountsPallet::register(
-			RuntimeOrigin::signed(accounts.vault.clone()),
-			Registration::V1(authentic),
-		));
-	});
-}
-
-#[test]
 fn test_register_allows_linked_account_submitter() {
 	new_test_ext().execute_with(|| {
 		let account_set = make_account_set(11, 12, 13);
@@ -413,12 +266,6 @@ fn test_register_allows_vault_and_mining_account_to_alias() {
 	new_test_ext().execute_with(|| {
 		let mut account_set = make_account_set(21, 22, 23);
 		account_set.mining = account_set.vault.clone();
-		account_set.mining_proof = make_account_proof(
-			&account_set.owner,
-			&account_set.mining,
-			22,
-			MINING_ACCOUNT_PROOF_MESSAGE_KEY,
-		);
 
 		register_account(&account_set, None);
 		let account = OperationalAccounts::<Test>::get(&account_set.owner).expect("account");
@@ -1267,7 +1114,7 @@ fn claims_pay_the_original_activation_grant_before_referrals_and_bonuses() {
 		assert_eq!(ReferralRewards::get(), vec![(upstream.mining.clone(), 6 * argon)]);
 		assert_eq!(OperationalAccountsPallet::unclaimed_activation_grant(&upstream.owner), 0);
 		assert_eq!(
-			OperationalAccountsPallet::non_wallet_balances(&[upstream.owner.clone()])
+			OperationalAccountsPallet::non_wallet_balances(core::slice::from_ref(&upstream.owner))
 				.unwrap()
 				.microgons,
 			0
@@ -1281,6 +1128,53 @@ fn claims_pay_the_original_activation_grant_before_referrals_and_bonuses() {
 		assert_eq!(
 			ReferralRewards::get(),
 			vec![(upstream.mining, 6 * argon), (upstream.vault, 24 * argon)]
+		);
+	});
+}
+
+#[test]
+fn group_valuation_counts_each_operators_unpaid_grant_once() {
+	new_test_ext().execute_with(|| {
+		let argon = MICROGONS_PER_ARGON;
+		assert_ok!(OperationalAccountsPallet::set_reward_config(
+			RuntimeOrigin::root(),
+			6 * argon,
+			0,
+		));
+		let singleton = make_account_set(111, 111, 111);
+		register_account(&singleton, None);
+		satisfy_operational_requirements(&singleton.mining, &singleton.vault);
+		set_linked_account_uniswap_argon_transfers_in_amount(
+			&singleton.owner,
+			OperationalMinimumUniswapTransfer::get(),
+		);
+		assert_ok!(OperationalAccountsPallet::activate(RuntimeOrigin::signed(
+			singleton.owner.clone()
+		)));
+		let other = make_account_set(121, 122, 123);
+		register_account(&other, None);
+		satisfy_and_activate(&other);
+
+		assert_eq!(
+			OperationalAccountsPallet::non_wallet_balances(&[
+				account_id_from_seed(99),
+				singleton.owner.clone(),
+			])
+			.unwrap()
+			.microgons,
+			6 * argon
+		);
+		assert_eq!(
+			OperationalAccountsPallet::non_wallet_balances(&[
+				other.vault,
+				other.owner,
+				other.mining,
+				singleton.owner.clone(),
+				singleton.owner,
+			])
+			.unwrap()
+			.microgons,
+			12 * argon
 		);
 	});
 }

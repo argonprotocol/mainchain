@@ -1,7 +1,8 @@
 use super::*;
 use alloc::collections::BTreeMap;
 use argon_primitives::{
-	treasury::CollectAmounts, AccountCommitmentBalances, ArgonCPI, MICROGONS_PER_ARGON,
+	treasury::CollectAmounts, AccountCommitmentBalances, ArgonCPI, OperationalAccountProvider,
+	MICROGONS_PER_ARGON,
 };
 use frame_support::traits::{StorageMapShim, VariantCount};
 use polkadot_sdk::pallet_balances::{self, Account, AccountData, Instance1};
@@ -12,6 +13,21 @@ frame_support::construct_runtime!(pub enum Test {
 	Ownership: pallet_balances::<Instance1>,
 	AccountCommitments: crate,
 });
+
+crate::transactional_call!(TransactionalCall, RuntimeCall, AccountCommitments);
+
+pub fn terms(notice_frames: FrameId) -> CommitmentTerms {
+	CommitmentTerms { notice_frames }
+}
+
+pub fn effective_terms(account: u64) -> Option<CommitmentTerms> {
+	if ProgramState::<Test>::get() != ProgramStatus::Active {
+		return None;
+	}
+	let record = CommitmentsByDefaultAccount::<Test>::get(LinkedWallets::default_account(&account))
+		.commitment?;
+	AccountCommitments::active_terms_at_frame(record, CurrentFrame::get())
+}
 
 #[derive_impl(frame_system::config_preludes::TestDefaultConfig as frame_system::DefaultConfig)]
 impl frame_system::Config for Test {
@@ -75,9 +91,25 @@ parameter_types! {
 	pub static MiningBidFunders: Vec<u64> = Vec::new();
 	pub static ActiveMiningBidCosts: BTreeMap<u64, Balance> = BTreeMap::new();
 	pub static UnclaimedActivationGrants: BTreeMap<u64, Balance> = BTreeMap::new();
+	pub static RegisteredOperatorAccounts: Vec<u64> = Vec::new();
 }
 
 pub struct MockTransfers;
+
+pub struct MockOperators;
+impl OperationalAccountProvider<u64> for MockOperators {
+	type Weights = ();
+
+	fn operational_account(account: &u64) -> Option<u64> {
+		RegisteredOperatorAccounts::get()
+			.into_iter()
+			.find(|operator| operator == account)
+	}
+
+	fn is_eligible(account: &u64) -> bool {
+		Self::operational_account(account).is_some()
+	}
+}
 
 pub struct LinkedWallets;
 impl AccountSecurityProvider<u64> for LinkedWallets {
@@ -87,9 +119,6 @@ impl AccountSecurityProvider<u64> for LinkedWallets {
 	type Weights = ();
 
 	fn register_account_group(_: &u64) -> DispatchResult {
-		Ok(())
-	}
-	fn update_account_group(_: &u64, _: &[u64]) -> DispatchResult {
 		Ok(())
 	}
 
@@ -162,6 +191,7 @@ impl PriceProvider<Balance> for MockPriceProvider {
 }
 
 impl Config for Test {
+	type OperationalAccounts = MockOperators;
 	type AccountCommitments = (MockMiningSlot, MockEarnings, MockTransfers, LinkedWallets);
 	type BurnEventHandler = ();
 	type PriceProvider = MockPriceProvider;
@@ -194,6 +224,7 @@ pub fn new_test_ext() -> TestState {
 		MiningBidFunders::set(Vec::new());
 		ActiveMiningBidCosts::set(BTreeMap::new());
 		UnclaimedActivationGrants::set(BTreeMap::new());
+		RegisteredOperatorAccounts::set(Vec::new());
 		Balances::mint_into(&5, 100 * MICROGONS_PER_ARGON).unwrap();
 		AccountCommitments::activate(RuntimeOrigin::root()).unwrap();
 		start_frame(1, 1);

@@ -210,8 +210,8 @@ where
 pub struct ProviderWeightAdapter<T>(PhantomData<T>);
 
 impl<T: Config> AccountCommitmentsProviderWeightInfo for ProviderWeightAdapter<T> {
-	fn non_wallet_balances(_: u32) -> Weight {
-		T::WeightInfo::provider_unclaimed_activation_grant()
+	fn non_wallet_balances(accounts: u32) -> Weight {
+		T::WeightInfo::provider_unclaimed_activation_grant().saturating_mul(accounts.into())
 	}
 }
 

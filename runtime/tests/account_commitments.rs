@@ -1,6 +1,6 @@
 use super::mock::{
-	account, authorized_call, enroll, externalities, link_accounts, link_fee_wallets_call,
-	register_proxy, set_vault_delegate, sign_call, signed,
+	account, authorized_call, enroll, externalities, link_accounts, link_accounts_call,
+	register_proxy, registration, registration_minimums, set_vault_delegate, sign_call, signed,
 };
 use crate::*;
 use argon_primitives::{
@@ -12,10 +12,10 @@ use argon_primitives::{
 };
 use frame_support::{assert_noop, assert_ok, traits::Hooks};
 use pallet_account_commitments::{
-	Activated, Call as CommitmentCall, CirculationAtFrameStart, CommitmentTerms,
-	CommitmentsByDefaultAccount, Error as CommitmentError, HoldReason,
-	InvestmentHistoryBackfilledToBlock, InvestmentHistoryImport, PendingWithdrawalsByTransferId,
-	WithdrawableFunds, WithdrawableFundsByAccountAndMaturityFrame, WithdrawalNoticeSlotsByAccount,
+	Call as CommitmentCall, CommitmentTerms, CommitmentsByDefaultAccount, Error as CommitmentError,
+	HoldReason, InvestmentHistoryBackfilledToBlock, InvestmentHistoryImport,
+	PendingWithdrawalsByTransferId, ProgramState, ProgramStatus, WithdrawableFunds,
+	WithdrawableFundsByAccountAndMaturityFrame, WithdrawalNoticeSlotsByAccount,
 	WithdrawalTransferId,
 };
 use pallet_account_security::Error as SecurityError;
@@ -39,7 +39,130 @@ use pallet_treasury_positions::{
 };
 use pallet_utility::Call as UtilityCall;
 use sp_core::{ed25519, H160};
-use sp_runtime::traits::Dispatchable;
+use sp_runtime::{traits::Dispatchable, Permill};
+
+#[test]
+fn operator_signup_preserves_commitments_principal_and_withdrawal_notices() {
+	for notice_frames in [90, CommitmentMaxNoticeFrames::get()] {
+		externalities().execute_with(|| {
+			registration_minimums(account(1));
+			set_vault_delegate(1, account(5), account(4));
+			for (seed, frames) in [(1, notice_frames), (4, 90), (5, 90), (6, 90)] {
+				assert_ok!(AccountCommitments::set_commitment(
+					RuntimeOrigin::signed(account(seed)),
+					Some(CommitmentTerms { notice_frames: frames })
+				));
+			}
+			for (seed, value) in [(1, 50 * ARGON), (4, 5 * ARGON)] {
+				let payment = RuntimeCall::Balances(BalancesCall::transfer_keep_alive {
+					dest: account(seed).into(),
+					value,
+				});
+				assert_ok!(
+					TransactionalCall::from(payment).dispatch(RuntimeOrigin::signed(account(8)))
+				);
+			}
+			let frame = MiningSlot::current_frame_id();
+			let vault_maturity = frame + notice_frames;
+			let fee_maturity = frame + 90;
+			for (seed, amount) in [(1, 10 * ARGON), (4, 2 * ARGON)] {
+				assert_ok!(AccountCommitments::request_withdrawable_funds(
+					RuntimeOrigin::signed(account(seed)),
+					AssetKind::Argon,
+					amount
+				));
+			}
+			let vault_notice = WithdrawableFundsByAccountAndMaturityFrame::<Runtime>::get(
+				account(1),
+				(AssetKind::Argon, vault_maturity),
+			);
+			let fee_notice = WithdrawableFundsByAccountAndMaturityFrame::<Runtime>::get(
+				account(4),
+				(AssetKind::Argon, fee_maturity),
+			);
+			NextFrameId::<Runtime>::put(frame + 21);
+
+			let pallet_operational_accounts::Registration::V2(mut package) = registration(5, 1, 6);
+			package.consent.linked_accounts = vec![account(4)].try_into().unwrap();
+			let signup =
+				RuntimeCall::OperationalAccounts(pallet_operational_accounts::Call::register {
+					registration: pallet_operational_accounts::Registration::V2(package),
+				});
+			let without_fee_consent = sign_call(signup.clone(), &[5, 1, 6]);
+			assert_noop!(
+				without_fee_consent.dispatch(RuntimeOrigin::signed(account(5))),
+				SecurityError::<Runtime>::ApprovalRequired
+			);
+			let approved = sign_call(signup, &[5, 1, 6, 4]);
+			assert_ok!(Executive::apply_extrinsic(signed(5, approved)).unwrap());
+
+			let year = CommitmentTerms { notice_frames: CommitmentMaxNoticeFrames::get() };
+			for seed in [1, 4, 5, 6] {
+				assert_eq!(AccountCommitments::active_commitment(&account(seed)), Some(year));
+				assert_eq!(AccountCommitments::reward_share(&account(seed)), Permill::one());
+			}
+			let group = CommitmentsByDefaultAccount::<Runtime>::get(account(1));
+			let expected_change_frame = if notice_frames == year.notice_frames {
+				frame
+			} else {
+				MiningSlot::current_frame_id()
+			};
+			assert_eq!(group.commitment.unwrap().changed_at_frame, expected_change_frame);
+			assert_eq!(group.transfer_in_value_in_microgons, 55 * ARGON);
+			assert_eq!(group.reserved_withdrawable_value_in_microgons, 12 * ARGON);
+			for seed in [4, 5, 6] {
+				assert!(!CommitmentsByDefaultAccount::<Runtime>::contains_key(account(seed)));
+			}
+			for (seed, maturity, notice, amount) in [
+				(1, vault_maturity, vault_notice, 10 * ARGON),
+				(4, fee_maturity, fee_notice, 2 * ARGON),
+			] {
+				assert_eq!(
+					WithdrawableFundsByAccountAndMaturityFrame::<Runtime>::get(
+						account(seed),
+						(AssetKind::Argon, maturity)
+					),
+					notice
+				);
+				assert_eq!(
+					Balances::balance_on_hold(
+						&HoldReason::WithdrawableFunds.into(),
+						&account(seed)
+					),
+					amount
+				);
+			}
+			assert_noop!(
+				AccountCommitments::set_commitment(RuntimeOrigin::signed(account(1)), None),
+				CommitmentError::<Runtime>::OperatorCommitmentRequired
+			);
+		});
+	}
+}
+
+#[test]
+fn an_operator_with_one_primary_wallet_cannot_join_another_fee_group_before_activation() {
+	externalities().execute_with(|| {
+		ProgramState::<Runtime>::put(ProgramStatus::Inactive);
+		registration_minimums(account(1));
+		assert_ok!(OperationalAccounts::register(
+			RuntimeOrigin::signed(account(1)),
+			registration(1, 1, 1)
+		));
+		set_vault_delegate(1, account(7), account(1));
+		let consent = sign_call(link_accounts_call(7, &[1]), &[1]);
+		assert_noop!(
+			consent.dispatch(RuntimeOrigin::signed(account(7))),
+			CommitmentError::<Runtime>::AccountAlreadyCommitted
+		);
+		assert_eq!(AccountSecurity::default_account(&account(1)), account(1));
+		assert_ok!(AccountCommitments::activate(RuntimeOrigin::root()));
+		assert_eq!(
+			AccountCommitments::active_commitment(&account(1)),
+			Some(CommitmentTerms { notice_frames: CommitmentMaxNoticeFrames::get() })
+		);
+	});
+}
 
 #[test]
 fn commitment_signup_charges_for_registration_and_preserves_fee_wallet_consent() {
@@ -49,17 +172,12 @@ fn commitment_signup_charges_for_registration_and_preserves_fee_wallet_consent()
 			set_vault_delegate(1, owner.clone(), account(8));
 			register_proxy(owner.clone(), account(9), ProxyType::MiningBidRealPaysFee, 0);
 			if consented {
-				let consent = sign_call(link_fee_wallets_call(1, &[8, 9]), &[8, 9]);
+				let consent = sign_call(link_accounts_call(1, &[8, 9]), &[8, 9]);
 				assert_ok!(consent.dispatch(RuntimeOrigin::signed(owner.clone())));
 			}
 
 			let signup = RuntimeCall::AccountCommitments(CommitmentCall::set_commitment {
-				terms: Some(CommitmentTerms {
-					notice_frames: 365,
-					exit_circulation: 1_000_000_000_000 * ARGON,
-				}),
-				withdrawable_argons: 0,
-				withdrawable_argonots: 0,
+				terms: Some(CommitmentTerms { notice_frames: 365 }),
 			});
 			let balance = Balances::free_balance(&owner);
 			assert_ok!(Executive::apply_extrinsic(signed(1, signup)).unwrap());
@@ -77,7 +195,7 @@ fn commitment_signup_charges_for_registration_and_preserves_fee_wallet_consent()
 			// Signup must not charge the replacement of a maximum-size fee-wallet group.
 			assert!(fee < ARGON / 100, "commitment signup charged {fee} microgons");
 			assert_eq!(Balances::free_balance(&owner), balance - fee);
-			assert!(CommitmentsByDefaultAccount::<Runtime>::get(&owner).has_enrolled);
+			assert!(CommitmentsByDefaultAccount::<Runtime>::get(&owner).commitment.is_some());
 			assert_eq!(
 				pallet_account_security::ManagedWalletOwnerByAccount::<Runtime>::get(&owner),
 				Some(owner.clone())
@@ -139,7 +257,7 @@ fn uncommitted_native_transfers_do_not_require_activation_or_imported_history() 
 		] {
 			externalities().execute_with(|| {
 				if !activated {
-					Activated::<Runtime>::kill();
+					ProgramState::<Runtime>::kill();
 				}
 				InvestmentHistoryBackfilledToBlock::<Runtime>::put(43);
 				NextFrameId::<Runtime>::put(3);
@@ -168,7 +286,7 @@ fn uncommitted_native_transfers_do_not_require_activation_or_imported_history() 
 					AssetKind::Argonot => received * 2,
 				};
 				let sender = CommitmentsByDefaultAccount::<Runtime>::get(account(6));
-				assert!(!sender.has_enrolled);
+				assert!(sender.commitment.is_none());
 				assert_eq!(sender.transfer_out_value_in_microgons, value);
 				assert_eq!(sender.reserved_withdrawable_value_in_microgons, 0);
 				assert_eq!(
@@ -187,7 +305,7 @@ fn uncommitted_gateway_requests_do_not_require_activation_or_imported_history() 
 		for asset in [AssetKind::Argon, AssetKind::Argonot] {
 			externalities().execute_with(|| {
 				if !activated {
-					Activated::<Runtime>::kill();
+					ProgramState::<Runtime>::kill();
 				}
 				InvestmentHistoryBackfilledToBlock::<Runtime>::put(43);
 				NextFrameId::<Runtime>::put(3);
@@ -255,7 +373,7 @@ fn uncommitted_gateway_requests_do_not_require_activation_or_imported_history() 
 				assert!(pending.funds_by_maturity_frame.is_empty());
 				assert_eq!(pending.value_in_microgons, value);
 				let record = CommitmentsByDefaultAccount::<Runtime>::get(account(6));
-				assert!(!record.has_enrolled);
+				assert!(record.commitment.is_none());
 				assert_eq!(record.transfer_out_value_in_microgons, 0);
 				assert_eq!(record.reserved_withdrawable_value_in_microgons, value);
 			});
@@ -268,7 +386,7 @@ fn uncommitted_localchain_transfers_settle_and_refund_while_history_is_incomplet
 	for activated in [false, true] {
 		externalities().execute_with(|| {
 			if !activated {
-				Activated::<Runtime>::kill();
+				ProgramState::<Runtime>::kill();
 			}
 			InvestmentHistoryBackfilledToBlock::<Runtime>::put(43);
 			assert_ok!(Notaries::propose(
@@ -326,7 +444,7 @@ fn uncommitted_localchain_transfers_settle_and_refund_while_history_is_incomplet
 			LocalchainTransfer::notebook_submitted(&header);
 			LocalchainTransfer::notebook_submitted(&header);
 			let settled = CommitmentsByDefaultAccount::<Runtime>::get(account(6));
-			assert!(!settled.has_enrolled);
+			assert!(settled.commitment.is_none());
 			assert_eq!(settled.reserved_withdrawable_value_in_microgons, 0);
 			assert_eq!(settled.transfer_out_value_in_microgons, 3 * ARGON);
 			assert_eq!(PendingWithdrawalsByTransferId::<Runtime>::iter().count(), 0);
@@ -338,8 +456,7 @@ fn uncommitted_localchain_transfers_settle_and_refund_while_history_is_incomplet
 #[test]
 fn collect_pays_full_earnings_until_activation() {
 	externalities().execute_with(|| {
-		Activated::<Runtime>::kill();
-		CirculationAtFrameStart::<Runtime>::put(ARGON);
+		ProgramState::<Runtime>::kill();
 		let owner = account(6);
 		let before = Balances::free_balance(&owner);
 
@@ -349,11 +466,11 @@ fn collect_pays_full_earnings_until_activation() {
 		assert_eq!(Balances::free_balance(&owner), before + 100 * ARGON);
 
 		assert_ok!(AccountCommitments::activate(RuntimeOrigin::root()));
-		assert_eq!(CirculationAtFrameStart::<Runtime>::get(), Some(ARGON));
+		assert_eq!(ProgramState::<Runtime>::get(), ProgramStatus::Active);
 		assert_ok!(TreasuryPositions::fund(CollectSource::Bonds, 100 * ARGON));
 		assert_ok!(TreasuryPositions::accrue(&owner, CollectSource::Bonds, 100 * ARGON));
 		assert_ok!(TreasuryPositions::collect(RuntimeOrigin::signed(owner.clone())));
-		assert_eq!(Balances::free_balance(&owner), before + 101 * ARGON);
+		assert_eq!(Balances::free_balance(&owner), before + 150 * ARGON);
 	});
 }
 
@@ -446,17 +563,12 @@ fn mint_frame_close_pays_recovery_before_replacing_the_earning_seats() {
 }
 
 #[test]
-fn committed_group_exits_require_notice_even_with_security_approval() {
+fn both_asset_exits_require_notice_and_security_approval() {
 	externalities().execute_with(|| {
 		link_accounts(account(5), account(1), account(6));
 		enroll(1, 2, 3);
-		let terms =
-			Some(CommitmentTerms { notice_frames: 30, exit_circulation: 100_000_000 * ARGON });
-		let set = RuntimeCall::AccountCommitments(CommitmentCall::set_commitment {
-			terms,
-			withdrawable_argons: 0,
-			withdrawable_argonots: 0,
-		});
+		let terms = Some(CommitmentTerms { notice_frames: CommitmentMaxNoticeFrames::get() });
+		let set = RuntimeCall::AccountCommitments(CommitmentCall::set_commitment { terms });
 		let payment = RuntimeCall::Balances(BalancesCall::transfer_keep_alive {
 			dest: account(4).into(),
 			value: 10 * ARGON,
@@ -481,15 +593,20 @@ fn committed_group_exits_require_notice_even_with_security_approval() {
 		assert!(AccountCommitments::active_commitment(&account(1)).is_none());
 		assert_eq!(Balances::free_balance(account(4)), recipient_before);
 
-		let funded_signup = RuntimeCall::AccountCommitments(CommitmentCall::set_commitment {
-			terms,
-			withdrawable_argons: 10 * ARGON,
-			withdrawable_argonots: 0,
+		let signup = RuntimeCall::AccountCommitments(CommitmentCall::set_commitment { terms });
+		let notice = RuntimeCall::AccountCommitments(CommitmentCall::request_withdrawable_funds {
+			asset: AssetKind::Argon,
+			amount: 10 * ARGON,
 		});
 		let batch = RuntimeCall::Utility(UtilityCall::batch_all {
-			calls: vec![funded_signup.into(), payment.clone().into()],
+			calls: vec![signup.into(), notice.into()],
 		});
 		assert_ok!(Executive::apply_extrinsic(signed(2, authorized_call(1, batch))).unwrap());
+		let maturity_frame = MiningSlot::current_frame_id() + CommitmentMaxNoticeFrames::get();
+		NextFrameId::<Runtime>::put(maturity_frame + 1);
+		assert_ok!(
+			Executive::apply_extrinsic(signed(2, authorized_call(1, payment.clone()))).unwrap()
+		);
 		assert_eq!(Balances::free_balance(account(4)), recipient_before + 10 * ARGON);
 
 		let internal = RuntimeCall::Ownership(BalancesCall::transfer_all {
@@ -520,13 +637,13 @@ fn committed_group_exits_require_notice_even_with_security_approval() {
 		System::assert_has_event(
 			pallet_account_security::Event::<Runtime>::Executed {
 				account: account(6),
-				nonce: 3,
+				nonce: 4,
 				result: Err(CommitmentError::<Runtime>::InsufficientNotice.into()),
 			}
 			.into(),
 		);
 
-		let maturity_frame = MiningSlot::current_frame_id() + 30;
+		let maturity_frame = MiningSlot::current_frame_id() + CommitmentMaxNoticeFrames::get();
 		assert_ok!(AccountCommitments::request_withdrawable_funds(
 			RuntimeOrigin::signed(account(6)),
 			AssetKind::Argon,
@@ -542,6 +659,50 @@ fn committed_group_exits_require_notice_even_with_security_approval() {
 		assert_ok!(Executive::apply_extrinsic(signed(2, authorized_call(6, withdraw))).unwrap());
 		assert_eq!(Balances::free_balance(account(4)), before + 10 * ARGON);
 		assert!(AccountCommitments::active_commitment(&account(6)).is_some());
+
+		// ARGONOT needs both a matured withdrawal notice and exit approval.
+		assert_ok!(Ownership::mint_into(&account(6), 10 * ARGON));
+		let frame = MiningSlot::current_frame_id();
+		HistoricArgonotAverageByFrame::<Runtime>::mutate(|prices| {
+			prices.try_insert(frame.saturating_sub(1), 2 * ARGON).unwrap();
+		});
+		let payment = RuntimeCall::Ownership(BalancesCall::transfer_keep_alive {
+			dest: account(4).into(),
+			value: ARGON,
+		});
+		let outgoing =
+			CommitmentsByDefaultAccount::<Runtime>::get(account(1)).transfer_out_value_in_microgons;
+		assert_eq!(
+			Executive::apply_extrinsic(signed(6, payment.clone())),
+			Err(SecurityError::<Runtime>::ApprovalRequired.into())
+		);
+		assert_ok!(
+			Executive::apply_extrinsic(signed(2, authorized_call(6, payment.clone()))).unwrap()
+		);
+		assert_eq!(
+			CommitmentsByDefaultAccount::<Runtime>::get(account(1)).transfer_out_value_in_microgons,
+			outgoing
+		);
+		assert_ok!(AccountCommitments::request_withdrawable_funds(
+			RuntimeOrigin::signed(account(6)),
+			AssetKind::Argonot,
+			ARGON
+		));
+		let maturity = frame + CommitmentMaxNoticeFrames::get();
+		pallet_mining_slot::NextFrameId::<Runtime>::put(maturity + 1);
+		HistoricArgonotAverageByFrame::<Runtime>::mutate(|prices| {
+			prices.try_insert(maturity.saturating_sub(1), 2 * ARGON).unwrap();
+		});
+		assert_ok!(Executive::apply_extrinsic(signed(2, authorized_call(6, payment))).unwrap());
+		assert_eq!(
+			CommitmentsByDefaultAccount::<Runtime>::get(account(1)).transfer_out_value_in_microgons,
+			outgoing + 2 * ARGON
+		);
+		assert_eq!(WithdrawalNoticeSlotsByAccount::<Runtime>::get(account(6)), 0);
+		assert_eq!(
+			Ownership::balance_on_hold(&HoldReason::WithdrawableFunds.into(), &account(6)),
+			0
+		);
 	});
 }
 
@@ -551,12 +712,7 @@ fn bitcoin_payouts_below_target_follow_commitment_and_remain_forfeitable_earning
 		let owner = account(1);
 		assert_ok!(AccountCommitments::set_commitment(
 			RuntimeOrigin::signed(owner.clone()),
-			Some(CommitmentTerms {
-				notice_frames: CommitmentMaxNoticeFrames::get(),
-				exit_circulation: CommitmentProgramExitCirculation::get(),
-			}),
-			0,
-			0
+			Some(CommitmentTerms { notice_frames: CommitmentMaxNoticeFrames::get() })
 		));
 		CommitmentsByDefaultAccount::<Runtime>::mutate(&owner, |record| {
 			record.transfer_in_value_in_microgons = 100 * ARGON;
@@ -652,9 +808,7 @@ fn principal_exit_requires_approval_and_an_atomic_batch_rolls_back_the_burn() {
 		enroll(1, 2, 3);
 		assert_ok!(AccountCommitments::set_commitment(
 			RuntimeOrigin::signed(account(1)),
-			Some(CommitmentTerms { notice_frames: 30, exit_circulation: 100_000_000 * ARGON }),
-			0,
-			0
+			Some(CommitmentTerms { notice_frames: CommitmentMaxNoticeFrames::get() })
 		));
 		CommitmentsByDefaultAccount::<Runtime>::mutate(account(1), |record| {
 			record.transfer_in_value_in_microgons = 205 * ARGON;
@@ -722,9 +876,7 @@ fn bridge_requests_use_principal_notices_and_value_the_full_payment() {
 		let chain = SourceChain::Ethereum;
 		assert_ok!(AccountCommitments::set_commitment(
 			RuntimeOrigin::signed(account(1)),
-			Some(CommitmentTerms { notice_frames: 90, exit_circulation: 100_000_000 * ARGON }),
-			0,
-			0
+			Some(CommitmentTerms { notice_frames: CommitmentMaxNoticeFrames::get() })
 		));
 		Groups::<Runtime>::mutate(account(5), |group| {
 			let group = group.as_mut().unwrap();
@@ -741,7 +893,7 @@ fn bridge_requests_use_principal_notices_and_value_the_full_payment() {
 		WithdrawalNoticeSlotsByAccount::<Runtime>::remove(account(6));
 		let claim_frame = MiningSlot::current_frame_id();
 		assert_ok!(OperationalAccounts::claim_rewards(claimant, 5 * ARGON));
-		let maturity_frame = MiningSlot::current_frame_id() + 90;
+		let maturity_frame = MiningSlot::current_frame_id() + CommitmentMaxNoticeFrames::get();
 		assert_ok!(AccountCommitments::request_withdrawable_funds(
 			RuntimeOrigin::signed(account(6)),
 			AssetKind::Argon,
@@ -853,9 +1005,7 @@ fn localchain_expiry_restores_the_hold_and_confirmation_records_the_outflow() {
 		assert_ok!(Notaries::activate(RuntimeOrigin::root(), account(8)));
 		assert_ok!(AccountCommitments::set_commitment(
 			RuntimeOrigin::signed(account(6)),
-			Some(CommitmentTerms { notice_frames: 30, exit_circulation: 100_000_000 * ARGON }),
-			0,
-			0
+			Some(CommitmentTerms { notice_frames: 30 })
 		));
 		CommitmentsByDefaultAccount::<Runtime>::mutate(account(6), |record| {
 			record.transfer_in_value_in_microgons = 50 * ARGON;
@@ -1006,9 +1156,7 @@ fn partial_batches_consume_only_successful_withdrawals_and_atomic_batches_roll_b
 			assert_ok!(Balances::mint_into(&account(1), 100 * ARGON));
 			assert_ok!(AccountCommitments::set_commitment(
 				RuntimeOrigin::signed(account(1)),
-				Some(CommitmentTerms { notice_frames: 30, exit_circulation: 100_000_000 * ARGON }),
-				0,
-				0
+				Some(CommitmentTerms { notice_frames: 30 })
 			));
 			let maturity_frame = MiningSlot::current_frame_id() + 30;
 			assert_ok!(AccountCommitments::request_withdrawable_funds(
@@ -1054,8 +1202,7 @@ fn partial_batches_consume_only_successful_withdrawals_and_atomic_batches_roll_b
 			assert_eq!(Balances::balance_on_hold(&reason, &account(1)), 100 * ARGON - spent);
 			assert_eq!(
 				pallet_account_commitments::WithdrawableFundsByAccountAndMaturityFrame::<Runtime>::get(
-					account(1),
-					(AssetKind::Argon, maturity_frame),
+					account(1), (AssetKind::Argon, maturity_frame),
 				),
 				Some(WithdrawableFunds {
 					amount: 100 * ARGON - spent,
@@ -1076,9 +1223,7 @@ fn proxy_dispatch_uses_the_real_wallet_and_preserves_a_failed_childs_notice() {
 		super::mock::register_proxy(account(1), account(2), ProxyType::Any, 0);
 		assert_ok!(AccountCommitments::set_commitment(
 			RuntimeOrigin::signed(account(1)),
-			Some(CommitmentTerms { notice_frames: 30, exit_circulation: 100_000_000 * ARGON }),
-			0,
-			0
+			Some(CommitmentTerms { notice_frames: 30 })
 		));
 		let maturity_frame = MiningSlot::current_frame_id() + 30;
 		assert_ok!(AccountCommitments::request_withdrawable_funds(
@@ -1116,9 +1261,7 @@ fn final_multisig_approval_dispatches_under_the_multisig_commitment() {
 		assert_ok!(Balances::mint_into(&wallet, 1_000 * ARGON));
 		assert_ok!(AccountCommitments::set_commitment(
 			RuntimeOrigin::signed(wallet.clone()),
-			Some(CommitmentTerms { notice_frames: 30, exit_circulation: 100_000_000 * ARGON }),
-			0,
-			0
+			Some(CommitmentTerms { notice_frames: 30 })
 		));
 		let maturity_frame = MiningSlot::current_frame_id() + 30;
 		assert_ok!(AccountCommitments::request_withdrawable_funds(

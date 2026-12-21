@@ -11,6 +11,7 @@ import {
 import type {
   ArgonPrimitivesAccountSecurityCompositePublic,
   ArgonPrimitivesAccountSecurityCompositePublicKey,
+  PalletOperationalAccountsRegistration,
 } from '@polkadot/types/lookup';
 import runtimeMetadata from '../../metadata.json';
 import runtimeVersion from '../../runtime_version.json';
@@ -263,33 +264,104 @@ describe('account-security approval signatures', () => {
     );
   });
 
-  it('binds fee-wallet consent to the owner, wallet list and replay authorization', () => {
+  it.each(['linkAccounts', 'unlinkAccounts'] as const)(
+    'binds %s consent to the owner, wallet list and replay authorization',
+    method => {
+      const registry = new TypeRegistry();
+      const metadata = new Metadata(registry, runtimeMetadata.result as `0x${string}`);
+      registry.setMetadata(metadata);
+      const tx = decorateExtrinsics(registry, metadata.asLatest, metadata.version);
+      const account = `0x${'11'.repeat(32)}`;
+      const wallet = `0x${'22'.repeat(32)}`;
+      const operation = tx.accountSecurity[method](
+        account,
+        [wallet],
+        { group: account, nonce: 9, expiresAt: 100, policyHash: `0x${'44'.repeat(32)}` },
+        [
+          {
+            signer: wallet,
+            signature: { Sr25519: `0x${'55'.repeat(64)}` },
+            withMetadataHash: false,
+          },
+        ],
+      );
+      const api = {
+        registry,
+        genesisHash: registry.createType('Hash', `0x${'45'.repeat(32)}`),
+        runtimeVersion: registry.createType('RuntimeVersion', runtimeVersion),
+      };
+
+      const payload = createAccountSecuritySigningPayload(api, wallet, operation);
+      const decoded = registry.createType('Call', payload.method);
+      expect(decoded.method).toBe(method);
+      expect(decoded.args.slice(0, 3).map(arg => arg.toHex())).toEqual(
+        operation.args.slice(0, 3).map(arg => arg.toHex()),
+      );
+      expect(decoded.args[3].toJSON()).toEqual([]);
+      expect(operation.args[3].toJSON()).toHaveLength(1);
+    },
+  );
+
+  it('signs the complete operational package while clearing only its consent proofs', () => {
     const registry = new TypeRegistry();
     const metadata = new Metadata(registry, runtimeMetadata.result as `0x${string}`);
     registry.setMetadata(metadata);
     const tx = decorateExtrinsics(registry, metadata.asLatest, metadata.version);
     const account = `0x${'11'.repeat(32)}`;
-    const wallet = `0x${'22'.repeat(32)}`;
-    const operation = tx.accountSecurity.linkFeeWallets(
-      account,
-      [wallet],
-      { group: account, nonce: 9, expiresAt: 100, policyHash: `0x${'44'.repeat(32)}` },
-      [{ signer: wallet, signature: { Sr25519: `0x${'55'.repeat(64)}` }, withMetadataHash: false }],
-    );
+    const wallet = `0x${'55'.repeat(32)}`;
+    const consent = {
+      authorization: {
+        group: `0x${'22'.repeat(32)}`,
+        nonce: 9,
+        expiresAt: 100,
+        policyHash: `0x${'33'.repeat(32)}`,
+      },
+      linkedAccounts: [wallet],
+      approvals: [
+        { signer: wallet, signature: { Sr25519: `0x${'66'.repeat(64)}` }, withMetadataHash: false },
+      ],
+    };
+    const registration = {
+      operationalAccount: account,
+      vaultAccount: `0x${'22'.repeat(32)}`,
+      miningAccount: `0x${'33'.repeat(32)}`,
+      encryptionPubkey: `0x${'44'.repeat(32)}`,
+      accessProof: null,
+      consent,
+    };
+    const operation = tx.operationalAccounts.register({ V2: registration });
     const api = {
       registry,
       genesisHash: registry.createType('Hash', `0x${'45'.repeat(32)}`),
-      runtimeVersion: registry.createType('RuntimeVersion', runtimeVersion),
+      runtimeVersion: registry.createType('RuntimeVersion', {
+        ...runtimeVersion,
+        specVersion: 1,
+        transactionVersion: 1,
+      }),
     };
 
-    const payload = createAccountSecuritySigningPayload(api, wallet, operation);
-    const decoded = registry.createType('Call', payload.method);
-    expect(decoded.method).toBe('linkFeeWallets');
-    expect(decoded.args.slice(0, 3).map(arg => arg.toHex())).toEqual(
-      operation.args.slice(0, 3).map(arg => arg.toHex()),
+    const payload = createAccountSecuritySigningPayload(api, account, operation);
+    expect(payload.method).toBe(
+      tx.operationalAccounts
+        .register({ V2: { ...registration, consent: { ...consent, approvals: [] } } })
+        .toHex(),
     );
-    expect(decoded.args[3].toJSON()).toEqual([]);
-    expect(operation.args[3].toJSON()).toHaveLength(1);
+    expect(
+      (operation.args[0] as PalletOperationalAccountsRegistration).asV2.consent.approvals,
+    ).toHaveLength(1);
+    const changed = tx.operationalAccounts.register({
+      V2: { ...registration, encryptionPubkey: `0x${'77'.repeat(32)}` },
+    });
+    expect(createAccountSecuritySigningPayload(api, account, changed).method).not.toBe(
+      payload.method,
+    );
+    const encoded = registry
+      .createType('ExtrinsicPayload', payload, { version: 4 })
+      .toU8a({ method: true });
+    const signingBytes = encoded.length > 256 ? blake2AsU8a(encoded) : encoded;
+    expect(blake2AsHex(signingBytes)).toBe(
+      '0x8bed4786bd9d575dff6d511e34ba34c243f7fc94ea8da32129f1e5aeafe1c293',
+    );
   });
 
   it('binds cancellation to one pending update and clears proofs only from the signed copy', () => {
