@@ -185,7 +185,7 @@ macro_rules! inject_runtime_vars {
 			WeightReclaim<Runtime>,
 		);
 
-		transactional_call!(TransactionalCall, RuntimeCall, call_authorization::AccountCallDispatcher);
+		transactional_call!(TransactionalCall, RuntimeCall, AccountCommitments);
 		pub type TxExtension = CheckAccountCommitments<RuntimeCall, NativeTxExtension>;
 
 		pallet_account_commitments::forward_commitment_extension!(
@@ -253,8 +253,18 @@ macro_rules! inject_runtime_vars {
 			}
 		}
 
-		/// The current storage layouts do not require conversion.
-		type Migrations = ();
+		parameter_types! {
+			/// Registered vault wallets, including operators with no existing commitment record.
+			pub RegisteredOperatorVaults: Vec<AccountId> =
+				pallet_operational_accounts::OperationalAccounts::<Runtime>::iter_values()
+					.map(|operator| operator.vault_account)
+					.collect();
+		}
+
+		/// Convert commitment terms and enroll registered operators.
+		type Migrations =
+			(pallet_account_security::migrations::MigrateToV2<Runtime>,
+			 pallet_account_commitments::migrations::MigrateToV2<Runtime, RegisteredOperatorVaults>);
 
 		/// Unchecked extrinsic type as expected by this runtime.
 		pub type UncheckedExtrinsic =

@@ -302,7 +302,6 @@ impl Get<FrameId> for GetCurrentFrameId {
 
 impl pallet_vaults::Config for Runtime {
 	type AccountSecurity = use_unless_benchmark!(AccountSecurity, ());
-
 	type BurnEventHandler = use_unless_benchmark!(Mint, ());
 	type WeightInfo = pallet_vaults::weights::WithProviderWeights<
 		Runtime,
@@ -891,8 +890,11 @@ impl pallet_crosschain_transfer::Config for Runtime {
 	>;
 }
 impl pallet_operational_accounts::Config for Runtime {
-	type OperationalRegistrationHook =
-		use_unless_benchmark!((AccountSecurity, AccountCommitments), ());
+	type AccountSecurity = use_unless_benchmark!(
+		AccountSecurity,
+		benchmarking::BenchmarkOperationalRegistrationProvider<Runtime>
+	);
+	type OperationalRegistrationHook = use_unless_benchmark!(AccountCommitments, ());
 	type AccountCommitments = use_unless_benchmark!(AccountCommitments, ());
 	type Balance = Balance;
 	type MaxAvailableAccessCodes = MaxAvailableOperationalAccessCodes;
@@ -941,6 +943,7 @@ impl pallet_operational_accounts::Config for Runtime {
 }
 
 impl pallet_account_commitments::Config for Runtime {
+	type OperationalAccounts = use_unless_benchmark!(OperationalAccounts, ());
 	type AccountCommitments = use_unless_benchmark!(
 		(
 			MiningSlot,
@@ -972,12 +975,13 @@ impl pallet_account_commitments::Config for Runtime {
 
 impl pallet_account_security::Config for Runtime {
 	type AccountCommitments = use_unless_benchmark!(AccountCommitments, ());
-	type CallDispatcher = call_authorization::AccountCallDispatcher;
+	type CallDispatcher = AccountCommitments;
 	type CurrentTick = Ticks;
 	type CallFilter = RuntimeCallAccess;
 	type SigningPayload = AccountSecuritySigningPayload;
 	type Signature = ApprovalSignature;
 	type MaxSigners = MaxAccountSecuritySigners;
+	type MaxLinkedAccounts = MaxAccountSecurityLinkedAccounts;
 	type MaxApprovals = MaxAccountSecurityApprovals;
 	type MaxApprovalLifetime = AccountSecurityApprovalLifetime;
 	type SecurityCurrency = Balances;

@@ -41,8 +41,6 @@ use sp_runtime::{
 };
 
 const BENCH_KEY_TYPE: KeyTypeId = KeyTypeId(*b"asec");
-const MAX_APPROVALS: u32 = 50;
-const MAX_COMPONENTS: u32 = MAX_APPROVALS * composite::MAX_KEYS;
 const MAX_CALL_BYTES: u32 = 5_242_880;
 
 #[path = "../../../primitives/src/account_security/test_vectors.rs"]
@@ -78,7 +76,7 @@ mod benchmarks {
 	}
 
 	#[benchmark(pov_mode = Measured)]
-	fn update_wallets(n: Linear<1, 99>) {
+	fn update_wallets(n: Linear<1, { T::MaxLinkedAccounts::get().saturating_sub(1) }>) {
 		let owner = benchmark_account::<AccountId32>("wallet-owner", 0, 0);
 		let policy = full_policy::<T>(0);
 		T::SecurityCurrency::make_free_balance_be(&owner, u128::MAX / 2);
@@ -101,12 +99,19 @@ mod benchmarks {
 
 		#[block]
 		{
-			Pallet::<T>::apply_wallets(
+			let members: BoundedBTreeSet<_, T::MaxLinkedAccounts> = previous
+				.iter()
+				.cloned()
+				.chain(once(owner.clone()))
+				.collect::<alloc::collections::BTreeSet<_>>()
+				.try_into()
+				.unwrap();
+			AccountsByDefaultAccount::<T>::insert(&owner, members);
+			Pallet::<T>::remove_group_accounts(&owner, &previous).unwrap();
+			Pallet::<T>::extend_group(
 				&owner,
-				&owner,
-				core::slice::from_ref(&owner),
-				current.clone(),
-				&previous,
+				&current.iter().map(|(wallet, _)| wallet.clone()).collect::<Vec<_>>(),
+				false,
 			)
 			.unwrap();
 		}
@@ -124,14 +129,14 @@ mod benchmarks {
 		T::CallFilter::prepare_benchmark_account(&account, &account);
 		T::SecurityCurrency::make_free_balance_be(&account, u128::MAX / 2);
 		let policy = full_policy::<T>(0);
-		let fee_wallets = consented_fee_wallets::<T>(&account);
+		let linked_accounts = consented_linked_accounts::<T>(&account);
 		let mut call: RuntimeCallOf<T> = Call::<T>::register {
 			account: account.clone(),
 			signers: policy.signers.clone(),
 			quorum: policy.quorum,
 			recovery_account: policy.recovery_account.clone(),
 			recovery_delay: policy.recovery_delay,
-			fee_wallets,
+			linked_accounts,
 			authorization: authorization::<T>(&account),
 			approvals: Default::default(),
 		}
@@ -148,15 +153,15 @@ mod benchmarks {
 	}
 
 	#[benchmark]
-	fn link_fee_wallets() {
+	fn link_accounts() {
 		let account = benchmark_account::<AccountId32>("security-main", 0, 0);
 		T::CallFilter::prepare_benchmark_account(&account, &account);
 		T::SecurityCurrency::make_free_balance_be(&account, u128::MAX / 2);
 		Pallet::<T>::store_policy(&account, full_policy::<T>(0)).unwrap();
-		let fee_wallets = consented_fee_wallets::<T>(&account);
-		let mut call: RuntimeCallOf<T> = Call::<T>::link_fee_wallets {
+		let linked_accounts = consented_linked_accounts::<T>(&account);
+		let mut call: RuntimeCallOf<T> = Call::<T>::link_accounts {
 			account: account.clone(),
-			fee_wallets: fee_wallets.clone(),
+			linked_accounts: linked_accounts.clone(),
 			authorization: authorization::<T>(&account),
 			approvals: Default::default(),
 		}
@@ -168,7 +173,7 @@ mod benchmarks {
 		{
 			call.dispatch(RawOrigin::Signed(account.clone()).into()).unwrap();
 		}
-		for wallet in fee_wallets {
+		for wallet in linked_accounts {
 			assert_eq!(ManagedWalletOwnerByAccount::<T>::get(wallet), Some(account.clone()));
 		}
 		assert_eq!(NextNonce::<T>::get(account), 2);
@@ -313,8 +318,7 @@ mod benchmarks {
 	}
 
 	#[benchmark]
-	fn verify_ed25519(a: Linear<1, MAX_APPROVALS>) {
-		assert_eq!(T::MaxApprovals::get(), MAX_APPROVALS);
+	fn verify_ed25519(a: Linear<1, { T::MaxApprovals::get() }>) {
 		let (call, approvals) = proof_fixture::<T>(ProofKind::Ed25519, a);
 
 		#[block]
@@ -324,7 +328,7 @@ mod benchmarks {
 	}
 
 	#[benchmark]
-	fn verify_sr25519(a: Linear<1, MAX_APPROVALS>) {
+	fn verify_sr25519(a: Linear<1, { T::MaxApprovals::get() }>) {
 		let (call, approvals) = proof_fixture::<T>(ProofKind::Sr25519, a);
 
 		#[block]
@@ -334,7 +338,7 @@ mod benchmarks {
 	}
 
 	#[benchmark]
-	fn verify_ecdsa(a: Linear<1, MAX_APPROVALS>) {
+	fn verify_ecdsa(a: Linear<1, { T::MaxApprovals::get() }>) {
 		let (call, approvals) = proof_fixture::<T>(ProofKind::Ecdsa, a);
 
 		#[block]
@@ -344,7 +348,7 @@ mod benchmarks {
 	}
 
 	#[benchmark]
-	fn verify_eth(a: Linear<1, MAX_APPROVALS>) {
+	fn verify_eth(a: Linear<1, { T::MaxApprovals::get() }>) {
 		let (call, approvals) = proof_fixture::<T>(ProofKind::Eth, a);
 
 		#[block]
@@ -354,7 +358,7 @@ mod benchmarks {
 	}
 
 	#[benchmark]
-	fn verify_p256(a: Linear<1, MAX_APPROVALS>) {
+	fn verify_p256(a: Linear<1, { T::MaxApprovals::get() }>) {
 		let (call, approvals) = proof_fixture::<T>(ProofKind::P256, a);
 
 		#[block]
@@ -364,7 +368,7 @@ mod benchmarks {
 	}
 
 	#[benchmark]
-	fn verify_composite(a: Linear<1, MAX_APPROVALS>) {
+	fn verify_composite(a: Linear<1, { T::MaxApprovals::get() }>) {
 		let (call, approvals) = proof_fixture::<T>(ProofKind::Composite, a);
 
 		#[block]
@@ -374,7 +378,7 @@ mod benchmarks {
 	}
 
 	#[benchmark]
-	fn verify_ml_dsa87(a: Linear<1, MAX_COMPONENTS>) {
+	fn verify_ml_dsa87(a: Linear<1, { T::MaxApprovals::get() * composite::MAX_KEYS }>) {
 		let public = hex::decode(pq_vectors::ML_PUBLIC_HEX.trim()).unwrap();
 		let signature = hex::decode(pq_vectors::ML_SIGNATURE_HEX.trim()).unwrap();
 		let message = hex::decode(pq_vectors::MESSAGE_HEX.trim()).unwrap();
@@ -391,7 +395,7 @@ mod benchmarks {
 	}
 
 	#[benchmark]
-	fn verify_slh_dsa_sha2_256s(a: Linear<1, MAX_COMPONENTS>) {
+	fn verify_slh_dsa_sha2_256s(a: Linear<1, { T::MaxApprovals::get() * composite::MAX_KEYS }>) {
 		let public = hex::decode(pq_vectors::SLH_PUBLIC_HEX.trim()).unwrap();
 		let signature = hex::decode(pq_vectors::SLH_SIGNATURE_HEX.trim()).unwrap();
 		let message = hex::decode(pq_vectors::MESSAGE_HEX.trim()).unwrap();
@@ -419,7 +423,7 @@ mod benchmarks {
 	}
 
 	#[benchmark(extra)]
-	fn verify_hybrid(a: Linear<1, MAX_APPROVALS>) {
+	fn verify_hybrid(a: Linear<1, { T::MaxApprovals::get() }>) {
 		let (call, approvals) = proof_fixture::<T>(ProofKind::Hybrid, a);
 		let encoded = approvals.encode();
 		#[block]
@@ -432,7 +436,7 @@ mod benchmarks {
 	}
 
 	#[benchmark(extra)]
-	fn verify_invalid_hybrid(a: Linear<1, MAX_APPROVALS>) {
+	fn verify_invalid_hybrid(a: Linear<1, { T::MaxApprovals::get() }>) {
 		let (call, mut approvals) = proof_fixture::<T>(ProofKind::Hybrid, a);
 		let ApprovalSignature::Composite(proof) = &mut approvals.last_mut().unwrap().signature
 		else {
@@ -706,11 +710,13 @@ fn authorization<T: Config>(account: &T::AccountId) -> Authorization<T> {
 	}
 }
 
-fn consented_fee_wallets<T: Config<AccountId = AccountId32>>(
+fn consented_linked_accounts<T: Config<AccountId = AccountId32>>(
 	owner: &AccountId32,
-) -> BoundedVec<AccountId32, T::MaxApprovals> {
+) -> BoundedVec<AccountId32, T::MaxLinkedAccounts> {
 	let first = T::MaxSigners::get() + 1;
-	let count = T::CallFilter::max_fee_accounts().min(T::MaxApprovals::get() - first);
+	let count = T::MaxLinkedAccounts::get()
+		.saturating_sub(1)
+		.min(T::MaxApprovals::get() - first);
 	let wallets: Vec<_> = (first..first + count)
 		.map(|index| {
 			let wallet = AccountId32::from(native_key(index).0);
@@ -718,13 +724,20 @@ fn consented_fee_wallets<T: Config<AccountId = AccountId32>>(
 			wallet
 		})
 		.collect();
-	T::CallFilter::prepare_benchmark_fee_roles(owner, &wallets);
 	// Index changes have their own composed benchmark. Keep these wallets already accepted
 	// so management measures consent/proof handling without charging that work twice.
 	for wallet in &wallets {
 		ManagedWalletOwnerByAccount::<T>::insert(wallet, owner);
 	}
 	ManagedWalletOwnerByAccount::<T>::insert(owner, owner);
+	let members: BoundedBTreeSet<_, T::MaxLinkedAccounts> = wallets
+		.iter()
+		.cloned()
+		.chain(once(owner.clone()))
+		.collect::<alloc::collections::BTreeSet<_>>()
+		.try_into()
+		.unwrap();
+	AccountsByDefaultAccount::<T>::insert(owner, members);
 	NextNonce::<T>::insert(owner, 1);
 	wallets.try_into().unwrap()
 }
@@ -797,7 +810,7 @@ fn set_approvals<T: Config>(
 	let mut security = <RuntimeCallOf<T> as IsSubType<Call<T>>>::is_sub_type(call).unwrap().clone();
 	match &mut security {
 		Call::register { approvals: stored, .. } |
-		Call::link_fee_wallets { approvals: stored, .. } |
+		Call::link_accounts { approvals: stored, .. } |
 		Call::update_policy { approvals: stored, .. } |
 		Call::cancel_policy_update { approvals: stored, .. } |
 		Call::execute { approvals: stored, .. } => *stored = approvals,

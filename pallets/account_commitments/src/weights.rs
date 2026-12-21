@@ -1,10 +1,11 @@
-use crate::Config;
+use crate::{CommitmentTerms, Config};
 use core::marker::PhantomData;
 use pallet_prelude::{
 	argon_primitives::{
 		AccountCommitmentsProvider, AccountCommitmentsProviderWeightInfo, AccountSecurityProvider,
 		AccountSecurityProviderWeightInfo, GatewayTransferObserverWeightInfo,
-		LocalchainTransferObserverWeightInfo, PriceProvider, PriceProviderWeightInfo,
+		LocalchainTransferObserverWeightInfo, OperationalAccountProvider,
+		OperationalAccountProviderWeightInfo, PriceProvider, PriceProviderWeightInfo,
 	},
 	frame_system, Balance, Get, Weight,
 };
@@ -15,29 +16,31 @@ pub(crate) type WalletWeights<T> = <<T as Config>::AccountSecurity as AccountSec
 
 type PriceWeights<T> = <<T as Config>::PriceProvider as PriceProvider<Balance>>::Weights;
 
+pub(crate) type OperatorWeights<T> =
+	<<T as Config>::OperationalAccounts as OperationalAccountProvider<
+		<T as frame_system::Config>::AccountId,
+	>>::Weights;
+
 type CommitmentWeights<T> = <<T as Config>::AccountCommitments as AccountCommitmentsProvider<
 	<T as frame_system::Config>::AccountId,
 	<T as frame_system::Config>::RuntimeCall,
 >>::Weights;
 
-/// Charge each currency reserved at signup and the completed-frame price lookup for ARGONOT.
-pub fn set_commitment<T: Config>(
-	withdrawable_argons: Balance,
-	withdrawable_argonots: Balance,
-) -> Weight {
-	let assets = u32::from(withdrawable_argons > 0) + u32::from(withdrawable_argonots > 0);
-	let default_account = WalletWeights::<T>::default_account();
-	let mut weight = T::WeightInfo::set_commitment(assets)
-		.saturating_add(default_account)
+/// Full rolling terms need no operator discovery; other terms inspect every bounded group wallet.
+pub fn set_commitment<T: Config>(terms: Option<CommitmentTerms>) -> Weight {
+	let enrollment = T::WeightInfo::set_commitment()
+		.saturating_add(WalletWeights::<T>::default_account())
 		.saturating_add(WalletWeights::<T>::register_account_group());
-	if withdrawable_argonots > 0 {
-		let price = PriceWeights::<T>::get_average_microgons_per_argonot();
-		weight.saturating_accrue(price);
+	if terms == Some(CommitmentTerms { notice_frames: T::MaxNoticeFrames::get() }) {
+		return enrollment
 	}
-	weight
+	enrollment.saturating_add(WalletWeights::<T>::linked_accounts()).saturating_add(
+		OperatorWeights::<T>::operational_account()
+			.saturating_mul(T::AccountSecurity::max_linked_accounts().into()),
+	)
 }
 
-/// Charge account resolution and ARGONOT valuation in addition to the measured notice work.
+/// Charge account resolution and ARGONOT valuation separately from notice storage work.
 pub fn request_withdrawable_funds<T: Config>() -> Weight {
 	T::WeightInfo::request_withdrawable_funds()
 		.saturating_add(WalletWeights::<T>::default_account().saturating_mul(2))
@@ -80,7 +83,7 @@ pub trait WeightInfo {
 
 	fn on_referral_reward_paid() -> Weight;
 	fn record_investment() -> Weight;
-	fn set_commitment(assets: u32) -> Weight;
+	fn set_commitment() -> Weight;
 	fn active_commitment() -> Weight;
 	fn is_fully_committed(wallets: u32) -> Weight;
 	fn reward_share() -> Weight;
@@ -93,6 +96,7 @@ pub trait WeightInfo {
 	fn on_transfer_out_refunded(notices: u32) -> Weight;
 	fn on_frame_start() -> Weight;
 	fn check_registration() -> Weight;
+	fn merge_account_records(accounts: u32) -> Weight;
 }
 impl WeightInfo for () {
 	fn activate() -> Weight {
@@ -142,13 +146,16 @@ impl WeightInfo for () {
 	fn on_transfer_out_refunded(_: u32) -> Weight {
 		Weight::zero()
 	}
-	fn set_commitment(_assets: u32) -> Weight {
+	fn set_commitment() -> Weight {
 		Weight::zero()
 	}
 	fn on_frame_start() -> Weight {
 		Weight::zero()
 	}
 	fn check_registration() -> Weight {
+		Weight::zero()
+	}
+	fn merge_account_records(_: u32) -> Weight {
 		Weight::zero()
 	}
 }
@@ -198,12 +205,27 @@ impl<T: Config> LocalchainTransferObserverWeightInfo for ProviderWeightAdapter<T
 
 impl<T: Config> AccountCommitmentsProviderWeightInfo for ProviderWeightAdapter<T> {
 	fn merge_account_records(accounts: u32) -> Weight {
-		T::WeightInfo::check_registration().saturating_mul(accounts.into())
+		T::WeightInfo::merge_account_records(accounts).saturating_add(
+			OperatorWeights::<T>::operational_account().saturating_mul(accounts.into()),
+		)
+	}
+
+	fn ensure_wallet_is_empty() -> Weight {
+		T::DbWeight::get().reads(3).saturating_add(Self::ensure_wallets_can_leave(1))
+	}
+
+	fn on_accounts_unlinked(accounts: u32) -> Weight {
+		T::DbWeight::get()
+			.reads_writes(u64::from(accounts) + 2, u64::from(accounts))
+			.saturating_add(Weight::from_parts(0, 4_000 * (u64::from(accounts) + 1)))
 	}
 
 	fn ensure_wallets_can_leave(accounts: u32) -> Weight {
 		T::DbWeight::get()
-			.reads(1 + u64::from(accounts) * 6)
+			.reads(2 + u64::from(accounts) * 6)
+			.saturating_add(
+				OperatorWeights::<T>::operational_account().saturating_mul(accounts.into()),
+			)
 			.saturating_add(CommitmentWeights::<T>::non_wallet_balances(accounts))
 			.saturating_add(CommitmentWeights::<T>::ensure_principal_exit_allowed(accounts))
 	}

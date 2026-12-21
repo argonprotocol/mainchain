@@ -212,8 +212,7 @@ impl OperationalAccountsHook<u64, Balance> for MockOperationalAccountsHook {
 }
 
 impl pallet_vaults::Config for Test {
-	type AccountSecurity = ();
-
+	type AccountSecurity = MockFinancialGroups;
 	type BurnEventHandler = TestBurnEventHandler;
 	type WeightInfo = ();
 	type Currency = Balances;
@@ -384,6 +383,7 @@ pub fn new_test_ext() -> TestState {
 	UpgradedOperationalAccounts::set(BTreeSet::new());
 	let mut ext = new_test_with_genesis::<Test>(|_t| {});
 	ext.execute_with(|| {
+		FinancialGroups::set(Vec::new());
 		Vaults::on_genesis();
 		TreasuryPositions::on_genesis();
 	});
@@ -521,5 +521,27 @@ pub struct TestBurnEventHandler;
 impl argon_primitives::BurnEventHandler<Balance> for TestBurnEventHandler {
 	fn on_argon_burn(amount: &Balance) {
 		BurnedArgons::set(&BurnedArgons::get().saturating_add(*amount));
+	}
+}
+
+parameter_types! { pub static FinancialGroups: Vec<(u64, Vec<u64>)> = Vec::new(); }
+pub struct MockFinancialGroups;
+impl argon_primitives::AccountSecurityProvider<u64> for MockFinancialGroups {
+	type Weights = ();
+	fn default_account(account: &u64) -> u64 {
+		FinancialGroups::get()
+			.iter()
+			.find(|(_, members)| members.contains(account))
+			.map(|(default, _)| *default)
+			.unwrap_or(*account)
+	}
+	fn linked_accounts(account: &u64) -> Vec<u64> {
+		vec![*account]
+	}
+	fn max_linked_accounts() -> u32 {
+		3
+	}
+	fn register_account_group(_: &u64) -> DispatchResult {
+		Ok(())
 	}
 }

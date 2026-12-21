@@ -37,7 +37,6 @@ use argon_primitives::{
 	OperationalAccountProvider, RValueHighWaterMark, StabilizerPoolPriceSource,
 	StabilizerPoolPriceSourceProvider, TreasuryPoolProvider, UniswapPoolIdentity, VaultId,
 };
-use pallet_account_security::AccountCallFilter;
 use pallet_bitcoin_locks::BitcoinVerifier;
 pub use pallet_prelude::benchmarking::{
 	benchmark_operational_accounts_provider_state, benchmark_operational_rewards_provider_state,
@@ -475,6 +474,27 @@ where
 	}
 }
 
+/// Preserve the real registration consent shape while isolating operator benchmark execution.
+pub struct BenchmarkOperationalRegistrationProvider<T>(PhantomData<T>);
+impl<T: pallet_account_security::Config>
+	argon_primitives::OperationalRegistrationProvider<T::AccountId, T::RuntimeCall>
+	for BenchmarkOperationalRegistrationProvider<T>
+{
+	type Consent = pallet_account_security::OperationalRegistrationConsent<T>;
+	fn registration_weight(_: &Self::Consent) -> polkadot_sdk::frame_support::weights::Weight {
+		polkadot_sdk::frame_support::weights::Weight::zero()
+	}
+	fn register_group(_: &T::RuntimeCall) -> Result<(), DispatchError> {
+		Ok(())
+	}
+	fn benchmark_consent(default: &T::AccountId) -> Self::Consent {
+		<pallet_account_security::Pallet<T> as argon_primitives::OperationalRegistrationProvider<
+			T::AccountId,
+			T::RuntimeCall,
+		>>::benchmark_consent(default)
+	}
+}
+
 pub struct BenchmarkAccountSecurityProvider<T>(PhantomData<T>);
 
 impl<T: pallet_account_security::Config> AccountSecurityProvider<T::AccountId>
@@ -483,16 +503,13 @@ impl<T: pallet_account_security::Config> AccountSecurityProvider<T::AccountId>
 	type Weights = ();
 
 	fn max_linked_accounts() -> u32 {
-		T::CallFilter::max_primary_accounts().saturating_mul(1 + T::CallFilter::max_fee_accounts())
+		T::MaxLinkedAccounts::get()
 	}
 
 	fn default_account(account: &T::AccountId) -> T::AccountId {
 		account.clone()
 	}
 	fn register_account_group(_: &T::AccountId) -> DispatchResult {
-		Ok(())
-	}
-	fn update_account_group(_: &T::AccountId, _: &[T::AccountId]) -> DispatchResult {
 		Ok(())
 	}
 

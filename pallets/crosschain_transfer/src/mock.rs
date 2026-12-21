@@ -743,6 +743,7 @@ impl crate::weights::WeightInfo for TestWeightInfo {
 }
 
 impl pallet_account_commitments::Config for Test {
+	type OperationalAccounts = ();
 	type AccountCommitments = CrosschainTransfer;
 	type BurnEventHandler = ();
 	type PriceProvider = MockPriceProvider;

@@ -14,11 +14,12 @@ use argon_primitives::{
 use codec::Encode;
 use frame_support::{assert_ok, traits::OnGenesis};
 use p256::ecdsa::Signature as DeviceSignature;
-use pallet_account_security::{Approval, Authorization, NextNonce, Policy, Registrations};
+use pallet_account_security::{
+	Approval, Authorization, NextNonce, OperationalRegistrationConsent, Policy, Registrations,
+};
 use pallet_operational_accounts::{
-	AccountOwnershipProof, OperationalAccount, OperationalAccountBySubAccount, OperationalAccounts,
-	Registration, RegistrationV1, MINING_ACCOUNT_PROOF_MESSAGE_KEY,
-	VAULT_ACCOUNT_PROOF_MESSAGE_KEY,
+	OperationalAccount, OperationalAccountBySubAccount, OperationalAccounts, Registration,
+	RegistrationV2,
 };
 use pallet_vaults::{VaultIdByOperator, VaultsById};
 use polkadot_sdk::*;
@@ -88,7 +89,7 @@ pub(super) fn registration_call(main: u8, policy: Policy<Runtime>) -> RuntimeCal
 		quorum: policy.quorum,
 		recovery_account: policy.recovery_account,
 		recovery_delay: policy.recovery_delay,
-		fee_wallets: Default::default(),
+		linked_accounts: Default::default(),
 		authorization: authorization(&account(main)),
 		approvals: Default::default(),
 	})
@@ -103,10 +104,10 @@ pub(super) fn execution_call(main: u8, call: RuntimeCall) -> RuntimeCall {
 	})
 }
 
-pub(super) fn link_fee_wallets_call(main: u8, wallets: &[u8]) -> RuntimeCall {
-	RuntimeCall::AccountSecurity(pallet_account_security::Call::link_fee_wallets {
+pub(super) fn link_accounts_call(main: u8, wallets: &[u8]) -> RuntimeCall {
+	RuntimeCall::AccountSecurity(pallet_account_security::Call::link_accounts {
 		account: account(main),
-		fee_wallets: wallets
+		linked_accounts: wallets
 			.iter()
 			.map(|wallet| account(*wallet))
 			.collect::<Vec<_>>()
@@ -129,18 +130,23 @@ pub(super) fn sign_call(mut call: RuntimeCall, seeds: &[u8]) -> RuntimeCall {
 				with_metadata_hash: false,
 			}
 		})
-		.collect::<Vec<_>>()
-		.try_into()
-		.unwrap();
-	let RuntimeCall::AccountSecurity(security) = &mut call else {
-		panic!("expected security call")
-	};
-	match security {
-		pallet_account_security::Call::register { approvals, .. } |
-		pallet_account_security::Call::link_fee_wallets { approvals, .. } |
-		pallet_account_security::Call::update_policy { approvals, .. } |
-		pallet_account_security::Call::execute { approvals, .. } => *approvals = signatures,
-		_ => panic!("expected security entrypoint"),
+		.collect::<Vec<_>>();
+	match &mut call {
+		RuntimeCall::OperationalAccounts(pallet_operational_accounts::Call::register {
+			registration: Registration::V2(registration),
+		}) => {
+			registration.consent.approvals = signatures.try_into().unwrap();
+		},
+		RuntimeCall::AccountSecurity(security) => match security {
+			pallet_account_security::Call::register { approvals, .. } |
+			pallet_account_security::Call::link_accounts { approvals, .. } |
+			pallet_account_security::Call::unlink_accounts { approvals, .. } |
+			pallet_account_security::Call::update_policy { approvals, .. } |
+			pallet_account_security::Call::execute { approvals, .. } =>
+				*approvals = signatures.try_into().unwrap(),
+			_ => panic!("expected security entrypoint"),
+		},
+		_ => panic!("expected consent-bearing call"),
 	}
 	call
 }
@@ -183,7 +189,8 @@ pub(super) fn yubikey_approval(
 	};
 	match security {
 		pallet_account_security::Call::register { approvals, .. } |
-		pallet_account_security::Call::link_fee_wallets { approvals, .. } |
+		pallet_account_security::Call::link_accounts { approvals, .. } |
+		pallet_account_security::Call::unlink_accounts { approvals, .. } |
 		pallet_account_security::Call::execute { approvals, .. } => approvals.try_push(approval).unwrap(),
 		_ => panic!("expected enrollment or execution"),
 	}
@@ -297,29 +304,42 @@ pub(super) fn registration(
 	mining_seed: u8,
 ) -> Registration<Runtime> {
 	let operational = account(operational_seed);
-	let proof = |seed: u8, domain: &[u8]| {
-		let message = (domain, &operational, &account(seed)).using_encoded(blake2_256);
-		AccountOwnershipProof {
-			signature: sr25519::Pair::from_seed(&[seed; 32]).sign(&message).into(),
-		}
-	};
-	let mut registration = RegistrationV1 {
+	let authorization_seed = [operational_seed, vault_seed, mining_seed]
+		.into_iter()
+		.find(|seed| {
+			Registrations::<Runtime>::contains_key(AccountSecurity::default_account(&account(
+				*seed,
+			)))
+		})
+		.unwrap_or(vault_seed);
+	let registration = RegistrationV2 {
 		operational_account: operational.clone(),
 		encryption_pubkey: Default::default(),
-		operational_account_proof: AccountOwnershipProof {
-			signature: sr25519::Signature::from_raw([0; 64]).into(),
-		},
 		vault_account: account(vault_seed),
 		mining_account: account(mining_seed),
-		vault_account_proof: proof(vault_seed, VAULT_ACCOUNT_PROOF_MESSAGE_KEY),
-		mining_account_proof: proof(mining_seed, MINING_ACCOUNT_PROOF_MESSAGE_KEY),
 		access_proof: None,
+		consent: OperationalRegistrationConsent {
+			linked_accounts: Default::default(),
+			authorization: authorization(&account(authorization_seed)),
+			approvals: Default::default(),
+		},
 	};
-	registration.operational_account_proof.signature =
-		sr25519::Pair::from_seed(&[operational_seed; 32])
-			.sign(&registration.signing_hash())
-			.into();
-	Registration::V1(registration)
+
+	let call = RuntimeCall::OperationalAccounts(pallet_operational_accounts::Call::register {
+		registration: Registration::V2(registration),
+	});
+	let RuntimeCall::OperationalAccounts(pallet_operational_accounts::Call::register {
+		registration,
+	}) = sign_call(call, &{
+		let mut signers = vec![operational_seed, vault_seed, mining_seed];
+		signers.sort_unstable();
+		signers.dedup();
+		signers
+	})
+	else {
+		unreachable!()
+	};
+	registration
 }
 
 pub(super) fn registration_minimums(vault: AccountId) {

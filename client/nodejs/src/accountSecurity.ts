@@ -4,6 +4,7 @@ import type {
   ArgonPrimitivesAccountSecurityCompositePublic,
   ArgonPrimitivesAccountSecurityCompositePublicKey,
   ArgonPrimitivesAccountSecurityApprovalSigner,
+  PalletOperationalAccountsRegistration,
 } from '@polkadot/types/lookup';
 import { blake2AsU8a } from '@polkadot/util-crypto';
 import { stringToHex, u8aToHex } from '@polkadot/util';
@@ -16,17 +17,36 @@ export function createAccountSecuritySigningPayload(
   call: Call,
   metadataHash?: HexString,
 ) {
-  if (
-    call.section !== 'accountSecurity' ||
-    !['register', 'linkFeeWallets', 'updatePolicy', 'execute', 'cancelPolicyUpdate'].includes(
-      call.method,
-    )
-  ) {
-    throw new Error('Expected an AccountSecurity call that accepts detached approvals');
-  }
-
   const method = api.registry.findMetaCall(call.callIndex);
-  const canonical = method(...call.args.slice(0, -1), []);
+  let canonical: Call;
+  if (
+    call.section === 'accountSecurity' &&
+    [
+      'register',
+      'linkAccounts',
+      'unlinkAccounts',
+      'updatePolicy',
+      'execute',
+      'cancelPolicyUpdate',
+    ].includes(call.method)
+  ) {
+    canonical = method(...call.args.slice(0, -1), []);
+  } else if (call.section === 'operationalAccounts' && call.method === 'register') {
+    const registration = call.args[0] as PalletOperationalAccountsRegistration;
+    if (!registration.isV2) {
+      throw new Error('Expected an operational registration with package consent');
+    }
+    canonical = method({
+      V2: {
+        ...registration.asV2.toJSON(),
+        consent: { ...registration.asV2.consent.toJSON(), approvals: [] },
+      },
+    });
+  } else {
+    throw new Error(
+      'Expected an account-security or operational-registration call that accepts detached approvals',
+    );
+  }
   return api.registry
     .createType('SignerPayload', {
       address: signerAddress,

@@ -26,8 +26,9 @@ pub mod pallet {
 		block_seal::BlockSealAuthorityId, vault::BitcoinVaultProvider, AccountCommitmentBalances,
 		AccountCommitmentsProvider, BitcoinFissionsProvider, CrosschainTransferProvider,
 		MiningSlotProvider, OnNewSlot, OperationalAccountProvider, OperationalAccountsHook,
-		OperationalRegistrationHook, OperationalRewardKind, OperationalRewardsPayer, Signature,
-		TickProvider, TreasuryPoolProvider, MICROGONS_PER_ARGON,
+		OperationalRegistrationHook, OperationalRegistrationProvider, OperationalRewardKind,
+		OperationalRewardsPayer, Signature, TickProvider, TreasuryPoolProvider,
+		MICROGONS_PER_ARGON,
 	};
 	use codec::{Decode, Encode, EncodeLike};
 	use core::{fmt::Debug, marker::PhantomData};
@@ -40,10 +41,7 @@ pub mod pallet {
 	};
 
 	pub const UPSTREAM_ACCESS_PROOF_MESSAGE_KEY: &[u8] = b"operational_access_proof";
-	pub const REGISTRATION_PROOF_DOMAIN: &[u8] = b"argon/operational-registration/v2";
-	pub const REGISTRATION_PROOF_VERSION: u8 = 2;
-	pub const VAULT_ACCOUNT_PROOF_MESSAGE_KEY: &[u8; 25] = b"operational_vault_account";
-	pub const MINING_ACCOUNT_PROOF_MESSAGE_KEY: &[u8; 26] = b"operational_mining_account";
+	pub const REGISTRATION_PROOF_VERSION: u8 = 3;
 	const STORAGE_VERSION: StorageVersion = StorageVersion::new(4);
 
 	#[pallet::pallet]
@@ -52,7 +50,9 @@ pub mod pallet {
 
 	#[pallet::config]
 	#[pallet::disable_frame_system_supertrait_check]
-	pub trait Config: polkadot_sdk::frame_system::Config {
+	pub trait Config: polkadot_sdk::frame_system::Config<RuntimeCall: From<Call<Self>>> {
+		/// Verifies financial consent and reconciles existing and incoming fee-wallet membership.
+		type AccountSecurity: OperationalRegistrationProvider<Self::AccountId, Self::RuntimeCall>;
 		/// Reconciles group state atomically when standalone accounts are linked.
 		type OperationalRegistrationHook: OperationalRegistrationHook<Self::AccountId>;
 		/// Holds referral payouts on the claiming wallet while its group has an active commitment.
@@ -148,45 +148,6 @@ pub mod pallet {
 	}
 
 	#[derive(
-		Decode,
-		DecodeWithMemTracking,
-		Encode,
-		CloneNoBound,
-		PartialEqNoBound,
-		EqNoBound,
-		DebugNoBound,
-		TypeInfo,
-		MaxEncodedLen,
-	)]
-	pub struct AccountOwnershipProof {
-		pub signature: Signature,
-	}
-
-	impl AccountOwnershipProof {
-		pub fn verify<AccountId: Encode>(
-			&self,
-			owner: &AccountId,
-			account_id: &AccountId,
-			domain: &[u8],
-		) -> bool {
-			let Ok(account_id) = AccountId32::decode(&mut account_id.encode().as_slice()) else {
-				return false;
-			};
-			let message = (domain, owner, &account_id).using_encoded(blake2_256);
-			let verified = self.signature.verify(message.as_slice(), &account_id);
-			#[cfg(feature = "runtime-benchmarks")]
-			{
-				let _ = verified;
-				true
-			}
-			#[cfg(not(feature = "runtime-benchmarks"))]
-			{
-				verified
-			}
-		}
-	}
-
-	#[derive(
 		Encode,
 		Decode,
 		DecodeWithMemTracking,
@@ -253,78 +214,35 @@ pub mod pallet {
 		Encode,
 		Decode,
 		DecodeWithMemTracking,
-		Clone,
-		PartialEq,
-		Eq,
+		CloneNoBound,
+		PartialEqNoBound,
+		EqNoBound,
 		TypeInfo,
 		DebugNoBound,
 		MaxEncodedLen,
 	)]
 	#[scale_info(skip_type_params(T))]
-	pub struct RegistrationV1<T: Config> {
+	pub struct RegistrationV2<T: Config> {
 		/// Primary operational account that owns the linked accounts.
 		pub operational_account: T::AccountId,
 		/// Opaque public encryption key for this operational account, currently x25519 bytes.
 		pub encryption_pubkey: OpaqueEncryptionPubkey,
-		/// Operational-key authorization of all registration fields, bound to this chain.
-		/// Uses registration proof version 2; ownership-only signatures are not accepted.
-		pub operational_account_proof: AccountOwnershipProof,
 		/// Vault account associated with this operational account.
 		pub vault_account: T::AccountId,
 		/// Mining account associated with this operational account.
 		pub mining_account: T::AccountId,
-		/// Proof that the vault account is controlled by the registrant.
-		pub vault_account_proof: AccountOwnershipProof,
-		/// Proof that the mining account is controlled by the registrant.
-		pub mining_account_proof: AccountOwnershipProof,
 		/// Optional upstream access proof used to link this registration to an upstream account.
 		pub access_proof: Option<UpstreamAccessProof<T::AccountId>>,
-	}
-
-	impl<T: Config> RegistrationV1<T> {
-		/// Verify that the operational key authorizes this registration on this chain.
-		pub fn verify(&self) -> bool {
-			let Ok(operational_signer) =
-				AccountId32::decode(&mut self.operational_account.encode().as_slice())
-			else {
-				return false;
-			};
-			let message = self.signing_hash();
-			let verified = self
-				.operational_account_proof
-				.signature
-				.verify(message.as_slice(), &operational_signer);
-			#[cfg(feature = "runtime-benchmarks")]
-			{
-				let _ = verified;
-				true
-			}
-			#[cfg(not(feature = "runtime-benchmarks"))]
-			{
-				verified
-			}
-		}
-
-		/// Hash signed by the operational key. The domain includes the proof version, and
-		/// the genesis hash prevents authorization from being reused on another chain.
-		/// Only the upstream identity is included: proof signatures never sign themselves.
-		pub fn signing_hash(&self) -> [u8; 32] {
-			(
-				REGISTRATION_PROOF_DOMAIN,
-				frame_system::Pallet::<T>::block_hash(BlockNumberFor::<T>::zero()),
-				&self.operational_account,
-				&self.vault_account,
-				&self.mining_account,
-				&self.encryption_pubkey,
-				self.access_proof.as_ref().map(|proof| &proof.upstream_account),
-			)
-				.using_encoded(blake2_256)
-		}
+		/// Financial authorization for this exact registration, including fee-wallet acceptance.
+		pub consent: <T::AccountSecurity as OperationalRegistrationProvider<
+			T::AccountId,
+			T::RuntimeCall,
+		>>::Consent,
 	}
 
 	#[pallet::extra_constants]
 	impl<T: Config> Pallet<T> {
-		/// Required operational registration signing contract. Clients must require version 2
+		/// Required operational registration signing contract. Clients must require version 3
 		/// before signing; older clients must upgrade rather than reuse ownership-only proofs.
 		pub fn registration_proof_version() -> u8 {
 			REGISTRATION_PROOF_VERSION
@@ -335,16 +253,17 @@ pub mod pallet {
 		Encode,
 		Decode,
 		DecodeWithMemTracking,
-		Clone,
-		PartialEq,
-		Eq,
+		CloneNoBound,
+		PartialEqNoBound,
+		EqNoBound,
 		TypeInfo,
 		DebugNoBound,
 		MaxEncodedLen,
 	)]
 	#[scale_info(skip_type_params(T))]
 	pub enum Registration<T: Config> {
-		V1(RegistrationV1<T>),
+		#[codec(index = 1)]
+		V2(RegistrationV2<T>),
 	}
 
 	#[derive(Encode, Decode, Clone, PartialEq, Eq, TypeInfo, DebugNoBound, MaxEncodedLen)]
@@ -584,7 +503,7 @@ pub mod pallet {
 		InvalidRegistrationSubmitter,
 		/// One of the provided accounts is already linked to an operational account.
 		AccountAlreadyLinked,
-		/// One of the linked account ownership proofs is invalid.
+		/// Historical error retained for decoding; full-package proofs use AccountSecurity errors.
 		InvalidAccountProof,
 		/// The requested account has not registered operational accounts.
 		NotOperationalAccount,
@@ -619,8 +538,7 @@ pub mod pallet {
 		/// Profile names must start with an uppercase ASCII letter and otherwise be ASCII
 		/// alphanumeric.
 		InvalidName,
-		/// The operational signature does not authorize this registration on this chain.
-		/// Clients using ownership-only proofs must upgrade to registration proof version 2.
+		/// Historical error retained for decoding; full-package proofs use AccountSecurity errors.
 		InvalidRegistrationProof,
 	}
 
@@ -630,10 +548,15 @@ pub mod pallet {
 		/// Any account in the registration may submit the transaction.
 		/// When invite-only is enabled, the registration must include an upstream access proof.
 		#[pallet::call_index(0)]
-		#[pallet::weight(T::WeightInfo::register())]
+		#[pallet::weight({
+			let Registration::V2(record) = registration;
+			T::WeightInfo::register().saturating_add(T::AccountSecurity::registration_weight(&record.consent))
+		})]
 		pub fn register(origin: OriginFor<T>, registration: Registration<T>) -> DispatchResult {
-			let Registration::V1(registration) = registration;
-			let RegistrationV1 { operational_account, vault_account, mining_account, .. } =
+			let registration_call =
+				Call::<T>::register { registration: registration.clone() }.into();
+			let Registration::V2(registration) = registration;
+			let RegistrationV2 { operational_account, vault_account, mining_account, .. } =
 				&registration;
 			let submitter = ensure_signed(origin)?;
 			ensure!(
@@ -666,35 +589,17 @@ pub mod pallet {
 				!OperationalAccounts::<T>::contains_key(mining_account),
 				Error::<T>::AccountAlreadyLinked
 			);
-			ensure!(registration.verify(), Error::<T>::InvalidRegistrationProof);
 
-			let RegistrationV1 {
+			let RegistrationV2 {
 				operational_account,
 				encryption_pubkey,
 				vault_account,
 				mining_account,
-				vault_account_proof,
-				mining_account_proof,
 				access_proof,
 				..
 			} = registration;
 
-			ensure!(
-				vault_account_proof.verify(
-					&operational_account,
-					&vault_account,
-					VAULT_ACCOUNT_PROOF_MESSAGE_KEY
-				),
-				Error::<T>::InvalidAccountProof
-			);
-			ensure!(
-				mining_account_proof.verify(
-					&operational_account,
-					&mining_account,
-					MINING_ACCOUNT_PROOF_MESSAGE_KEY,
-				),
-				Error::<T>::InvalidAccountProof
-			);
+			T::AccountSecurity::register_group(&registration_call)?;
 
 			let invite_only = IsOperationalAccountInviteOnly::<T>::get();
 			let upstream_account = if let Some(access_proof) = access_proof.as_ref() {
@@ -771,9 +676,11 @@ pub mod pallet {
 			ensure!(Self::meets_minimums(&account), Error::<T>::MinimumsNotMet);
 			Self::emit_meets_minimums_event_if_newly_met(&operational_account, false, &account);
 
+			let participants =
+				[operational_account.clone(), vault_account.clone(), mining_account.clone()];
 			T::OperationalRegistrationHook::on_operational_registration(
 				&vault_account,
-				&[operational_account.clone(), vault_account.clone(), mining_account.clone()],
+				&participants,
 			)?;
 
 			OperationalAccounts::<T>::insert(&operational_account, account);
@@ -1404,13 +1311,19 @@ pub mod pallet {
 		fn non_wallet_balances(
 			accounts: &[T::AccountId],
 		) -> Result<AccountCommitmentBalances, DispatchError> {
-			let Some(account) = accounts.first() else {
-				return Ok(AccountCommitmentBalances::default())
-			};
-			Ok(AccountCommitmentBalances {
-				microgons: Self::unclaimed_activation_grant(account),
-				..Default::default()
-			})
+			let mut operators = BTreeSet::new();
+			let mut balances = AccountCommitmentBalances::default();
+			for account in accounts {
+				let Some(owner) = Self::operational_owner_for(account) else { continue };
+				if !operators.insert(owner.clone()) {
+					continue
+				}
+				let Some(operator) = OperationalAccounts::<T>::get(&owner) else { continue };
+				balances
+					.microgons
+					.ensure_add_assign(Self::unpaid_activation_grant(&owner, &operator).into())?;
+			}
+			Ok(balances)
 		}
 	}
 

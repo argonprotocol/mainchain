@@ -174,6 +174,7 @@ fn it_requires_operational_account_upgrade_when_invite_only() {
 #[test]
 fn it_can_create_a_vault_with_a_delegate_account() {
 	new_test_ext().execute_with(|| {
+		FinancialGroups::set(vec![(1, vec![1, 9])]);
 		System::set_block_number(1);
 
 		let mut config = default_vault();
@@ -581,13 +582,24 @@ fn it_can_set_a_vault_delegate_account() {
 		System::set_block_number(1);
 
 		set_argons(1, 100_010);
-		assert_ok!(Vaults::create(RuntimeOrigin::signed(1), default_vault()));
+		let mut config = default_vault();
+		config.delegate_account_id = Some(9);
+		assert_noop!(
+			Vaults::create(RuntimeOrigin::signed(1), config.clone()),
+			Error::<Test>::DelegateNotAssociated
+		);
+		FinancialGroups::set(vec![(1, vec![1, 9])]);
+		assert_ok!(Vaults::create(RuntimeOrigin::signed(1), config));
 
 		assert_err!(
 			Vaults::set_delegate_account(RuntimeOrigin::signed(2), Some(9)),
 			Error::<Test>::VaultNotFound
 		);
 
+		assert_noop!(
+			Vaults::set_delegate_account(RuntimeOrigin::signed(1), Some(8)),
+			Error::<Test>::DelegateNotAssociated
+		);
 		assert_ok!(Vaults::set_delegate_account(RuntimeOrigin::signed(1), Some(9)));
 		assert_eq!(VaultsById::<Test>::get(1).unwrap().delegate_account_id, Some(9));
 

@@ -5,12 +5,52 @@ macro_rules! runtime_call_access {
 	() => {
 		mod call_access {
 			use super::{call_authorization::CallAuthorizationPolicy, *};
+			use argon_primitives::AccountSecurityProviderWeightInfo;
 
 			type Weights = super::weights::pallet_account_security::WeightInfo<Runtime>;
 
 			pub struct RuntimeCallAccess;
 
 			impl AccountCallFilter<Runtime> for RuntimeCallAccess {
+				fn operational_registration(
+					call: &RuntimeCall,
+				) -> Option<(
+					[AccountId; 3],
+					&pallet_account_security::OperationalRegistrationConsent<Runtime>,
+				)> {
+					let RuntimeCall::OperationalAccounts(
+						pallet_operational_accounts::Call::register {
+							registration:
+								pallet_operational_accounts::Registration::V2(registration),
+						},
+					) = call
+					else {
+						return None
+					};
+					Some((
+						[
+							registration.operational_account.clone(),
+							registration.vault_account.clone(),
+							registration.mining_account.clone(),
+						],
+						&registration.consent,
+					))
+				}
+				fn canonical_operational_registration(call: &RuntimeCall) -> Option<RuntimeCall> {
+					let mut canonical = call.clone();
+					let RuntimeCall::OperationalAccounts(
+						pallet_operational_accounts::Call::register {
+							registration:
+								pallet_operational_accounts::Registration::V2(registration),
+						},
+					) = &mut canonical
+					else {
+						return None
+					};
+					registration.consent.approvals.clear();
+					Some(canonical)
+				}
+
 				fn ensure_allowed(
 					account: &AccountId,
 					call: &RuntimeCall,
@@ -66,6 +106,23 @@ macro_rules! runtime_call_access {
 					)
 					.weight::<Runtime>(call, 0, leaf, &mut |call, depth, structure| {
 						if let RuntimeCall::AccountSecurity(security) = call {
+							if let pallet_account_security::Call::link_accounts {
+								linked_accounts,
+								..
+							} |
+							pallet_account_security::Call::unlink_accounts {
+								linked_accounts,
+								..
+							} = security
+							{
+								let membership = pallet_account_security::ProviderWeights::<Runtime>::default_account()
+									.saturating_mul(linked_accounts.len() as u64 + 1);
+								return (
+									leaf.saturating_add(membership)
+										.saturating_add(Weights::authorization_protection()),
+									false,
+								)
+							}
 							if depth != 0 &&
 								matches!(
 									security,
@@ -119,28 +176,12 @@ macro_rules! runtime_call_access {
 					CallAuthorizationPolicy::primary_accounts(account)
 				}
 
-				fn fee_accounts(owner: &AccountId) -> Vec<AccountId> {
-					CallAuthorizationPolicy::fee_accounts(owner)
-				}
-
-				fn max_primary_accounts() -> u32 {
-					CallAuthorizationPolicy::max_primary_accounts()
-				}
-
-				fn max_fee_accounts() -> u32 {
-					CallAuthorizationPolicy::max_fee_accounts()
-				}
-
 				fn primary_account_weight() -> Weight {
 					CallAuthorizationPolicy::primary_account_weight()
 				}
 
 				fn primary_accounts_weight() -> Weight {
 					CallAuthorizationPolicy::primary_accounts_weight()
-				}
-
-				fn fee_accounts_weight() -> Weight {
-					CallAuthorizationPolicy::fee_accounts_weight()
 				}
 
 				#[cfg(feature = "runtime-benchmarks")]

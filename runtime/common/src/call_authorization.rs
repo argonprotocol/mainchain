@@ -45,23 +45,14 @@ macro_rules! account_security_policy {
 			use alloc::{vec, vec::Vec};
 			use argon_primitives::{
 				bitcoin::{BitcoinLockId, FissionId},
-				AccountSecurityProvider, CallDispatcher, OperationalAccountProvider,
-				OperationalAccountProviderWeightInfo, VaultId,
+				OperationalAccountProvider, OperationalAccountProviderWeightInfo, VaultId,
 			};
-			use frame_support::{
-				dispatch::DispatchResultWithPostInfo,
-				storage::with_storage_layer,
-				traits::{Get, OriginTrait},
-				weights::Weight,
-			};
+			use frame_support::weights::Weight;
 			use frame_system::Config as SystemConfig;
 			use pallet_account_commitments::Call as CommitmentCall;
 			use pallet_account_security::{
 				AuthorizationContext, CallRequirement,
-				CallRequirement::{
-					ChangesAuthorization, CheckProtectionForBatch, RequireAccountLinkApproval,
-					RequireApproval,
-				},
+				CallRequirement::{ChangesAuthorization, CheckProtectionForBatch, RequireApproval},
 				Error,
 			};
 			use pallet_balances::Call as BalancesCall;
@@ -71,22 +62,21 @@ macro_rules! account_security_policy {
 			use pallet_localchain_transfer::Call as LocalchainCall;
 			use pallet_operational_accounts::{
 				Call as OperationalCall, Pallet as OperationalAccountsPallet, Registration,
-				RegistrationV1,
+				RegistrationV2,
 			};
-			use pallet_proxy::{
-				Call as ProxyCall, Config as ProxyConfig, Proxies, WeightInfo as ProxyWeightInfo,
-			};
-			use pallet_vaults::{
-				Call as VaultsCall, VaultIdByOperator, VaultsById, WeightInfo as VaultWeightInfo,
-			};
+			use pallet_proxy::Call as ProxyCall;
+			use pallet_vaults::{Call as VaultsCall, VaultIdByOperator};
 			use polkadot_sdk::*;
 			use sp_runtime::traits::StaticLookup;
 			use $crate::call_authorization::WeightInfo;
+			#[cfg(feature = "runtime-benchmarks")]
+			use {pallet_proxy::Proxies, pallet_vaults::VaultsById};
 
+			#[cfg(feature = "runtime-benchmarks")]
+			use super::ProxyType::MiningBidRealPaysFee;
 			use super::{
 				weights::argon_runtime_common_call_authorization::WeightInfo as PolicyWeightInfo,
-				AccountCommitments, AccountId, AccountSecurity, ProxyType::MiningBidRealPaysFee,
-				Runtime, RuntimeCall, RuntimeOrigin,
+				AccountId, AccountSecurity, Runtime, RuntimeCall,
 			};
 
 			type AccountLookup = <Runtime as SystemConfig>::Lookup;
@@ -105,7 +95,7 @@ macro_rules! account_security_policy {
 				BitcoinLock(BitcoinLockId),
 				BitcoinFission(FissionId),
 				Transfer(&'a <AccountLookup as StaticLookup>::Source),
-				Link(&'a RegistrationV1<Runtime>),
+				Link(&'a RegistrationV2<Runtime>),
 			}
 
 			impl CallAuthorizationPolicy {
@@ -116,46 +106,12 @@ macro_rules! account_security_policy {
 				pub fn primary_accounts(account: &AccountId) -> Vec<AccountId> {
 					OperationalAccountsPallet::<Runtime>::linked_accounts(account)
 				}
-
-				pub fn fee_accounts(owner: &AccountId) -> Vec<AccountId> {
-					let mut accounts = Vec::new();
-					if let Some(vault_id) = VaultIdByOperator::<Runtime>::get(owner) {
-						if let Some(delegate) = VaultsById::<Runtime>::get(vault_id)
-							.and_then(|vault| vault.delegate_account_id)
-						{
-							accounts.push(delegate);
-						}
-					}
-
-					accounts.extend(
-						Proxies::<Runtime>::get(owner)
-							.0
-							.into_iter()
-							.filter(|proxy| proxy.proxy_type == MiningBidRealPaysFee)
-							.map(|proxy| proxy.delegate),
-					);
-					accounts
-				}
-
-				pub fn max_primary_accounts() -> u32 {
-					3
-				}
-				pub fn max_fee_accounts() -> u32 {
-					1 + u32::from(<Runtime as ProxyConfig>::MaxProxies::get())
-				}
 				pub fn primary_account_weight() -> Weight {
 					PrimaryWeights::default_account()
 				}
 				pub fn primary_accounts_weight() -> Weight {
 					PrimaryWeights::linked_accounts()
 				}
-				pub fn fee_accounts_weight() -> Weight {
-					<Runtime as pallet_vaults::Config>::WeightInfo::provider_get_registration_vault_data()
-								.saturating_add(<Runtime as ProxyConfig>::WeightInfo::proxy(
-									<Runtime as ProxyConfig>::MaxProxies::get().into(),
-								))
-				}
-
 				pub fn inspection_weight(call: &RuntimeCall) -> Weight {
 					match CallRule::for_call(call) {
 						Some(CallRule::Approval | CallRule::ChangesAuthorization) =>
@@ -189,39 +145,35 @@ macro_rules! account_security_policy {
 							match FissionByOwnerAndId::<Runtime>::get(account, fission_id) {
 								Some(fission) =>
 									Self::bitcoin_lock_requirements(account, fission.lock_id),
-								None => vec![],
+								None => vec![CheckProtectionForBatch(account.clone())],
 							},
 
 						Some(CallRule::Transfer(dest)) => {
 							let destination = AccountLookup::lookup(dest.clone())
 								.map_err(|_| Error::<Runtime>::InvalidProxy)?;
-							let is_internal = if account == &destination {
-								true
-							} else {
-								AccountSecurity::default_account(account) ==
-									AccountSecurity::default_account(&destination)
-							};
-
-							// Internal transfers still touch protected state for the batch guard.
-							let mut requirements = vec![
-								CheckProtectionForBatch(account.clone()),
-								CheckProtectionForBatch(destination),
-							];
-							if !is_internal {
-								requirements.push(RequireApproval(account.clone()));
+							if account == &destination {
+								return Ok(vec![])
 							}
-							requirements
+							let is_internal = AccountSecurity::default_account(account) ==
+								AccountSecurity::default_account(&destination);
+
+							if is_internal {
+								vec![
+									CheckProtectionForBatch(account.clone()),
+									CheckProtectionForBatch(destination),
+								]
+							} else {
+								vec![RequireApproval(account.clone())]
+							}
 						},
 
 						// Operational-account linking.
 						Some(CallRule::Link(registration)) => {
 							// Linking can change the authority a later transfer requires.
 							vec![
-								RequireAccountLinkApproval([
-									registration.operational_account.clone(),
-									registration.vault_account.clone(),
-									registration.mining_account.clone(),
-								]),
+								CheckProtectionForBatch(registration.operational_account.clone()),
+								CheckProtectionForBatch(registration.vault_account.clone()),
+								CheckProtectionForBatch(registration.mining_account.clone()),
 								ChangesAuthorization,
 							]
 						},
@@ -235,14 +187,16 @@ macro_rules! account_security_policy {
 				#[cfg(feature = "runtime-benchmarks")]
 				pub fn prepare_benchmark_fee_account(account: &AccountId, index: u32) {
 					$crate::call_authorization::benchmarking::prepare_fee_account::<Runtime>(
-						account, index, MiningBidRealPaysFee,
+						account,
+						index,
+						MiningBidRealPaysFee,
 					);
 				}
 
 				#[cfg(feature = "runtime-benchmarks")]
 				pub fn prepare_benchmark_fee_roles(owner: &AccountId, wallets: &[AccountId]) {
-					use $crate::call_authorization::benchmarking::full_vault;
 					use pallet_proxy::ProxyDefinition;
+					use $crate::call_authorization::benchmarking::full_vault;
 
 					let (delegate, proxies) = wallets.split_first().unwrap();
 					VaultIdByOperator::<Runtime>::insert(owner, u32::MAX);
@@ -329,7 +283,7 @@ macro_rules! account_security_policy {
 							BalancesCall::transfer_all { dest, .. },
 						) => Some(Self::Transfer(dest)),
 						OperationalAccounts(OperationalCall::register {
-							registration: Registration::V1(registration),
+							registration: Registration::V2(registration),
 						}) => Some(Self::Link(registration)),
 						_ => None,
 					}
@@ -365,61 +319,6 @@ macro_rules! account_security_policy {
 					match LocksById::<Runtime>::get(lock_id) {
 						Some(lock) => Self::bitcoin_vault_requirements(account, lock.vault_id),
 						None => vec![CheckProtectionForBatch(account.clone())],
-					}
-				}
-			}
-
-			/// Native role changes and the shared reverse index commit or roll back together.
-			pub struct AccountCallDispatcher;
-
-			impl CallDispatcher<RuntimeCall> for AccountCallDispatcher {
-				fn dispatch(
-					call: RuntimeCall,
-					origin: RuntimeOrigin,
-					bypass_filter: bool,
-				) -> DispatchResultWithPostInfo {
-					let Some(removed) = Self::proxy_change_bound(&call) else {
-						return AccountCommitments::dispatch(call, origin, bypass_filter)
-					};
-					let Some(owner) = origin.as_signer().cloned() else {
-						return AccountCommitments::dispatch(call, origin, bypass_filter)
-					};
-					let previous = CallAuthorizationPolicy::fee_accounts(&owner);
-					let weight = AccountSecurity::wallet_update_weight(removed)
-						.saturating_add(CallAuthorizationPolicy::fee_accounts_weight());
-
-					// utility.batch and native proxy dispatch can catch a child's error.
-					with_storage_layer(|| {
-						let mut result = AccountCommitments::dispatch(call, origin, bypass_filter)?;
-						AccountSecurity::update_account_group(&owner, &previous)?;
-						if let Some(actual_weight) = &mut result.actual_weight {
-							actual_weight.saturating_accrue(weight);
-						}
-						Ok(result)
-					})
-				}
-
-				fn weight(call: &RuntimeCall) -> Weight {
-					let mut weight = AccountCommitments::weight(call);
-					if let Some(removed) = Self::proxy_change_bound(call) {
-						weight.saturating_accrue(AccountSecurity::wallet_update_weight(removed));
-						weight.saturating_accrue(CallAuthorizationPolicy::fee_accounts_weight());
-					}
-					weight
-				}
-			}
-
-			impl AccountCallDispatcher {
-				fn proxy_change_bound(call: &RuntimeCall) -> Option<u32> {
-					match call {
-						RuntimeCall::Proxy(ProxyCall::remove_proxy {
-							proxy_type: MiningBidRealPaysFee,
-							..
-						}) => Some(1),
-						RuntimeCall::Proxy(
-							ProxyCall::remove_proxies { .. } | ProxyCall::kill_pure { .. },
-						) => Some(<Runtime as ProxyConfig>::MaxProxies::get().into()),
-						_ => None,
 					}
 				}
 			}

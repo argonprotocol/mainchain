@@ -209,7 +209,8 @@ parameter_types! {
 	pub const MaxAccountSecurityCallDepth: u32 = 32;
 	pub const MaxAccountSecurityCalls: u32 = 1024;
 	pub const MaxAccountSecuritySigners: u32 = 16;
-	pub const MaxAccountSecurityApprovals: u32 = 50;
+	pub const MaxAccountSecurityLinkedAccounts: u32 = 102;
+	pub MaxAccountSecurityApprovals: u32 = MaxAccountSecurityLinkedAccounts::get() + MaxAccountSecuritySigners::get() + 1;
 	pub const AccountSecurityApprovalLifetime: BlockNumber = 14_400;
 	pub const AccountSecurityDepositBase: Balance = deposit(2, 256);
 	pub const AccountSecurityDepositPerSigner: Balance = deposit(1, 160);
@@ -580,8 +581,9 @@ mod tests {
 				);
 				assert_eq!(Balances::balance(&staker), initial_staker_balance);
 				assert_ok!(TreasuryPositions::collect(RuntimeOrigin::signed(staker.clone())));
-				// Without a commitment, Collect pays the 1% base share and returns the rest.
-				let collected_stake = stake_payout / 100;
+				// Without a commitment, Collect pays the 50% base share and returns the rest.
+				let collected_stake =
+					AccountCommitments::base_reward_share().mul_floor(stake_payout);
 				let withheld_stake = stake_payout - collected_stake;
 				assert_eq!(Balances::balance(&staker), initial_staker_balance + collected_stake);
 				assert_eq!(

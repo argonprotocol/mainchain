@@ -4,6 +4,7 @@ use polkadot_sdk::frame_benchmarking::v2::*;
 
 #[benchmarks(
 	where
+		T::Argon: BenchmarkTransferCall<T>,
 		T::Argonot: BenchmarkTransferCall<T>,
 )]
 mod benchmarks {
@@ -11,17 +12,14 @@ mod benchmarks {
 
 	#[benchmark]
 	fn activate() {
-		Activated::<T>::kill();
-		CirculationAtFrameStart::<T>::kill();
+		ProgramState::<T>::kill();
 		let owner: T::AccountId = account("funding", 0, 0);
 		T::Argon::mint_into(&owner, T::Argon::minimum_balance().max(1)).unwrap();
-		let circulation = T::Argon::total_issuance();
 
 		#[extrinsic_call]
 		_(RawOrigin::Root);
 
-		assert!(Activated::<T>::get());
-		assert_eq!(CirculationAtFrameStart::<T>::get(), Some(circulation));
+		assert_eq!(ProgramState::<T>::get(), ProgramStatus::Active);
 	}
 
 	#[benchmark]
@@ -56,42 +54,31 @@ mod benchmarks {
 	}
 
 	#[benchmark]
-	fn set_commitment(a: Linear<0, 2>) {
+	fn set_commitment() {
 		InvestmentHistoryBackfilledToBlock::<T>::put(BlockNumberFor::<T>::zero());
-		Activated::<T>::put(true);
+		ProgramState::<T>::put(ProgramStatus::Active);
 		let owner: T::AccountId = account("default", 0, 0);
-		CirculationAtFrameStart::<T>::put(1u128);
-		let terms = CommitmentTerms {
-			notice_frames: T::MaxNoticeFrames::get(),
-			exit_circulation: T::ProgramExitCirculation::get(),
-		};
 
-		// With one currency, exercise the ARGONOT valuation path.
-		let argonots = if a >= 1 { T::Argonot::minimum_balance().max(1) } else { 0 };
-		let argons = if a == 2 { T::Argon::minimum_balance().max(1) } else { 0 };
-		// Fund the native account provider as well as both currency holds.
-		T::Argon::mint_into(&owner, T::Argon::minimum_balance().max(1) * 2).unwrap();
-		T::Argonot::mint_into(&owner, T::Argonot::minimum_balance().max(1) * 2).unwrap();
+		let terms = CommitmentTerms { notice_frames: T::MaxNoticeFrames::get() };
+
+		T::Argon::mint_into(&owner, T::Argon::minimum_balance().max(1)).unwrap();
 
 		#[extrinsic_call]
-		_(RawOrigin::Signed(owner.clone()), Some(terms), argons, argonots);
+		_(RawOrigin::Signed(owner.clone()), Some(terms));
 
-		assert_eq!(WithdrawalNoticeSlotsByAccount::<T>::get(&owner), a);
-		assert!(CommitmentsByDefaultAccount::<T>::get(owner).has_enrolled);
+		assert_eq!(WithdrawalNoticeSlotsByAccount::<T>::get(&owner), 0);
+		assert_eq!(Pallet::<T>::active_commitment(&owner), Some(terms));
 	}
 
 	#[benchmark]
 	fn on_referral_reward_paid() {
 		InvestmentHistoryBackfilledToBlock::<T>::put(BlockNumberFor::<T>::zero());
-		Activated::<T>::put(true);
+		ProgramState::<T>::put(ProgramStatus::Active);
 		let claimant: T::AccountId = account("claimant", 0, 0);
 		let amount = T::Argon::minimum_balance().max(1);
 		T::Argon::mint_into(&claimant, amount * 2).unwrap();
-		let terms = CommitmentTerms {
-			notice_frames: T::MaxNoticeFrames::get(),
-			exit_circulation: T::ProgramExitCirculation::get(),
-		};
-		Pallet::<T>::set_commitment(RawOrigin::Signed(claimant.clone()).into(), Some(terms), 0, 0)
+		let terms = CommitmentTerms { notice_frames: T::MaxNoticeFrames::get() };
+		Pallet::<T>::set_commitment(RawOrigin::Signed(claimant.clone()).into(), Some(terms))
 			.unwrap();
 
 		#[block]
@@ -107,23 +94,66 @@ mod benchmarks {
 
 	#[benchmark]
 	fn on_frame_start() {
-		let supply = T::Argon::total_issuance();
+		ProgramState::<T>::put(ProgramStatus::Active);
+		let funding: T::AccountId = account("program-exit", 0, 0);
+		let increase = T::ProgramExitCirculation::get().saturating_sub(T::Argon::total_issuance());
+		T::Argon::mint_into(&funding, increase).unwrap();
 		#[block]
 		{
 			Pallet::<T>::on_frame_start(1);
 		}
-		assert_eq!(CirculationAtFrameStart::<T>::get(), Some(supply));
+		assert_eq!(ProgramState::<T>::get(), ProgramStatus::Ended);
+	}
+
+	#[benchmark]
+	fn merge_account_records(a: Linear<1, { T::AccountSecurity::max_linked_accounts() }>) {
+		InvestmentHistoryBackfilledToBlock::<T>::put(BlockNumberFor::<T>::zero());
+		ProgramState::<T>::put(ProgramStatus::Active);
+		let owner: T::AccountId = account("merge-default", 0, 0);
+		let commitment = Commitment {
+			initial: CommitmentTerms { notice_frames: T::MaxNoticeFrames::get() },
+			changed_at_frame: T::CurrentFrame::get(),
+			change: Change::Rolling,
+		};
+		CommitmentsByDefaultAccount::<T>::insert(
+			&owner,
+			AccountCommitment { commitment: Some(commitment), ..Default::default() },
+		);
+		let members: Vec<T::AccountId> = (0..a).map(|i| account("merge-member", i, 0)).collect();
+		for member in &members {
+			CommitmentsByDefaultAccount::<T>::insert(
+				member,
+				AccountCommitment {
+					commitment: Some(commitment),
+					transfer_in_value_in_microgons: 2_000,
+					transfer_out_value_in_microgons: 500,
+					reserved_withdrawable_value_in_microgons: 100,
+					forfeited_earnings_in_microgons: 10,
+					investment_history_backfilled_to_block: Some(Zero::zero()),
+				},
+			);
+		}
+
+		#[block]
+		{
+			Pallet::<T>::merge_account_records(&owner, &members, false).unwrap();
+		}
+
+		let merged = CommitmentsByDefaultAccount::<T>::get(owner);
+		assert_eq!(merged.available_investment_in_microgons(), 1_400 * Balance::from(a));
+		assert_eq!(merged.forfeited_earnings_in_microgons, 10 * Balance::from(a));
+		assert!(members
+			.iter()
+			.all(|member| !CommitmentsByDefaultAccount::<T>::contains_key(member)));
 	}
 
 	#[benchmark]
 	fn check_registration() {
 		InvestmentHistoryBackfilledToBlock::<T>::put(BlockNumberFor::<T>::zero());
-		Activated::<T>::put(true);
 		let members: Vec<T::AccountId> = (0..3).map(|i| account("member", i, 0)).collect();
-		let exit_circulation = T::ProgramExitCirculation::get();
-		CirculationAtFrameStart::<T>::put(exit_circulation);
+		ProgramState::<T>::put(ProgramStatus::Active);
 		let commitment = Commitment {
-			initial: CommitmentTerms { notice_frames: T::MaxNoticeFrames::get(), exit_circulation },
+			initial: CommitmentTerms { notice_frames: T::MaxNoticeFrames::get() },
 			changed_at_frame: T::CurrentFrame::get(),
 			change: Change::Rolling,
 		};
@@ -193,7 +223,7 @@ mod benchmarks {
 			core::hint::black_box(Pallet::<T>::reward_share(&owner));
 		}
 
-		assert!(Activated::<T>::get());
+		assert_eq!(ProgramState::<T>::get(), ProgramStatus::Active);
 	}
 
 	#[benchmark]
@@ -216,20 +246,14 @@ mod benchmarks {
 	#[benchmark]
 	fn request_withdrawable_funds() {
 		InvestmentHistoryBackfilledToBlock::<T>::put(BlockNumberFor::<T>::zero());
-		Activated::<T>::put(true);
+		ProgramState::<T>::put(ProgramStatus::Active);
 		let owner: T::AccountId = account("notice", 0, 0);
 		let amount = T::Argonot::minimum_balance().max(MICROGONS_PER_ARGON);
 		T::Argon::mint_into(&owner, T::Argon::minimum_balance().max(1) * 2).unwrap();
 		T::Argonot::mint_into(&owner, amount * 2).unwrap();
-		CirculationAtFrameStart::<T>::put(1u128);
 		Pallet::<T>::set_commitment(
 			RawOrigin::Signed(owner.clone()).into(),
-			Some(CommitmentTerms {
-				notice_frames: T::MaxNoticeFrames::get(),
-				exit_circulation: T::ProgramExitCirculation::get(),
-			}),
-			0,
-			0,
+			Some(CommitmentTerms { notice_frames: T::MaxNoticeFrames::get() }),
 		)
 		.unwrap();
 		CommitmentsByDefaultAccount::<T>::mutate(&owner, |r| {
@@ -257,16 +281,10 @@ mod benchmarks {
 			T::Argonot::mint_into(wallet, amount * 100).unwrap();
 		}
 		InvestmentHistoryBackfilledToBlock::<T>::put(BlockNumberFor::<T>::zero());
-		Activated::<T>::put(true);
-		CirculationAtFrameStart::<T>::put(1u128);
+		ProgramState::<T>::put(ProgramStatus::Active);
 		Pallet::<T>::set_commitment(
 			RawOrigin::Signed(owner.clone()).into(),
-			Some(CommitmentTerms {
-				notice_frames: T::MaxNoticeFrames::get(),
-				exit_circulation: T::ProgramExitCirculation::get(),
-			}),
-			0,
-			0,
+			Some(CommitmentTerms { notice_frames: T::MaxNoticeFrames::get() }),
 		)
 		.unwrap();
 		let wallet_count = wallets.len() as Balance;
@@ -313,7 +331,7 @@ mod benchmarks {
 		#[extrinsic_call]
 		_(
 			RawOrigin::Signed(owner.clone()),
-			AssetKind::Argonot,
+			pending.asset,
 			pending.funds_by_maturity_frame.iter().map(|(_, f)| f.amount).sum::<Balance>(),
 		);
 
@@ -330,15 +348,11 @@ mod benchmarks {
 		let owner: T::AccountId = account("sender", 0, 0);
 		let destination: T::AccountId = account("recipient", 0, 0);
 		let pending = queued_notices::<T>(&owner, n);
-		// Released terms remain stored, so preparation must still read circulation.
-		let exit_circulation = T::ProgramExitCirculation::get();
-		CirculationAtFrameStart::<T>::put(exit_circulation);
+		// After permanent program termination, stored terms impose no notice restriction.
+		ProgramState::<T>::put(ProgramStatus::Ended);
 		CommitmentsByDefaultAccount::<T>::mutate(&owner, |record| {
 			record.commitment = Some(Commitment {
-				initial: CommitmentTerms {
-					notice_frames: T::MaxNoticeFrames::get(),
-					exit_circulation,
-				},
+				initial: CommitmentTerms { notice_frames: T::MaxNoticeFrames::get() },
 				changed_at_frame: T::CurrentFrame::get(),
 				change: Change::Rolling,
 			});
@@ -424,18 +438,14 @@ mod benchmarks {
 	}
 
 	fn committed_account<T: Config>() -> T::AccountId {
-		Activated::<T>::put(true);
+		ProgramState::<T>::put(ProgramStatus::Active);
 		let owner: T::AccountId = account("commitment", 0, 0);
-		let exit_circulation = T::ProgramExitCirculation::get();
-		CirculationAtFrameStart::<T>::put(exit_circulation / 3);
+
 		CommitmentsByDefaultAccount::<T>::insert(
 			&owner,
 			AccountCommitment {
 				commitment: Some(Commitment {
-					initial: CommitmentTerms {
-						notice_frames: T::MaxNoticeFrames::get(),
-						exit_circulation,
-					},
+					initial: CommitmentTerms { notice_frames: T::MaxNoticeFrames::get() },
 					changed_at_frame: T::CurrentFrame::get().saturating_sub(1),
 					change: Change::Shorten { notice_frames: 1 },
 				}),
@@ -474,7 +484,7 @@ mod benchmarks {
 		.unwrap();
 		WithdrawalNoticeSlotsByAccount::<T>::insert(owner, count);
 		InvestmentHistoryBackfilledToBlock::<T>::put(BlockNumberFor::<T>::zero());
-		Activated::<T>::put(true);
+		ProgramState::<T>::put(ProgramStatus::Active);
 		let total_value = value * Balance::from(count);
 		CommitmentsByDefaultAccount::<T>::insert(
 			owner,

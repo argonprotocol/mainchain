@@ -6,7 +6,8 @@ pub use argon_primitives::AssetKind;
 use argon_primitives::{
 	AccountCommitmentsError, AccountCommitmentsProvider, AccountSecurityProvider,
 	AccountSecurityProviderWeightInfo, BlockSealAuthorityId, BurnEventHandler,
-	GatewayTransferObserver, LocalchainTransferObserver, OnNewSlot, OperationalRegistrationHook,
+	GatewayTransferObserver, LocalchainTransferObserver, OnNewSlot, OperationalAccountProvider,
+	OperationalAccountProviderWeightInfo, OperationalRegistrationHook,
 	OperationalRegistrationHookWeightInfo, PriceProvider, TransferToLocalchainId,
 	MICROGONS_PER_ARGON,
 };
@@ -19,18 +20,43 @@ use polkadot_sdk::{
 	sp_arithmetic::{
 		helpers_128bit::multiply_by_rational_with_rounding,
 		traits::{EnsureAdd, EnsureAddAssign, EnsureSub, EnsureSubAssign},
-		PerThing, Rounding,
+		Rounding,
 	},
 	sp_runtime::{traits::StaticLookup, ArithmeticError},
 };
 
+pub mod migrations;
 pub mod tx_extension;
 mod withdrawals;
 pub use withdrawals::{PendingWithdrawal, WithdrawalTransferId};
 pub mod weights;
 
-use weights::WalletWeights;
 pub use weights::WeightInfo;
+use weights::{OperatorWeights, WalletWeights};
+
+#[derive(
+	Clone,
+	Copy,
+	Default,
+	Debug,
+	PartialEq,
+	Eq,
+	Encode,
+	Decode,
+	DecodeWithMemTracking,
+	MaxEncodedLen,
+	TypeInfo,
+)]
+pub enum ProgramStatus {
+	/// Commitments do not restrict transfers or reduce rewards before Root activates the program.
+	#[default]
+	Inactive,
+	/// Account notice and reward-share rules apply until the fixed circulation threshold is
+	/// reached.
+	Active,
+	/// The fixed circulation threshold was reached; this state never becomes active again.
+	Ended,
+}
 
 #[cfg(feature = "runtime-benchmarks")]
 mod benchmarking;
@@ -44,7 +70,7 @@ mod tests;
 pub mod pallet {
 	use super::*;
 
-	const STORAGE_VERSION: StorageVersion = StorageVersion::new(1);
+	const STORAGE_VERSION: StorageVersion = StorageVersion::new(2);
 
 	#[pallet::pallet]
 	#[pallet::storage_version(STORAGE_VERSION)]
@@ -72,6 +98,10 @@ pub mod pallet {
 		/// Resolves the default wallet for linked accounts. Standalone wallets own their terms.
 		type AccountSecurity: AccountSecurityProvider<Self::AccountId>;
 
+		/// Identifies registered operator wallets whose financial group must retain a one-year
+		/// commitment.
+		type OperationalAccounts: OperationalAccountProvider<Self::AccountId>;
+
 		/// Fund owners report valuation adjustments and principal-exit blockers.
 		type AccountCommitments: AccountCommitmentsProvider<Self::AccountId, Self::RuntimeCall>;
 
@@ -90,8 +120,7 @@ pub mod pallet {
 		#[pallet::constant]
 		type MaxNoticeFrames: Get<FrameId>;
 
-		/// While frame-opening issuance meets this many microgons, every wallet can exit and earns
-		/// full rewards.
+		/// Frame-opening ARGON issuance, in microgons, that permanently ends commitments.
 		#[pallet::constant]
 		type ProgramExitCirculation: Get<Balance>;
 
@@ -113,10 +142,10 @@ pub mod pallet {
 	#[pallet::storage]
 	pub type InvestmentHistoryBackfilledToBlock<T: Config> = StorageValue<_, BlockNumberFor<T>>;
 
-	/// Root has enabled enrollment and commitment reward shares. Starts disabled and cannot be
-	/// disabled again. Investment accounting runs independently of activation.
+	/// Root enables the program once; reaching 1T ARGON at a frame boundary ends it permanently.
+	/// Investment accounting continues in every state.
 	#[pallet::storage]
-	pub type Activated<T: Config> = StorageValue<_, bool, ValueQuery>;
+	pub type ProgramState<T: Config> = StorageValue<_, ProgramStatus, ValueQuery>;
 
 	#[pallet::genesis_config]
 	#[derive(frame_support::DefaultNoBound)]
@@ -132,12 +161,7 @@ pub mod pallet {
 		}
 	}
 
-	/// ARGON issuance in microgons at the latest mining frame turn, or at activation until then.
-	/// Absent until either event samples issuance.
-	#[pallet::storage]
-	pub type CirculationAtFrameStart<T: Config> = StorageValue<_, Balance, OptionQuery>;
-
-	/// Withdrawable tokens and their value at reservation, by wallet, asset and maturity frame.
+	/// Withdrawable tokens and their reserved principal value, by wallet, asset and maturity frame.
 	#[pallet::storage]
 	pub type WithdrawableFundsByAccountAndMaturityFrame<T: Config> = StorageDoubleMap<
 		_,
@@ -174,7 +198,12 @@ pub mod pallet {
 	impl<T: Config> Pallet<T> {
 		/// Ordinary reward share for a wallet without an effective commitment.
 		pub fn base_reward_share() -> Permill {
-			Permill::from_percent(1)
+			Permill::from_percent(50)
+		}
+
+		/// Daily rolling notice required for full treasury returns, independent of Bitcoin payouts.
+		pub fn treasury_full_reward_notice_frames() -> FrameId {
+			90
 		}
 	}
 
@@ -200,7 +229,8 @@ pub mod pallet {
 			/// Principal returned to the group's commitment, in microgons.
 			investment_in_microgons: Balance,
 		},
-		/// The requested payment succeeded and consumed the indicated withdrawal entitlement.
+		/// The requested native or asynchronous payment was dispatched; settlement records its
+		/// outflow.
 		Withdrawn { account: T::AccountId, asset: AssetKind, amount: Balance },
 		/// The wallet explicitly burned earnings and reserved an immediately eligible withdrawal.
 		PrincipalExitApproved {
@@ -226,8 +256,10 @@ pub mod pallet {
 		InvestmentHistoryImportResult { account: T::AccountId, result: DispatchResult },
 		/// Root finished the one-time backfill. New accounts now default to complete history.
 		InvestmentHistoryBackfillCompleted,
-		/// Root permanently enabled enrollment and commitment reward shares.
+		/// Root enabled enrollment and notice-based reward shares until the program ends.
 		Activated,
+		/// Frame-opening circulation reached 1T ARGON; commitments cannot become binding again.
+		ProgramEnded,
 	}
 
 	#[pallet::error]
@@ -236,9 +268,11 @@ pub mod pallet {
 		NotDefaultAccount,
 		/// Rolling notice must be positive and within the runtime's maximum.
 		InvalidNotice,
-		/// The selected exit does not exceed current circulation or exceeds the program threshold.
-		InvalidExitCirculation,
-		/// A non-default wallet in the registration still has an active standalone commitment.
+		/// The program reached its fixed circulation threshold and cannot enroll commitments
+		/// again.
+		ProgramEnded,
+		/// A joining wallet is a registered operator or still has an active standalone commitment.
+		/// Registered operators also cannot depart a financial group before the program ends.
 		AccountAlreadyCommitted,
 		/// A withdrawal notice requires a currently binding account commitment.
 		NoActiveCommitment,
@@ -261,8 +295,6 @@ pub mod pallet {
 		InsufficientInvestment,
 		/// The explicitly approved burn is smaller than this withdrawal's share of net earnings.
 		InsufficientForfeiture,
-		/// Only the account's first enrollment can set aside funds without notice.
-		WithdrawableFundsOnlyAtSignup,
 		/// A group wallet funded a mining bid in an auction that has not settled.
 		OutstandingMiningBid,
 		/// A fee wallet has more than free ED dust, held funds, notices or unresolved activity.
@@ -273,8 +305,10 @@ pub mod pallet {
 		InvalidInvestmentHistoryRange,
 		/// Commitment enrollment is unavailable until Root activates the program.
 		NotActivated,
-		/// Root already activated the program; activation cannot be repeated or reversed.
+		/// The program is already active or permanently ended, so Root cannot activate it.
 		AlreadyActivated,
+		/// Registered operators must retain the maximum rolling notice and cannot opt out.
+		OperatorCommitmentRequired,
 	}
 
 	#[pallet::hooks]
@@ -300,50 +334,47 @@ pub mod pallet {
 	#[pallet::call]
 	impl<T: Config> Pallet<T> {
 		/// Set terms for a standalone wallet or, when signed by its default wallet, a linked group.
-		/// On first enrollment the signer can set aside loose ARGON (microgons) and ARGONOT
-		/// (micronots) to send immediately. Pass zero for both amounts on later changes.
-		/// A lower target or opt-out serves the effective notice.
+		/// A shorter notice or opt-out serves the effective notice.
 		#[pallet::call_index(0)]
-		#[pallet::weight(weights::set_commitment::<T>(*withdrawable_argons, *withdrawable_argonots))]
+		#[pallet::weight(weights::set_commitment::<T>(*terms))]
 		pub fn set_commitment(
 			origin: OriginFor<T>,
 			terms: Option<CommitmentTerms>,
-			#[pallet::compact] withdrawable_argons: Balance,
-			#[pallet::compact] withdrawable_argonots: Balance,
 		) -> DispatchResult {
 			let account = ensure_signed(origin)?;
-			ensure!(Activated::<T>::get(), Error::<T>::NotActivated);
+			match ProgramState::<T>::get() {
+				ProgramStatus::Inactive => return Err(Error::<T>::NotActivated.into()),
+				ProgramStatus::Ended => return Err(Error::<T>::ProgramEnded.into()),
+				ProgramStatus::Active => {},
+			}
 
 			let default_account = T::AccountSecurity::default_account(&account);
 			ensure!(account == default_account, Error::<T>::NotDefaultAccount);
 			Self::ensure_investment_history_complete(&default_account)?;
-			if terms.is_some() {
-				T::AccountSecurity::register_account_group(&default_account)?;
-			}
-
-			let supply = CirculationAtFrameStart::<T>::get().unwrap_or_default();
 			if let Some(terms) = terms {
 				ensure!(
 					(1..=T::MaxNoticeFrames::get()).contains(&terms.notice_frames),
 					Error::<T>::InvalidNotice
 				);
-				ensure!(terms.exit_circulation > supply, Error::<T>::InvalidExitCirculation);
+			}
+			if terms != Some(CommitmentTerms { notice_frames: T::MaxNoticeFrames::get() }) {
+				let members = T::AccountSecurity::linked_accounts(&default_account);
 				ensure!(
-					terms.exit_circulation <= T::ProgramExitCirculation::get(),
-					Error::<T>::InvalidExitCirculation
+					!members
+						.iter()
+						.any(|member| T::OperationalAccounts::operational_account(member).is_some()),
+					Error::<T>::OperatorCommitmentRequired
 				);
+			}
+			if terms.is_some() {
+				T::AccountSecurity::register_account_group(&default_account)?;
 			}
 
 			let frame = T::CurrentFrame::get();
 			let mut account_record = CommitmentsByDefaultAccount::<T>::get(&default_account);
-			if withdrawable_argons > 0 || withdrawable_argonots > 0 {
-				ensure!(terms.is_some(), Error::<T>::WithdrawableFundsOnlyAtSignup);
-				ensure!(!account_record.has_enrolled, Error::<T>::WithdrawableFundsOnlyAtSignup);
-			}
-
 			let existing = account_record.commitment;
 			let active_terms =
-				existing.and_then(|record| Self::active_terms_at_frame(record, supply, frame));
+				existing.and_then(|record| Self::active_terms_at_frame(record, frame));
 
 			// A wallet without active terms can enroll immediately or clear its old record.
 			let mut commitment = terms.map(|initial| Commitment {
@@ -359,10 +390,7 @@ pub mod pallet {
 					commitment = Some(pending);
 				} else if let Some(next) = &mut commitment {
 					let requested = next.initial;
-					if requested.exit_circulation < active.exit_circulation {
-						next.initial = active;
-						next.change = Change::Replace(Some(requested));
-					} else if requested.notice_frames < active.notice_frames {
+					if requested.notice_frames < active.notice_frames {
 						next.initial.notice_frames = active.notice_frames;
 						next.change = Change::Shorten { notice_frames: requested.notice_frames };
 					}
@@ -376,33 +404,10 @@ pub mod pallet {
 			}
 
 			account_record.commitment = commitment;
-			account_record.has_enrolled |= terms.is_some();
 			if account_record == AccountCommitment::default() {
 				CommitmentsByDefaultAccount::<T>::remove(&default_account);
 			} else {
 				CommitmentsByDefaultAccount::<T>::insert(&default_account, account_record);
-			}
-
-			for (asset, amount) in [
-				(AssetKind::Argon, withdrawable_argons),
-				(AssetKind::Argonot, withdrawable_argonots),
-			] {
-				if amount == 0 {
-					continue
-				}
-
-				ensure!(
-					amount <= Self::loose_balance(&account, asset),
-					TokenError::FundsUnavailable
-				);
-				let value_in_microgons = Self::investment_value(asset, amount, Rounding::Up)?;
-				Self::reserve_withdrawable_funds(
-					&account,
-					&default_account,
-					asset,
-					frame,
-					WithdrawableFunds { amount, value_in_microgons },
-				)?;
 			}
 
 			Self::deposit_event(Event::CommitmentChanged { default_account, commitment });
@@ -517,7 +522,7 @@ pub mod pallet {
 			Ok(())
 		}
 
-		/// Permanently burn the approved loose earnings and make the principal immediately
+		/// Permanently burn the approved loose earnings and make native-token principal immediately
 		/// withdrawable. All group wallets must finish bidding and collect their earnings first.
 		/// A later transfer refund or recommitment leaves the burn paid.
 		#[pallet::call_index(3)]
@@ -689,13 +694,17 @@ pub mod pallet {
 		#[pallet::weight(T::WeightInfo::activate())]
 		pub fn activate(origin: OriginFor<T>) -> DispatchResult {
 			ensure_root(origin)?;
-			ensure!(!Activated::<T>::get(), Error::<T>::AlreadyActivated);
-
-			if !CirculationAtFrameStart::<T>::exists() {
-				CirculationAtFrameStart::<T>::put(T::Argon::total_issuance());
+			ensure!(
+				ProgramState::<T>::get() == ProgramStatus::Inactive,
+				Error::<T>::AlreadyActivated
+			);
+			if T::Argon::total_issuance() >= T::ProgramExitCirculation::get() {
+				ProgramState::<T>::put(ProgramStatus::Ended);
+				Self::deposit_event(Event::ProgramEnded);
+				return Ok(())
 			}
 
-			Activated::<T>::put(true);
+			ProgramState::<T>::put(ProgramStatus::Active);
 			Self::deposit_event(Event::Activated);
 			Ok(())
 		}
@@ -714,12 +723,14 @@ pub mod pallet {
 		}
 
 		/// Terms binding the actual wallet through its standalone or linked default account.
-		/// Signup requires activation, which is irreversible; existing terms need no global lookup.
+		/// Inactive and permanently ended programs impose no account notice restrictions.
 		pub fn active_commitment(account: &T::AccountId) -> Option<CommitmentTerms> {
+			if ProgramState::<T>::get() != ProgramStatus::Active {
+				return None
+			}
 			let default = T::AccountSecurity::default_account(account);
 			let record = CommitmentsByDefaultAccount::<T>::get(default).commitment?;
-			let supply = CirculationAtFrameStart::<T>::get().unwrap_or_default();
-			Self::active_terms_at_frame(record, supply, T::CurrentFrame::get())
+			Self::active_terms_at_frame(record, T::CurrentFrame::get())
 		}
 
 		/// Upper bound for resolving the wallet and reading its current commitment terms.
@@ -742,14 +753,7 @@ pub mod pallet {
 			if commitment.initial.notice_frames != T::MaxNoticeFrames::get() {
 				return (false, rejection_weight)
 			}
-			if commitment.initial.exit_circulation != T::ProgramExitCirculation::get() {
-				return (false, rejection_weight)
-			}
-
-			let Some(supply) = CirculationAtFrameStart::<T>::get() else {
-				return (false, rejection_weight)
-			};
-			if supply >= commitment.initial.exit_circulation {
+			if ProgramState::<T>::get() != ProgramStatus::Active {
 				return (false, rejection_weight)
 			}
 			if record.reserved_withdrawable_value_in_microgons > 0 {
@@ -787,53 +791,30 @@ pub mod pallet {
 		}
 
 		/// Fraction of ordinary rewards payable under the wallet's effective terms at this block.
-		/// Notice and exit-target strengths multiply with a 1% minimum. Frame-opening circulation
-		/// lifts active commitments linearly toward full rewards, regardless of enrollment time.
+		/// The 50% base rises linearly to 100% at 90 daily frames of effective notice.
 		pub fn reward_share(account: &T::AccountId) -> Permill {
-			if !Activated::<T>::get() {
+			if ProgramState::<T>::get() != ProgramStatus::Active {
 				return Permill::one()
 			}
 
 			let base_payout = Self::base_reward_share();
-			let Some(supply) = CirculationAtFrameStart::<T>::get() else { return base_payout };
-			let program_exit = T::ProgramExitCirculation::get();
-			if supply >= program_exit {
-				return Permill::one()
-			}
-
 			let owner = T::AccountSecurity::default_account(account);
-			let terms =
-				CommitmentsByDefaultAccount::<T>::get(owner).commitment.and_then(|record| {
-					Self::active_terms_at_frame(record, supply, T::CurrentFrame::get())
-				});
+			let terms = CommitmentsByDefaultAccount::<T>::get(owner)
+				.commitment
+				.and_then(|record| Self::active_terms_at_frame(record, T::CurrentFrame::get()));
 
 			let Some(terms) = terms else { return base_payout };
-
-			let max_notice = T::MaxNoticeFrames::get();
-			let notice = FixedU128::from_rational(
-				terms.notice_frames.min(max_notice).into(),
-				max_notice.into(),
-			);
-			let exit =
-				FixedU128::from_rational(terms.exit_circulation.min(program_exit), program_exit);
-			let base = FixedU128::from_rational(base_payout.deconstruct() as u128, 1_000_000);
-			let commitment = (notice * exit).max(base);
-
-			// The current frame's supply applies equally to existing and newly enrolled accounts.
-			let progress = FixedU128::from_rational(supply, program_exit);
-			let share = commitment + (FixedU128::from_u32(1) - commitment) * progress;
-			Permill::from_rational_with_rounding(
-				share.into_inner(),
-				FixedU128::DIV,
-				Rounding::NearestPrefUp,
-			)
-			.unwrap_or_else(|_| Permill::one())
+			let full_notice = Self::treasury_full_reward_notice_frames();
+			let notice = terms.notice_frames.min(full_notice);
+			let bonus = u64::from(Permill::one().deconstruct() - base_payout.deconstruct());
+			// The fixed 90-frame bound keeps this product within u64. Round half parts upward.
+			let bonus_parts = (bonus * notice + full_notice / 2) / full_notice;
+			Permill::from_parts(base_payout.deconstruct() + bonus_parts as u32)
 		}
 
-		/// Terms that still bind the account after applying notice and the frame's circulation.
+		/// Terms that still bind the account after applying its pending notice.
 		pub(super) fn active_terms_at_frame(
 			record: Commitment,
-			supply: Balance,
 			frame: FrameId,
 		) -> Option<CommitmentTerms> {
 			let remaining = record
@@ -850,8 +831,7 @@ pub mod pallet {
 				Change::Replace(_) => terms.notice_frames = remaining,
 			}
 
-			let exit = terms.exit_circulation.min(T::ProgramExitCirculation::get());
-			(supply < exit).then_some(terms)
+			Some(terms)
 		}
 
 		/// Credit new capital to the wallet's current group. Product payouts and returned
@@ -1091,8 +1071,6 @@ pub struct InvestmentHistoryImport<AccountId> {
 	TypeInfo,
 )]
 pub struct AccountCommitment<BlockNumber> {
-	/// True after the group's first commitment signup, including after its terms expire.
-	pub has_enrolled: bool,
 	/// Current rolling terms and any requested change.
 	pub commitment: Option<Commitment>,
 	/// Total investment value assigned to held withdrawable funds and pending transfers, in
@@ -1160,8 +1138,6 @@ impl<BlockNumber> AccountCommitment<BlockNumber> {
 pub struct CommitmentTerms {
 	/// Rolling number of mining frames required to release funds.
 	pub notice_frames: FrameId,
-	/// The account can exit while frame-opening ARGON issuance is at least this many microgons.
-	pub exit_circulation: Balance,
 }
 
 #[derive(
@@ -1179,12 +1155,13 @@ pub struct CommitmentTerms {
 pub enum Change {
 	/// Keep the current terms rolling.
 	Rolling,
-	/// Count down to a shorter rolling notice at the same circulation target.
+	/// Count down to a shorter rolling notice.
 	Shorten {
 		/// Minimum rolling notice once the countdown completes, in mining frames.
 		notice_frames: FrameId,
 	},
-	/// Serve the remaining notice before a closer target or complete opt-out takes effect.
+	/// Serve the remaining notice before replacement terms or complete opt-out take effect.
+	/// Replacement terms preserve pending changes created by previous runtime versions.
 	Replace(Option<CommitmentTerms>),
 }
 
@@ -1221,7 +1198,22 @@ impl<T: Config> AccountCommitmentsProvider<T::AccountId, T::RuntimeCall> for Pal
 	}
 
 	fn merge_account_records(default: &T::AccountId, accounts: &[T::AccountId]) -> DispatchResult {
-		Self::merge_account_records(default, accounts)
+		Self::merge_account_records(default, accounts, false)
+	}
+
+	fn merge_operational_account_records(
+		default: &T::AccountId,
+		accounts: &[T::AccountId],
+	) -> DispatchResult {
+		Self::merge_account_records(default, accounts, true)
+	}
+
+	fn ensure_wallet_is_empty(account: &T::AccountId) -> DispatchResult {
+		ensure!(T::Argon::total_balance(account) == 0, Error::<T>::WalletNotEmpty);
+		ensure!(T::Argonot::total_balance(account) == 0, Error::<T>::WalletNotEmpty);
+		let record = CommitmentsByDefaultAccount::<T>::get(account);
+		ensure!(record.available_investment_in_microgons() == 0, Error::<T>::WalletNotEmpty);
+		Self::ensure_wallets_can_leave(account, core::slice::from_ref(account))
 	}
 
 	fn ensure_wallets_can_leave(
@@ -1229,6 +1221,7 @@ impl<T: Config> AccountCommitmentsProvider<T::AccountId, T::RuntimeCall> for Pal
 		accounts: &[T::AccountId],
 	) -> DispatchResult {
 		if !accounts.is_empty() {
+			let program_ended = ProgramState::<T>::get() == ProgramStatus::Ended;
 			ensure!(
 				CommitmentsByDefaultAccount::<T>::get(default)
 					.reserved_withdrawable_value_in_microgons ==
@@ -1236,6 +1229,12 @@ impl<T: Config> AccountCommitmentsProvider<T::AccountId, T::RuntimeCall> for Pal
 				Error::<T>::WalletNotEmpty
 			);
 			for wallet in accounts {
+				if !program_ended {
+					ensure!(
+						T::OperationalAccounts::operational_account(wallet).is_none(),
+						Error::<T>::AccountAlreadyCommitted
+					);
+				}
 				// Only free ED dust may leave without withdrawal accounting.
 				ensure!(
 					T::Argon::total_balance(wallet) <= T::Argon::minimum_balance(),
@@ -1262,6 +1261,18 @@ impl<T: Config> AccountCommitmentsProvider<T::AccountId, T::RuntimeCall> for Pal
 		Ok(())
 	}
 
+	fn on_accounts_unlinked(default: &T::AccountId, accounts: &[T::AccountId]) -> DispatchResult {
+		Self::ensure_investment_history_complete(default)?;
+		for wallet in accounts {
+			// The group's existing investment stays with the group. Retain history coverage so
+			// a subsequent import cannot credit the same wallet's past capital a second time.
+			CommitmentsByDefaultAccount::<T>::mutate(wallet, |record| {
+				record.investment_history_backfilled_to_block = Some(Zero::zero());
+			});
+		}
+		Ok(())
+	}
+
 	fn on_referral_reward_paid(claimant: &T::AccountId, amount: Balance) -> DispatchResult {
 		if Self::active_commitment(claimant).is_none() {
 			return Ok(())
@@ -1280,7 +1291,13 @@ impl<T: Config> OnNewSlot<T::AccountId> for Pallet<T> {
 	type Key = BlockSealAuthorityId;
 
 	fn on_frame_start(_frame_id: FrameId) {
-		CirculationAtFrameStart::<T>::put(T::Argon::total_issuance());
+		if ProgramState::<T>::get() == ProgramStatus::Ended {
+			return
+		}
+		if T::Argon::total_issuance() >= T::ProgramExitCirculation::get() {
+			ProgramState::<T>::put(ProgramStatus::Ended);
+			Self::deposit_event(Event::ProgramEnded);
+		}
 	}
 
 	fn on_frame_start_weight(_frame_id: FrameId) -> Weight {
@@ -1293,6 +1310,8 @@ pub struct RegistrationWeights<T>(PhantomData<T>);
 impl<T: Config> OperationalRegistrationHookWeightInfo for RegistrationWeights<T> {
 	fn on_operational_registration() -> Weight {
 		T::WeightInfo::check_registration()
+			.saturating_add(OperatorWeights::<T>::operational_account().saturating_mul(3))
+			.saturating_add(T::DbWeight::get().reads_writes(6, 3))
 	}
 }
 
@@ -1303,41 +1322,73 @@ impl<T: Config> OperationalRegistrationHook<T::AccountId> for Pallet<T> {
 		default: &T::AccountId,
 		members: &[T::AccountId],
 	) -> DispatchResult {
-		Self::merge_account_records(default, members)
+		Self::merge_account_records(default, members, true)?;
+		if ProgramState::<T>::get() != ProgramStatus::Ended {
+			let frame = T::CurrentFrame::get();
+			let commitment = CommitmentsByDefaultAccount::<T>::mutate(default, |record| {
+				let commitment = Self::operator_commitment(record.commitment, frame);
+				record.commitment = Some(commitment);
+				commitment
+			});
+			Self::deposit_event(Event::CommitmentChanged {
+				default_account: default.clone(),
+				commitment: Some(commitment),
+			});
+		}
+		Ok(())
 	}
 }
 
 impl<T: Config> Pallet<T> {
 	/// Combine previously independent accounting records once when wallets join this group.
-	fn merge_account_records(default: &T::AccountId, members: &[T::AccountId]) -> DispatchResult {
+	fn merge_account_records(
+		default: &T::AccountId,
+		members: &[T::AccountId],
+		operator_registration: bool,
+	) -> DispatchResult {
 		for member in members {
 			Self::ensure_investment_history_complete(member)?;
 		}
 		Self::ensure_investment_history_complete(default)?;
 
-		let supply = CirculationAtFrameStart::<T>::get().unwrap_or_default();
+		let program_active = ProgramState::<T>::get() == ProgramStatus::Active;
 		let frame = T::CurrentFrame::get();
+		let rolling_notice = CommitmentsByDefaultAccount::<T>::get(default)
+			.commitment
+			.filter(|record| record.change == Change::Rolling)
+			.map(|record| record.initial.notice_frames);
 		let mut members_to_merge = Vec::new();
 		let mut reserved_value: Balance = 0;
 		let mut transfer_in_to_merge: Balance = 0;
 		let mut transfer_out_to_merge: Balance = 0;
 		let mut forfeited_to_merge: Balance = 0;
-		let mut member_has_enrolled = false;
 		for member in members {
 			if member == default || members_to_merge.contains(&member) {
 				continue
 			}
+			ensure!(
+				T::OperationalAccounts::operational_account(member).is_none(),
+				Error::<T>::AccountAlreadyCommitted
+			);
 
 			let record = CommitmentsByDefaultAccount::<T>::get(member);
-			if let Some(commitment) = record.commitment {
-				ensure!(
-					Self::active_terms_at_frame(commitment, supply, frame).is_none(),
-					Error::<T>::AccountAlreadyCommitted
-				);
-			} else if record == AccountCommitment::default() {
+			if record == AccountCommitment::default() {
 				continue
 			}
-			member_has_enrolled |= record.has_enrolled;
+			let terms_to_preserve = if program_active && !operator_registration {
+				record
+					.commitment
+					.and_then(|commitment| Self::active_terms_at_frame(commitment, frame))
+			} else {
+				None
+			};
+			if let Some(terms) = terms_to_preserve {
+				ensure!(
+					rolling_notice.is_some_and(|notice| notice >= terms.notice_frames),
+					Error::<T>::AccountAlreadyCommitted
+				);
+			}
+
 			reserved_value.ensure_add_assign(record.reserved_withdrawable_value_in_microgons)?;
 			transfer_in_to_merge.ensure_add_assign(record.transfer_in_value_in_microgons)?;
 			transfer_out_to_merge.ensure_add_assign(record.transfer_out_value_in_microgons)?;
@@ -1347,7 +1398,6 @@ impl<T: Config> Pallet<T> {
 
 		if members.iter().any(|member| member != default) {
 			CommitmentsByDefaultAccount::<T>::try_mutate(default, |record| -> DispatchResult {
-				record.has_enrolled |= member_has_enrolled;
 				record
 					.reserved_withdrawable_value_in_microgons
 					.ensure_add_assign(reserved_value)?;
@@ -1369,6 +1419,17 @@ impl<T: Config> Pallet<T> {
 		}
 
 		Ok(())
+	}
+
+	/// Retain an existing full rolling term, or replace optional terms with the operator minimum.
+	pub(crate) fn operator_commitment(existing: Option<Commitment>, frame: FrameId) -> Commitment {
+		let initial = CommitmentTerms { notice_frames: T::MaxNoticeFrames::get() };
+		match existing {
+			Some(commitment)
+				if commitment.initial == initial && commitment.change == Change::Rolling =>
+				commitment,
+			_ => Commitment { initial, changed_at_frame: frame, change: Change::Rolling },
+		}
 	}
 }
 
