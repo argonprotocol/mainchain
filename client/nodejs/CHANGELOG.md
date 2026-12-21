@@ -1,5 +1,18 @@
 # Changelog
 
+## [v1.8.3](https://github.com/argonprotocol/mainchain/compare/v1.8.2...v1.8.3) (2026-12-21)
+
+### Features
+
+* **runtime:** simplify commitments and operator signup
+([33c2c29](https://github.com/argonprotocol/mainchain/commit/33c2c293b897330ac13dfd1b6302a3624944b68f))
+
+### Fixes
+
+* **commitments:** reduce signup transaction fees (#742)
+([d57026f](https://github.com/argonprotocol/mainchain/commit/d57026fdb218c65457c16ca4e4ef3eb9a89f41ac)),
+closes [#742](https://github.com/argonprotocol/mainchain/issues/742)
+
 ## [v1.8.2](https://github.com/argonprotocol/mainchain/compare/v1.8.1...v1.8.2) (2026-12-16)
 
 ## [v1.8.1](https://github.com/argonprotocol/mainchain/compare/v1.8.0...v1.8.1) (2026-12-10)
