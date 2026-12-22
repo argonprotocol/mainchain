@@ -2892,8 +2892,8 @@ fn liquid_lifecycle_preserves_vault_accounting_and_reports_position_changes() {
 		let original = LocksById::<Test>::get(1).unwrap().cosigner_guarantee.guaranteed_microgons;
 		assert_eq!(original, 10_000 * MICROGONS_PER_ARGON);
 
-		// Each Liquid buys its guarantee; the remaining Bitcoin keeps the Lock guarantee.
-		for (id, price) in [(0, 100_000), (1, 120_000)] {
+		// The first Liquid reuses the Lock's 10,000 and rents 15,000. The second rents 30,000.
+		for (id, price, locked_argons) in [(0, 100_000, 25_000), (1, 120_000, 55_000)] {
 			let rate = price * MICROGONS_PER_ARGON;
 			CurrentTick::set(CurrentTick::get() + 1);
 			BitcoinPriceInUsd::set(Some(FixedU128::from_u32(price as u32)));
@@ -2911,11 +2911,15 @@ fn liquid_lifecycle_preserves_vault_accounting_and_reports_position_changes() {
 			));
 			assert_eq!(
 				LocksById::<Test>::get(1).unwrap().cosigner_guarantee.guaranteed_microgons,
-				original
+				0
+			);
+			assert_eq!(
+				VaultsById::<Test>::get(1).unwrap().securitization_locked,
+				locked_argons * MICROGONS_PER_ARGON
 			);
 		}
 
-		// Ratchet the first Liquid: 10,000 on the Lock plus 35,000 and 30,000 on the Liquids.
+		// Ratchet the first Liquid to 35,000. The second still holds 30,000.
 		let rate = 140_000 * MICROGONS_PER_ARGON;
 		CurrentTick::set(CurrentTick::get() + 1);
 		BitcoinPriceInUsd::set(Some(FixedU128::from_u32(140_000)));
@@ -2925,7 +2929,7 @@ fn liquid_lifecycle_preserves_vault_accounting_and_reports_position_changes() {
 		assert_ok!(BitcoinFissions::ratchet(RuntimeOrigin::signed(2), 0, rate, None));
 		let lock = LocksById::<Test>::get(1).unwrap();
 		let paid = lock.total_securitization(1).allocated_securitization;
-		assert_eq!(paid, 75_000 * MICROGONS_PER_ARGON);
+		assert_eq!(paid, 65_000 * MICROGONS_PER_ARGON);
 		let vault = VaultsById::<Test>::get(1).unwrap();
 		assert_eq!(
 			(vault.securitization_locked, vault.securitization_pending_activation),
@@ -2973,7 +2977,7 @@ fn liquid_lifecycle_preserves_vault_accounting_and_reports_position_changes() {
 		assert_eq!(remaining.cosigner_guarantee.guaranteed_microgons, 15_000 * MICROGONS_PER_ARGON);
 		let lock = LocksById::<Test>::get(1).unwrap();
 		assert_eq!(lock.fissioned_satoshis, 3 * slice);
-		assert_eq!(lock.cosigner_guarantee.guaranteed_microgons, 25_000 * MICROGONS_PER_ARGON);
+		assert_eq!(lock.cosigner_guarantee.guaranteed_microgons, 15_000 * MICROGONS_PER_ARGON);
 		assert_eq!(lock.total_securitization(1).allocated_securitization, paid);
 		let vault = VaultsById::<Test>::get(1).unwrap();
 		assert_eq!(

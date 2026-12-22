@@ -3288,16 +3288,15 @@ impl<T: Config> BitcoinFissionLockProvider<T::AccountId, T::Balance> for Pallet<
 			BitcoinFissionLockError::InsufficientFundedSatoshis
 		);
 
-		let remaining_satoshis = available_satoshis.saturating_sub(satoshis);
 		let liquidity_promised =
 			Self::calculate_liquidity_promised(satoshis, microgons_at_target_per_btc)?;
 
 		let securitization_before_fission = lock.lock_held_securitization();
 		let funding_before_fission = lock.funding_and_securitization();
 
-		// Transfer only coverage that the Bitcoin remaining on the Lock does not need.
-		let transferred_satoshis =
-			funding_before_fission.securitized_satoshis.saturating_sub(remaining_satoshis);
+		// Assign paid coverage to the Fission before purchasing more, even if unguaranteed
+		// Bitcoin remains on the Lock.
+		let transferred_satoshis = satoshis.min(funding_before_fission.securitized_satoshis);
 		let transferred_microgons =
 			lock.cosigner_guarantee.securitization_for_satoshis(transferred_satoshis);
 		let mut fission_guarantee = lock
