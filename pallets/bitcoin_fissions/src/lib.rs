@@ -38,6 +38,8 @@ enum RepaymentReservationTiming {
 	Upgrade,
 }
 
+type FissionPortion<Balance> = (Balance, CosignerGuarantee<Balance>);
+
 #[frame_support::pallet]
 pub mod pallet {
 	use super::*;
@@ -1324,7 +1326,7 @@ impl<T: Config> Pallet<T> {
 		fission: &mut Fission<T>,
 		satoshis: Satoshis,
 		rounding: Rounding,
-	) -> Result<(T::Balance, CosignerGuarantee<T::Balance>), Error<T>> {
+	) -> Result<FissionPortion<T::Balance>, Error<T>> {
 		let previous_liquidity = fission.liquidity_promised;
 		let liquidity_repaid: T::Balance = multiply_by_rational_with_rounding(
 			previous_liquidity.into(),
