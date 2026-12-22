@@ -29,7 +29,6 @@ mod evm;
 mod gateway_activity;
 mod gateway_activity_proof;
 pub use gateway_activity_proof::{GatewayActivityLogs, MAX_GATEWAY_ACTIVITY_LOG_DATA_BYTES};
-pub mod migrations;
 mod minting_authority;
 mod transfer_out;
 

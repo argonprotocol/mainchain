@@ -1,7 +1,9 @@
 //! Responses owned by Fissions while the Locks pallet measures its own work.
 
 use super::*;
-use argon_primitives::{vault::BitcoinSecuritizationBasis, BitcoinFissionsProvider};
+use argon_primitives::{
+	bitcoin::FissionId, vault::BitcoinSecuritizationBasis, BitcoinFissionsProvider,
+};
 use codec::{HasCompact, MaxEncodedLen};
 use frame_benchmarking::benchmarking::add_to_whitelist;
 use frame_support::{storage::unhashed, traits::Get};
@@ -43,9 +45,15 @@ where
 	fn get_lock_fission_guarantees(
 		_: &AccountId,
 		lock_id: BitcoinLockId,
-	) -> Vec<(BitcoinSecuritizationBasis<Balance>, CosignerGuarantee<Balance>)> {
+	) -> Vec<(BitcoinSecuritizationBasis<Balance>, CosignerGuarantee<Balance>, FissionId)> {
 		let mut state: LockFissionGuarantees<Balance> = unhashed::get_or_default(GUARANTEES_KEY);
-		state.remove(&lock_id).unwrap_or_default()
+		state
+			.remove(&lock_id)
+			.unwrap_or_default()
+			.into_iter()
+			.enumerate()
+			.map(|(id, (basis, guarantee))| (basis, guarantee, id as FissionId))
+			.collect()
 	}
 	fn redeem_lock_satoshis(
 		_: &AccountId,
@@ -60,20 +68,14 @@ where
 		Ok(())
 	}
 	fn move_to_lock(
-		account: &AccountId,
+		_: &AccountId,
 		predecessor: BitcoinLockId,
 		successor: BitcoinLockId,
 	) -> DispatchResult {
-		let guarantees =
-			<Self as BitcoinFissionsProvider<AccountId, Balance>>::get_lock_fission_guarantees(
-				account,
-				predecessor,
-			);
-		set_benchmark_lock_fission_guarantees(
-			predecessor,
-			&[] as &[(BitcoinSecuritizationBasis<Balance>, CosignerGuarantee<Balance>)],
-		);
-		set_benchmark_lock_fission_guarantees(successor, &guarantees);
+		let mut state: LockFissionGuarantees<Balance> = unhashed::get_or_default(GUARANTEES_KEY);
+		let guarantees = state.remove(&predecessor).unwrap_or_default();
+		state.insert(successor, guarantees);
+		unhashed::put(GUARANTEES_KEY, &state);
 		Ok(())
 	}
 }

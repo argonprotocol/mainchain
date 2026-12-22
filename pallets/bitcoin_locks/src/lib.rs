@@ -4,7 +4,10 @@
 extern crate alloc;
 extern crate core;
 
-use alloc::{collections::BTreeSet, vec::Vec};
+use alloc::{
+	collections::{BTreeMap, BTreeSet},
+	vec::Vec,
+};
 use codec::Encode;
 use frame_support::require_transactional;
 use pallet_prelude::*;
@@ -489,7 +492,7 @@ pub mod pallet {
 			let fissions =
 				T::FissionsProvider::get_lock_fission_guarantees(&self.owner_account, lock_id);
 			let mut position = self.lock_held_securitization();
-			for (_, guarantee) in fissions {
+			for (_, guarantee, _) in fissions {
 				position
 					.activated_securitization
 					.saturating_accrue(guarantee.guaranteed_microgons);
@@ -1949,7 +1952,7 @@ pub mod pallet {
 				let mut guarantees =
 					T::FissionsProvider::get_lock_fission_guarantees(&lock.owner_account, lock_id)
 						.into_iter()
-						.map(|(_, guarantee)| guarantee)
+						.map(|(_, guarantee, _)| guarantee)
 						.collect::<Vec<_>>();
 				guarantees.push(lock.cosigner_guarantee.clone());
 				T::VaultProvider::extend_securitization_hold(
@@ -2829,20 +2832,30 @@ pub mod pallet {
 
 			let fissions =
 				T::FissionsProvider::get_lock_fission_guarantees(&lock.owner_account, lock_id);
+			// A reservation changes ownership of the allocation, not its redemption price.
+			// Quote still-active portions at a shared original cap before applying rounding.
+			let mut satoshis_by_original_basis = BTreeMap::<_, Satoshis>::new();
 			let mut fissioned_satoshis = 0u64;
-			let mut redemption = T::Balance::zero();
-			for (basis, _) in &fissions {
+			for (basis, _, original_fission_id) in &fissions {
 				fissioned_satoshis.saturating_accrue(basis.satoshis);
-				let amount = Self::calculate_redemption_amount_from_satoshis(
-					&basis.satoshis,
-					Some(basis.btc_value_in_microgons()),
-				)?;
-				redemption.saturating_accrue(amount);
+				satoshis_by_original_basis
+					.entry((*original_fission_id, basis.microgons_at_target_per_btc))
+					.or_default()
+					.saturating_accrue(basis.satoshis);
 			}
 			ensure!(
 				fissioned_satoshis == lock.fissioned_satoshis,
 				Error::<T>::FissionStateMismatch
 			);
+
+			let mut redemption = T::Balance::zero();
+			for ((_, microgons_at_target_per_btc), satoshis) in satoshis_by_original_basis {
+				let cap =
+					BitcoinSecuritizationBasis { satoshis, microgons_at_target_per_btc, tick: 0 }
+						.btc_value_in_microgons();
+				let amount = Self::calculate_redemption_amount_from_satoshis(&satoshis, Some(cap))?;
+				redemption.saturating_accrue(amount);
+			}
 
 			// Retire the whole Lock allocation, including any unused funding reservation.
 			let mut guarantees = vec![(
@@ -2850,7 +2863,7 @@ pub mod pallet {
 				lock.funded_satoshis.saturating_sub(lock.fissioned_satoshis),
 			)];
 			guarantees
-				.extend(fissions.iter().map(|(basis, guarantee)| (guarantee, basis.satoshis)));
+				.extend(fissions.iter().map(|(basis, guarantee, _)| (guarantee, basis.satoshis)));
 
 			// Settle once so splitting guarantees cannot change which release holds survive.
 			let burned = T::VaultProvider::burn(

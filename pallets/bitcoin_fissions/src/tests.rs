@@ -107,6 +107,274 @@ fn recovery_refunds_do_not_expand_the_bitcoin_repayment_and_only_actual_burn_is_
 }
 
 #[test]
+fn reserved_bitcoin_cannot_be_changed_or_redeemed_with_the_remainder() {
+	new_test_ext().execute_with(|| {
+		let rate = 100 * u128::from(SATOSHIS_PER_BITCOIN);
+		MockLocks::insert(1, MockLock { microgons_at_target_per_btc: rate * 2, ..lock(1, 100) });
+		assert_ok!(BitcoinFissions::create(RuntimeOrigin::signed(1), 0, 77, 1, 100, rate, None));
+
+		let btc_price = FixedU128::saturating_from_integer(rate);
+		let purchase_r = FixedU128::from_rational(1, 2);
+		let purchase_prices = LiquidRepayPrices::new(btc_price, purchase_r, purchase_r).unwrap();
+		assert!(with_storage_layer(|| {
+			BitcoinFissions::reserve_liquid_repayment(&1, 77, 1, 1_350, purchase_prices)
+		})
+		.unwrap());
+		assert_eq!(FissionByOwnerAndId::<Test>::get(1, 0).unwrap().satoshis, 90);
+		assert_eq!(FissionByOwnerAndId::<Test>::get(1, 1).unwrap().satoshis, 10);
+		assert_eq!(MockLocks::get(1).unwrap().fissioned_satoshis, 100);
+		assert_eq!(MockMintRequests::get().len(), 1);
+
+		PendingLiquidRepayment::set(Some((1, 77)));
+		MockLastRatchetTick::set(2);
+		assert_ok!(BitcoinFissions::ratchet(RuntimeOrigin::signed(1), 0, rate * 2, None));
+		assert_noop!(
+			BitcoinFissions::ratchet(RuntimeOrigin::signed(1), 1, rate * 2, None),
+			Error::<Test>::LiquidRepaymentPending
+		);
+		assert_noop!(
+			BitcoinFissions::close(RuntimeOrigin::signed(1), 1),
+			Error::<Test>::LiquidRepaymentPending
+		);
+		assert_ok!(BitcoinFissions::close(RuntimeOrigin::signed(1), 0));
+		assert_eq!(MockLocks::get(1).unwrap().fissioned_satoshis, 10);
+		assert_noop!(
+			with_storage_layer(|| BitcoinFissions::redeem_lock_satoshis(&1, 1, 1, rate, 100)),
+			Error::<Test>::RepaymentExceedsFission
+		);
+
+		let recovered = LiquidRepayPrices::new(btc_price, purchase_r, FixedU128::one()).unwrap();
+		assert_noop!(
+			with_storage_layer(|| {
+				BitcoinFissions::settle_liquid_repayment(&1, 77, 1, 1_350, recovered, |_| {
+					Err(DispatchError::Other("burn settlement failed"))
+				})
+			}),
+			DispatchError::Other("burn settlement failed")
+		);
+		assert_eq!(MockLocks::get(1).unwrap().fissioned_satoshis, 10);
+		let burned = with_storage_layer(|| {
+			BitcoinFissions::settle_liquid_repayment(&1, 77, 1, 1_350, recovered, |amount| {
+				Balances::burn_from(
+					&1,
+					amount,
+					Preservation::Expendable,
+					Precision::Exact,
+					Fortitude::Force,
+				)
+				.map(|_| ())
+			})
+		})
+		.unwrap();
+		assert_eq!(burned, 1_000);
+		assert_eq!(MockLocks::get(1).unwrap().fissioned_satoshis, 0);
+		assert_eq!(MockTreasuryPositionProvider::fission_liquidity(1), 0);
+	});
+}
+
+#[test]
+fn a_purchase_cannot_reserve_a_split_at_capacity_or_ahead_of_an_older_buy() {
+	new_test_ext().execute_with(|| {
+		let rate = 100 * u128::from(SATOSHIS_PER_BITCOIN);
+		MockLocks::insert(1, lock(1, 100));
+		assert_ok!(BitcoinFissions::create(RuntimeOrigin::signed(1), 0, 77, 1, 50, rate, None));
+		let prices = LiquidRepayPrices::new(
+			FixedU128::saturating_from_integer(rate),
+			FixedU128::one(),
+			FixedU128::one(),
+		)
+		.unwrap();
+		PendingLiquidRepayment::set(Some((1, 77)));
+		assert!(!with_storage_layer(|| {
+			BitcoinFissions::reserve_liquid_repayment(&1, 77, 1, 1_000, prices)
+		})
+		.unwrap());
+		assert_eq!(FissionByOwnerAndId::<Test>::get(1, 0).unwrap().satoshis, 50);
+
+		PendingLiquidRepayment::set(None);
+		assert_ok!(BitcoinFissions::create(RuntimeOrigin::signed(1), 1, 77, 1, 50, rate, None));
+		assert!(!with_storage_layer(|| {
+			BitcoinFissions::reserve_liquid_repayment(&1, 77, 2, 1_000, prices)
+		})
+		.unwrap());
+		assert_eq!(FissionByOwnerAndId::<Test>::get(1, 0).unwrap().satoshis, 50);
+		assert_ok!(BitcoinFissions::close(RuntimeOrigin::signed(1), 0));
+	});
+}
+
+#[test]
+fn exact_budget_reserves_only_the_funded_fission_and_keeps_its_purchase_identity() {
+	new_test_ext().execute_with(|| {
+		let rate = u128::from(SATOSHIS_PER_BITCOIN) / 4;
+		MockLocks::insert(1, lock(1, 100));
+		assert_ok!(BitcoinFissions::create(RuntimeOrigin::signed(1), 0, 77, 1, 4, rate, None));
+		assert_ok!(BitcoinFissions::create(RuntimeOrigin::signed(1), 1, 77, 1, 8, rate, None));
+		let prices = LiquidRepayPrices::new(
+			FixedU128::saturating_from_integer(rate),
+			FixedU128::one(),
+			FixedU128::one(),
+		)
+		.unwrap();
+		assert!(!with_storage_layer(|| {
+			BitcoinFissions::reserve_liquid_repayment(&1, 77, 1, 0, prices)
+		})
+		.unwrap());
+		assert!(with_storage_layer(|| {
+			BitcoinFissions::reserve_liquid_repayment(&1, 77, 1, 1, prices)
+		})
+		.unwrap());
+		assert!(!with_storage_layer(|| {
+			BitcoinFissions::reserve_liquid_repayment(&1, 77, 1, 2, prices)
+		})
+		.unwrap());
+
+		assert_ok!(BitcoinFissions::close(RuntimeOrigin::signed(1), 1));
+		assert_eq!(
+			with_storage_layer(|| BitcoinFissions::settle_liquid_repayment(
+				&1,
+				77,
+				1,
+				1,
+				prices,
+				|_| Ok(())
+			)),
+			Ok(1)
+		);
+		assert_eq!(MockLocks::get(1).unwrap().fissioned_satoshis, 0);
+	});
+}
+
+#[test]
+fn a_reserved_lock_does_not_shorten_the_repayment_window_for_the_other_locks() {
+	new_test_ext().execute_with(|| {
+		let rate = u128::from(SATOSHIS_PER_BITCOIN);
+		MockLocks::insert(1, lock(1, 100));
+		MockLocks::insert(2, lock(1, 100));
+		assert_ok!(BitcoinFissions::create(RuntimeOrigin::signed(1), 0, 77, 1, 10, rate, None));
+		assert_ok!(BitcoinFissions::create(RuntimeOrigin::signed(1), 1, 77, 2, 10, rate, None));
+		let prices = LiquidRepayPrices::new(
+			FixedU128::saturating_from_integer(rate),
+			FixedU128::one(),
+			FixedU128::one(),
+		)
+		.unwrap();
+		assert!(with_storage_layer(|| {
+			BitcoinFissions::reserve_liquid_repayment(&1, 77, 1, 10, prices)
+		})
+		.unwrap());
+
+		RepaymentWindowUnavailableForLock::set(Some(1));
+		assert!(BitcoinFissions::is_liquid_repayment_valid(&1, 77, 2, 1));
+		assert!(with_storage_layer(|| {
+			BitcoinFissions::reserve_liquid_repayment(&1, 77, 2, 10, prices)
+		})
+		.unwrap());
+		assert!(!BitcoinFissions::is_liquid_repayment_valid(&1, 77, 2, 1));
+	});
+}
+
+#[test]
+fn legacy_and_reserved_paydowns_round_fractional_guarantees_differently() {
+	let rate = u128::from(SATOSHIS_PER_BITCOIN);
+	let prices = LiquidRepayPrices::new(
+		FixedU128::saturating_from_integer(rate),
+		FixedU128::one(),
+		FixedU128::one(),
+	)
+	.unwrap();
+
+	for legacy in [false, true] {
+		new_test_ext().execute_with(|| {
+			MockLocks::insert(1, lock(1, 100));
+			assert_ok!(BitcoinFissions::create(RuntimeOrigin::signed(1), 0, 77, 1, 3, rate, None));
+			FissionByOwnerAndId::<Test>::mutate(1, 0, |fission| {
+				// A guarantee reused from a Lock can have lower capacity than the Fission.
+				fission.as_mut().unwrap().cosigner_guarantee.basis.satoshis = 2;
+			});
+
+			if legacy {
+				PendingLiquidRepayment::set(Some((1, 77)));
+				assert_eq!(
+					with_storage_layer(|| BitcoinFissions::reserve_existing_liquid_repayment(
+						&1, 77, 1, 1, prices
+					)),
+					Ok(false)
+				);
+				assert_eq!(NextFissionIdByOwner::<Test>::get(1), 1);
+				assert_eq!(
+					with_storage_layer(|| BitcoinFissions::settle_liquid_repayment(
+						&1,
+						77,
+						1,
+						1,
+						prices,
+						|_| Ok(())
+					)),
+					Ok(1)
+				);
+				let remainder = FissionByOwnerAndId::<Test>::get(1, 0).unwrap();
+				assert_eq!(remainder.satoshis, 2);
+				assert_eq!(remainder.cosigner_guarantee.basis.satoshis, 2);
+			} else {
+				let original = FissionByOwnerAndId::<Test>::get(1, 0).unwrap().cosigner_guarantee;
+				assert_eq!(
+					with_storage_layer(|| BitcoinFissions::reserve_liquid_repayment(
+						&1, 77, 1, 1, prices
+					)),
+					Ok(true)
+				);
+				assert_ok!(BitcoinFissions::close(RuntimeOrigin::signed(1), 0));
+				let reserved = FissionByOwnerAndId::<Test>::get(1, 1).unwrap().cosigner_guarantee;
+				assert_eq!(reserved.basis.satoshis, 1);
+				assert_eq!(
+					reserved.guaranteed_microgons,
+					original.guaranteed_microgons.div_ceil(2)
+				);
+			}
+		});
+	}
+}
+
+#[test]
+fn reservation_selects_the_last_affordable_satoshi_across_quote_rounding() {
+	let rate = u128::from(SATOSHIS_PER_BITCOIN) / 4;
+	for r in [50, 89, 90, 95, 98, 100] {
+		for budget in 1..=6 {
+			new_test_ext().execute_with(|| {
+				MockLocks::insert(1, lock(1, 100));
+				assert_ok!(BitcoinFissions::create(
+					RuntimeOrigin::signed(1),
+					0,
+					77,
+					1,
+					20,
+					rate,
+					None
+				));
+				let prices = LiquidRepayPrices::new(
+					FixedU128::saturating_from_integer(rate),
+					FixedU128::from_rational(r, 100),
+					FixedU128::one(),
+				)
+				.unwrap();
+				let affordable = (1..=20)
+					.filter(|&sats| prices.quote(sats, rate).unwrap().0 <= budget)
+					.last()
+					.unwrap();
+
+				assert!(with_storage_layer(|| {
+					BitcoinFissions::reserve_liquid_repayment(&1, 77, 1, budget, prices)
+				})
+				.unwrap());
+				let reserved_id = if affordable == 20 { 0 } else { 1 };
+				let reserved = FissionByOwnerAndId::<Test>::get(1, reserved_id).unwrap();
+				assert_eq!(reserved.satoshis, affordable, "R={r}/100, budget={budget}");
+			});
+		}
+	}
+}
+
+#[test]
 fn r_value_tracks_each_frames_cheapest_quote_and_rejects_invalid_observations() {
 	new_test_ext().execute_with(|| {
 		FissionFrame::set(1);
@@ -594,6 +862,74 @@ fn terminal_settlement_uses_each_active_fission_basis() {
 		assert_eq!(bases[0].0.satoshis, 40);
 		assert_eq!(bases[0].0.microgons_at_target_per_btc, 90);
 	});
+}
+
+#[test]
+fn terminal_lock_cleanup_redirects_only_legacy_paydowns() {
+	let rate = 100 * u128::from(SATOSHIS_PER_BITCOIN);
+	let prices = LiquidRepayPrices::new(
+		FixedU128::saturating_from_integer(rate),
+		FixedU128::one(),
+		FixedU128::one(),
+	)
+	.unwrap();
+
+	for legacy in [false, true] {
+		new_test_ext().execute_with(|| {
+			MockLocks::insert(1, lock(1, 100));
+			MockLocks::insert(2, lock(1, 100));
+			assert_ok!(BitcoinFissions::create(RuntimeOrigin::signed(1), 0, 77, 1, 10, rate, None));
+			assert_ok!(BitcoinFissions::create(RuntimeOrigin::signed(1), 1, 77, 2, 10, rate, None));
+
+			let budget = if legacy { 500 } else { 1_000 };
+			if legacy {
+				PendingLiquidRepayment::set(Some((1, 77)));
+				assert_eq!(
+					with_storage_layer(|| BitcoinFissions::reserve_existing_liquid_repayment(
+						&1, 77, 1, budget, prices
+					)),
+					Ok(false)
+				);
+			} else {
+				assert_eq!(
+					with_storage_layer(|| BitcoinFissions::reserve_liquid_repayment(
+						&1, 77, 1, budget, prices
+					)),
+					Ok(true)
+				);
+			}
+			let lock_burn = 1_000;
+			assert_ok!(with_storage_layer(|| BitcoinFissions::close_for_lock(&1, 1, lock_burn)));
+
+			let mut purchase_burn = 0;
+			let expected_burn = if legacy { budget } else { 0 };
+			assert_eq!(
+				with_storage_layer(|| BitcoinFissions::settle_liquid_repayment(
+					&1,
+					77,
+					1,
+					budget,
+					prices,
+					|amount| {
+						assert!(legacy, "a terminated reservation must not call the burn callback");
+						purchase_burn += amount;
+						Ok(())
+					}
+				)),
+				Ok(expected_burn)
+			);
+			assert_eq!(purchase_burn, expected_burn);
+			assert_eq!(MockFissionRedemptionBurns::get(), lock_burn + expected_burn);
+			let second_fission =
+				FissionByOwnerAndId::<Test>::get(1, 1).map(|fission| fission.satoshis);
+			let expected_remaining = if legacy { 5 } else { 10 };
+			assert_eq!(second_fission, Some(expected_remaining));
+			assert_eq!(
+				MockTreasuryPositionProvider::fission_liquidity(1),
+				u128::from(expected_remaining) * rate
+			);
+		});
+	}
 }
 
 #[test]

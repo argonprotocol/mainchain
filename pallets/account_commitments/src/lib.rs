@@ -25,7 +25,6 @@ use polkadot_sdk::{
 	sp_runtime::{traits::StaticLookup, ArithmeticError},
 };
 
-pub mod migrations;
 pub mod tx_extension;
 mod withdrawals;
 pub use withdrawals::{PendingWithdrawal, WithdrawalTransferId};

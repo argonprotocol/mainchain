@@ -2,8 +2,6 @@
 
 extern crate alloc;
 
-pub mod migrations;
-
 use alloc::{boxed::Box, vec, vec::Vec};
 use argon_primitives::{
 	account_security::{composite::KeySignature, ApprovalSignature},

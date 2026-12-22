@@ -147,7 +147,7 @@ macro_rules! inject_runtime_vars {
 			// `spec_name`,   `spec_version`, and `authoring_version` are the same between Wasm and
 			// native. This value is set to 100 to notify Polkadot-JS App (https://polkadot.js.org/apps) to use
 			//   the compatible custom types.
-			spec_version: 166,
+			spec_version: 167,
 			impl_version: 10,
 			apis: RUNTIME_API_VERSIONS,
 			transaction_version: 8,
@@ -253,19 +253,7 @@ macro_rules! inject_runtime_vars {
 			}
 		}
 
-		parameter_types! {
-			/// Registered vault wallets, including operators with no existing commitment record.
-			pub RegisteredOperatorVaults: Vec<AccountId> =
-				pallet_operational_accounts::OperationalAccounts::<Runtime>::iter_values()
-					.map(|operator| operator.vault_account)
-					.collect();
-		}
-
-		/// Enroll operator groups and refund their unsigned outbound requests.
-		type Migrations =
-			(pallet_account_security::migrations::MigrateToV2<Runtime>,
-			 pallet_account_commitments::migrations::MigrateToV2<Runtime, RegisteredOperatorVaults>,
-			 pallet_crosschain_transfer::migrations::MigrateToV6<Runtime, RegisteredOperatorVaults, AccountSecurity>);
+		type Migrations = pallet_stabilizer_buys::migrations::ReservePendingLiquidRepayments<Runtime>;
 
 		/// Unchecked extrinsic type as expected by this runtime.
 		pub type UncheckedExtrinsic =
