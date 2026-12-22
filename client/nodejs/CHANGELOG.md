@@ -1,5 +1,12 @@
 # Changelog
 
+## [v1.8.4](https://github.com/argonprotocol/mainchain/compare/v1.8.3...v1.8.4) (2026-12-21)
+
+### Fixes
+
+* Updated runtime metadata for spec 166, which includes the Liquid relock fix.
+  ([#746](https://github.com/argonprotocol/mainchain/pull/746))
+
 ## [v1.8.3](https://github.com/argonprotocol/mainchain/compare/v1.8.2...v1.8.3) (2026-12-21)
 
 ### Features

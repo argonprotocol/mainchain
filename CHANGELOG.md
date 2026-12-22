@@ -1,5 +1,14 @@
 # Changelog
 
+## [v1.8.4](https://github.com/argonprotocol/mainchain/compare/v1.8.3...v1.8.4) (2026-12-21)
+
+### Fixes
+
+* **Liquid relock:** Recreating a repaid Liquid from the same Bitcoin Lock now reuses its paid
+  guarantee, even when the vault has no spare collateral. It rents additional coverage only
+  for the shortfall. This fix is included in runtime spec 166.
+  ([#746](https://github.com/argonprotocol/mainchain/pull/746))
+
 ## [v1.8.3](https://github.com/argonprotocol/mainchain/compare/v1.8.2...v1.8.3) (2026-12-21)
 
 ### Features
