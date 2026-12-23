@@ -99,6 +99,7 @@ impl<T: Config, Base: WeightInfo> WeightInfo for WithProviderWeights<T, Base> {
 	fn record_purchase() -> Weight {
 		Base::record_purchase()
 			.saturating_add(FissionsWeights::<T>::has_repayment_window())
+			.saturating_add(FissionsWeights::<T>::reserve_liquid_repayment())
 			.saturating_add(FrameWeights::<T>::get_current_frame_id())
 			.saturating_add(FrameWeights::<T>::get_current_frame_id())
 			.saturating_add(ClockWeights::<T>::current_tick())
@@ -106,6 +107,7 @@ impl<T: Config, Base: WeightInfo> WeightInfo for WithProviderWeights<T, Base> {
 	fn record_purchase_first_hold() -> Weight {
 		Base::record_purchase_first_hold()
 			.saturating_add(FissionsWeights::<T>::has_repayment_window())
+			.saturating_add(FissionsWeights::<T>::reserve_liquid_repayment())
 			.saturating_add(FrameWeights::<T>::get_current_frame_id())
 			.saturating_add(FrameWeights::<T>::get_current_frame_id())
 			.saturating_add(ClockWeights::<T>::current_tick())

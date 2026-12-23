@@ -635,6 +635,16 @@ where
 		true
 	}
 
+	fn reserve_liquid_repayment(
+		_: &AccountId,
+		_: LiquidId,
+		_: u64,
+		_: Balance,
+		_: LiquidRepayPrices,
+	) -> Result<bool, DispatchError> {
+		Ok(true)
+	}
+
 	fn next_r_value_high_water(from_frame: FrameId) -> Option<(FrameId, RValueHighWaterMark)> {
 		if from_frame > 0 {
 			return None;

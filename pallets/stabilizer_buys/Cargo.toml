@@ -12,6 +12,7 @@ publish = false
 
 [dependencies]
 codec = { workspace = true }
+log = { workspace = true }
 scale-info = { workspace = true }
 polkadot-sdk = { workspace = true, features = ["frame-support", "frame-system", "sp-runtime", "sp-core"] }
 pallet-prelude = { workspace = true }
@@ -29,6 +30,7 @@ default = [ "std" ]
 std = [
 	"argon-primitives/std",
 	"codec/std",
+	"log/std",
 	"pallet-prelude/std",
 	"polkadot-sdk/std",
 	"scale-info/std",

@@ -40,6 +40,7 @@ pub use uniswap_purchase::PurchasePool;
 pub use weights::WeightInfo;
 #[cfg(feature = "runtime-benchmarks")]
 mod benchmarking;
+pub mod migrations;
 #[cfg(test)]
 mod mock;
 mod price_history;
@@ -52,7 +53,7 @@ pub mod weights;
 #[frame_support::pallet]
 pub mod pallet {
 	use super::*;
-	const STORAGE_VERSION: StorageVersion = StorageVersion::new(2);
+	const STORAGE_VERSION: StorageVersion = StorageVersion::new(3);
 
 	#[pallet::pallet]
 	#[pallet::storage_version(STORAGE_VERSION)]
@@ -150,9 +151,9 @@ pub mod pallet {
 		LiquidRepay,
 	>;
 
-	/// Unsettled purchase count for an owner's Liquid. Removed after its final settlement;
-	/// lets Fissions block direct close without scanning purchases. Counts use the gateway's
-	/// u64 nonce range so every authenticated purchase can be represented.
+	/// Unsettled purchase count for an owner's Liquid, removed after its final settlement.
+	/// Fissions uses this count with its reservation index to detect older, unallocated buys.
+	/// Counts use the gateway's u64 nonce range.
 	#[pallet::storage]
 	pub type PendingLiquidRepayCountByAccountAndLiquid<T: Config> = StorageDoubleMap<
 		_,
@@ -359,15 +360,16 @@ pub mod pallet {
 			/// Matching fraction for subsequently created auctions.
 			rate: Permill,
 		},
-		/// The purchase lacks valid BTC/R prices, or the Liquid is empty, was recently ratcheted,
-		/// or lacks the hold plus release window.
+		/// The purchase lacks valid BTC/R prices or the Liquid cannot reserve a repayment.
+		/// The Liquid must have available Fissions within the allocation limits, enough time to
+		/// settle before Bitcoin release and no incompatible ratchet or older unreserved purchase.
 		/// Delivered ARGON is processed under the ordinary purchase rules.
 		LiquidRepaymentInvalid {
 			/// Recipient whose purchase follows the ordinary buy rules.
 			account: T::AccountId,
 			/// Authenticated Ethereum activity carrying the ignored selection.
 			gateway_activity_nonce: u64,
-			/// Recipient-local Liquid without a sufficient repayment window.
+			/// Recipient-local Liquid for which repayment could not be reserved.
 			liquid_id: LiquidId,
 		},
 
@@ -617,7 +619,7 @@ impl<T: Config> UniswapPurchaseProvider<T::AccountId> for Pallet<T> {
 			if discount.is_ok() { T::LiquidRepaymentRewardPercent::get() } else { Percent::zero() };
 
 		// Repayment needs a usable purchase-time quote as well as a valid Liquid.
-		let liquid_repayment = purchase.repay_liquid_id.and_then(|liquid_id| {
+		let repayment_quote = purchase.repay_liquid_id.and_then(|liquid_id| {
 			let (capture_frame, prices) = price_reference?;
 			if !T::FissionsProvider::is_liquid_repayment_valid(
 				account,
@@ -627,13 +629,13 @@ impl<T: Config> UniswapPurchaseProvider<T::AccountId> for Pallet<T> {
 			) {
 				return None;
 			}
-			LiquidRepayPrices::new(
+			let repayment_prices = LiquidRepayPrices::new(
 				prices.microgons_at_target_per_btc,
 				prices.r_value,
 				prices.r_value,
 			)?;
 
-			Some(LiquidRepay {
+			let repay = LiquidRepay {
 				liquid_id,
 				admission_frame,
 				microgons: purchase.principal,
@@ -646,8 +648,22 @@ impl<T: Config> UniswapPurchaseProvider<T::AccountId> for Pallet<T> {
 					next_tick: purchase.tick,
 					r_value_high_water: prices.r_value,
 				},
-			})
+			};
+			Some((repay, repayment_prices))
 		});
+		let liquid_repayment = match repayment_quote {
+			Some((repay, prices)) => {
+				let reserved = T::FissionsProvider::reserve_liquid_repayment(
+					account,
+					repay.liquid_id,
+					purchase.gateway_activity_nonce,
+					repay.microgons,
+					prices,
+				)?;
+				reserved.then_some(repay)
+			},
+			None => None,
+		};
 		if let Some(liquid_id) = purchase.repay_liquid_id &&
 			liquid_repayment.is_none()
 		{
@@ -907,16 +923,12 @@ impl<T: Config> Pallet<T> {
 			BuysByAccountAndFrame::<T>::get(account, frame_key).ok_or(Error::<T>::EntryNotFound)?;
 		let awarded_reward_fraction =
 			frame_buys.liquid_repayment_reward_rate.ok_or(Error::<T>::PayoutNotReady)?;
-		let repayment_prices = LiquidRepayPrices::new(
-			repay.microgons_at_target_per_btc,
-			repay.purchase_r_value,
-			repay.price_window.r_value_high_water,
-		)
-		.ok_or(ArithmeticError::Overflow)?;
+		let repayment_prices = Self::repayment_prices(&repay).ok_or(ArithmeticError::Overflow)?;
 
-		let burned_microgons = T::FissionsProvider::repay_liquid(
+		let burned_microgons = T::FissionsProvider::settle_liquid_repayment(
 			account,
 			repay.liquid_id,
+			gateway_activity_nonce,
 			repay.microgons,
 			repayment_prices,
 			|amount| {
@@ -959,6 +971,14 @@ impl<T: Config> Pallet<T> {
 			microgons_burned: burned_microgons,
 		});
 		Ok(liquid_reward)
+	}
+
+	fn repayment_prices(repay: &LiquidRepay) -> Option<LiquidRepayPrices> {
+		LiquidRepayPrices::new(
+			repay.microgons_at_target_per_btc,
+			repay.purchase_r_value,
+			repay.price_window.r_value_high_water,
+		)
 	}
 
 	fn eligible_discount(

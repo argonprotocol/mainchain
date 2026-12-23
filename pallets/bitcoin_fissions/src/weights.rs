@@ -13,6 +13,9 @@ use argon_primitives::{
 };
 use pallet_prelude::*;
 
+// Covers a small reservation or index key and its trie path.
+const REPAYMENT_KEY_PROOF_SIZE: u64 = 3_000;
+
 pub trait WeightInfo {
 	fn provider_redeem_lock_satoshis() -> Weight;
 	fn provider_redeem_lock_satoshis_complete() -> Weight;
@@ -26,6 +29,9 @@ pub trait WeightInfo {
 	fn create() -> Weight;
 	fn ratchet() -> Weight;
 	fn close() -> Weight;
+	fn reserve_liquid_repayment(fissions: u32) -> Weight {
+		Self::repay_liquid(fissions)
+	}
 	fn repay_liquid(fissions: u32) -> Weight;
 	fn repay_liquid_complete(fissions: u32) -> Weight;
 	fn lock_spent(fissions: u32) -> Weight;
@@ -72,6 +78,8 @@ where
 	fn provider_redeem_lock_satoshis() -> Weight {
 		let count = u64::from(T::MaxFissionsPerLock::get());
 		Base::provider_redeem_lock_satoshis().max(Base::provider_redeem_lock_satoshis_complete())
+			.saturating_add(T::DbWeight::get().reads(count.saturating_mul(2)))
+			.saturating_add(Weight::from_parts(0, REPAYMENT_KEY_PROOF_SIZE).saturating_mul(count.saturating_mul(2)))
 			.saturating_add(LockProviderWeight::calculate_redemption_amount().saturating_mul(count))
 			.saturating_add(LockProviderWeight::fuse_satoshis().saturating_mul(count))
 			.saturating_add(<T::LiquidRepaymentProvider as LiquidRepaymentProvider<T::AccountId>>::Weights::has_pending_repayment().saturating_mul(count))
@@ -90,9 +98,11 @@ where
 	}
 
 	fn provider_has_repayment_window(fissions: u32) -> Weight {
-		Base::provider_has_repayment_window(fissions).saturating_add(
-			LockProviderWeight::has_repayment_window().saturating_mul(fissions.into()),
-		)
+		let count = u64::from(fissions);
+		Base::provider_has_repayment_window(fissions)
+			.saturating_add(LockProviderWeight::has_repayment_window().saturating_mul(count))
+			.saturating_add(T::DbWeight::get().reads(count))
+			.saturating_add(Weight::from_parts(0, REPAYMENT_KEY_PROOF_SIZE).saturating_mul(count))
 	}
 
 	fn provider_next_r_value_high_water() -> Weight {
@@ -127,6 +137,8 @@ where
 
 	fn ratchet() -> Weight {
 		Base::ratchet()
+			.saturating_add(T::DbWeight::get().reads(2))
+			.saturating_add(Weight::from_parts(0, 2 * REPAYMENT_KEY_PROOF_SIZE))
 			.saturating_add(<T::LiquidRepaymentProvider as LiquidRepaymentProvider<T::AccountId>>::Weights::has_pending_repayment())
 			.saturating_add(ClockWeights::<T>::ticker())
 			.saturating_add(PositionProviderWeights::<T>::account_quantity_updated())
@@ -142,6 +154,8 @@ where
 
 	fn close() -> Weight {
 		Base::close()
+			.saturating_add(T::DbWeight::get().reads(2))
+			.saturating_add(Weight::from_parts(0, 2 * REPAYMENT_KEY_PROOF_SIZE))
 			.saturating_add(LockProviderWeight::calculate_redemption_amount())
 			.saturating_add(<T::LiquidRepaymentProvider as LiquidRepaymentProvider<T::AccountId>>::Weights::has_pending_repayment())
 			.saturating_add(PositionProviderWeights::<T>::account_quantity_updated())
@@ -151,6 +165,18 @@ where
 				T::AccountId,
 				T::Balance,
 			>>::Weights::account_bitcoin_amount_changed())
+	}
+
+	fn reserve_liquid_repayment(fissions: u32) -> Weight {
+		let count = u64::from(fissions);
+		let reads = count.saturating_add(7);
+		let writes = count.saturating_add(6);
+		// The repayment benchmarks include the same selection and proportional split.
+		Base::reserve_liquid_repayment(fissions)
+			.saturating_add(LockProviderWeight::get_lock_expiration().saturating_mul(count))
+			.saturating_add(<T::LiquidRepaymentProvider as LiquidRepaymentProvider<T::AccountId>>::Weights::has_pending_repayment())
+			.saturating_add(T::DbWeight::get().reads_writes(reads, writes))
+			.saturating_add(Weight::from_parts(0, REPAYMENT_KEY_PROOF_SIZE.saturating_mul(reads)))
 	}
 
 	fn repay_liquid(fissions: u32) -> Weight {
@@ -163,6 +189,10 @@ where
 		// Full repayment removes each Fission's index entry; partial repayment performs the search.
 		Base::repay_liquid(fissions)
 			.max(Base::repay_liquid_complete(fissions))
+			.saturating_add(T::DbWeight::get().reads_writes(fissions.into(), fissions.into()))
+			.saturating_add(
+				Weight::from_parts(0, REPAYMENT_KEY_PROOF_SIZE).saturating_mul(fissions.into()),
+			)
 			.saturating_add(account_providers)
 			.saturating_add(LockProviderWeight::fuse_satoshis().saturating_mul(fissions.into()))
 			.saturating_add(
@@ -176,6 +206,8 @@ where
 
 	fn lock_spent(fissions: u32) -> Weight {
 		Base::lock_spent(fissions)
+			.saturating_add(T::DbWeight::get().writes(fissions.into()))
+			.saturating_add(Weight::from_parts(0, REPAYMENT_KEY_PROOF_SIZE).saturating_mul(fissions.into()))
 			.saturating_add(PositionProviderWeights::<T>::account_quantity_updated().saturating_mul(fissions.into()))
 			.saturating_add(
 				<T::OperationalAccountsHook as OperationalAccountsHook<
@@ -193,7 +225,10 @@ where
 	}
 
 	fn provider_get_lock_fission_guarantees() -> Weight {
+		let count = u64::from(T::MaxFissionsPerLock::get());
 		Base::provider_get_lock_fission_guarantees()
+			.saturating_add(T::DbWeight::get().reads(count))
+			.saturating_add(Weight::from_parts(0, REPAYMENT_KEY_PROOF_SIZE).saturating_mul(count))
 	}
 }
 
@@ -206,9 +241,16 @@ impl<T: Config> BitcoinFissionsProviderWeightInfo for ProviderWeightAdapter<T> {
 	fn next_r_value_high_water() -> Weight {
 		T::WeightInfo::provider_next_r_value_high_water()
 	}
+	fn reserve_liquid_repayment() -> Weight {
+		T::WeightInfo::reserve_liquid_repayment(T::MaxExpectedFissionsPerLiquid::get())
+	}
+
 	fn repay_liquid(burn_callback_weight: Weight) -> Weight {
 		let fissions = T::MaxExpectedFissionsPerLiquid::get();
-		T::WeightInfo::repay_liquid(fissions).saturating_add(burn_callback_weight)
+		T::WeightInfo::repay_liquid(fissions)
+			.saturating_add(T::DbWeight::get().reads_writes(2, 1))
+			.saturating_add(Weight::from_parts(0, 2 * REPAYMENT_KEY_PROOF_SIZE))
+			.saturating_add(burn_callback_weight)
 	}
 
 	fn get_account_fission_liquidity() -> Weight {

@@ -1,6 +1,7 @@
 use crate::{
 	pallet::STORAGE_VERSION, Config, FissionByOwnerAndId, FissionIdsByLockId,
 	FissionIdsByOwnerAndLiquid, LiquidTicksByOwnerAndId, NextFissionIdByOwner, Pallet,
+	RepaymentReservationByOwnerAndFissionId, ReservedFissionIdsByOwnerLiquidAndGatewayNonce,
 };
 use alloc::collections::{BTreeMap, BTreeSet};
 use argon_primitives::{
@@ -86,6 +87,45 @@ pub(crate) fn check<T: Config>() -> Result<(), sp_runtime::TryRuntimeError> {
 		ids_by_liquid.values().all(BTreeSet::is_empty),
 		"Active Fission is missing its Liquid index"
 	);
+
+	let mut reserved_fissions = BTreeMap::new();
+	for ((owner, liquid_id), gateway_nonce, ids) in
+		ReservedFissionIdsByOwnerLiquidAndGatewayNonce::<T>::iter()
+	{
+		ensure!(!ids.is_empty(), "A repayment reserved no Fissions");
+		for id in ids {
+			// The backing Lock can terminate before the buy's held principal settles.
+			let Some(fission) = FissionByOwnerAndId::<T>::get(&owner, id) else { continue };
+			ensure!(fission.liquid_id == liquid_id, "Reserved Fission belongs to another Liquid");
+			ensure!(
+				reserved_fissions.insert((owner.clone(), id), gateway_nonce).is_none(),
+				"Active Fission belongs to multiple repayment reservations"
+			);
+		}
+	}
+	for (owner, id, reservation) in RepaymentReservationByOwnerAndFissionId::<T>::iter() {
+		ensure!(
+			reserved_fissions.remove(&(owner.clone(), id)) ==
+				Some(reservation.gateway_activity_nonce),
+			"Reserved Fission marker disagrees with its repayment index"
+		);
+		ensure!(
+			reservation.original_fission_id <= id,
+			"A reserved Fission's original ID must precede a split"
+		);
+		if reservation.original_fission_id != id &&
+			let Some(original) =
+				FissionByOwnerAndId::<T>::get(&owner, reservation.original_fission_id)
+		{
+			let reserved = FissionByOwnerAndId::<T>::get(&owner, id)
+				.ok_or("Reserved Fission is missing its active record")?;
+			ensure!(
+				original.lock_id == reserved.lock_id && original.liquid_id == reserved.liquid_id,
+				"Reserved Fission and its remaining original belong to different Locks or Liquids"
+			);
+		}
+	}
+	ensure!(reserved_fissions.is_empty(), "An active reserved Fission has no marker");
 
 	for (owner, liquidity) in liquidity_by_owner {
 		ensure!(

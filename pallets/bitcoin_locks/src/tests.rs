@@ -5773,7 +5773,63 @@ fn outside_spend_preserves_the_whole_locks_later_release_holds() {
 }
 
 #[test]
-fn liquid_repayment_returns_bitcoin_to_lock_and_preserves_pending_mints() {
+fn outside_spend_quotes_a_split_at_its_original_price_before_rounding() {
+	set_bitcoin_height(12);
+	new_test_ext().execute_with(|| {
+		System::set_block_number(1);
+		let rate = 100_000 * MICROGONS_PER_ARGON + 1;
+		let price = FixedU128::from_rational(rate, MICROGONS_PER_ARGON);
+		BitcoinPriceInUsd::set(Some(price));
+		ArgonPriceInUsd::set(Some(FixedU128::one()));
+		set_argons(2, 1_000_000 * MICROGONS_PER_ARGON);
+
+		assert_ok!(BitcoinLocks::create_receive_address(
+			RuntimeOrigin::signed(2),
+			1,
+			SATOSHIS_PER_BITCOIN,
+			CompressedBitcoinPubkey([1; 33]),
+			None
+		));
+		assert_ok!(funding_received(1, SATOSHIS_PER_BITCOIN));
+		MicrogonsAtTargetPerBtcHistory::<Test>::mutate(|h| {
+			h.try_push((CurrentTick::get(), rate)).unwrap()
+		});
+		assert_ok!(BitcoinFissions::create(
+			RuntimeOrigin::signed(2),
+			0,
+			77,
+			1,
+			SATOSHIS_PER_BITCOIN,
+			rate,
+			None
+		));
+
+		let prices = LiquidRepayPrices::new(
+			FixedU128::saturating_from_integer(rate),
+			FixedU128::one(),
+			FixedU128::one(),
+		)
+		.unwrap();
+		assert!(with_storage_layer(|| {
+			BitcoinFissions::reserve_liquid_repayment(
+				&2,
+				77,
+				1,
+				30_000 * MICROGONS_PER_ARGON,
+				prices,
+			)
+		})
+		.unwrap());
+		assert_eq!(FissionByOwnerAndId::<Test>::get(2, 1).unwrap().satoshis, 30_000_000);
+
+		let before = DefaultVault::get().securitization;
+		assert_ok!(spent(1));
+		assert_eq!(before - DefaultVault::get().securitization, rate);
+	});
+}
+
+#[test]
+fn closing_the_remainder_preserves_reserved_bitcoin_and_pending_mints() {
 	set_bitcoin_height(12);
 	new_test_ext().execute_with(|| {
 		System::set_block_number(1);
@@ -5802,8 +5858,8 @@ fn liquid_repayment_returns_bitcoin_to_lock_and_preserves_pending_mints() {
 			None
 		));
 		let budget = 30_000 * MICROGONS_PER_ARGON;
-		set_argons(2, budget + ExistentialDeposit::get());
-		let issuance = Balances::total_issuance();
+		let remainder_redemption = 20_000 * MICROGONS_PER_ARGON;
+		set_argons(2, budget + remainder_redemption + ExistentialDeposit::get());
 		let pending = pallet_mint::PendingBitcoinMintsByIndex::<Test>::iter()
 			.collect::<Vec<_>>()
 			.encode();
@@ -5813,10 +5869,25 @@ fn liquid_repayment_returns_bitcoin_to_lock_and_preserves_pending_mints() {
 			FixedU128::one(),
 		)
 		.unwrap();
+		assert!(with_storage_layer(|| {
+			BitcoinFissions::reserve_liquid_repayment(&2, 77, 1, budget, prices)
+		})
+		.unwrap());
+
+		assert_ok!(BitcoinFissions::close(RuntimeOrigin::signed(2), 0));
+		let reserved_sats = 30_000_000;
+		assert_eq!(LocksById::<Test>::get(1).unwrap().fissioned_satoshis, reserved_sats);
+		assert_noop!(
+			BitcoinFissions::create(RuntimeOrigin::signed(2), 2, 78, 1, 80_000_000, rate, None),
+			pallet_bitcoin_fissions::Error::<Test>::InsufficientFundedSatoshis
+		);
+
+		let issuance = Balances::total_issuance();
 		let burned = with_storage_layer(|| {
-			<BitcoinFissions as BitcoinFissionsProvider<u64, Balance>>::repay_liquid(
+			<BitcoinFissions as BitcoinFissionsProvider<u64, Balance>>::settle_liquid_repayment(
 				&2,
 				77,
+				1,
 				budget,
 				prices,
 				|amount| {
@@ -5839,10 +5910,7 @@ fn liquid_repayment_returns_bitcoin_to_lock_and_preserves_pending_mints() {
 				.encode(),
 			pending
 		);
-		let remainder = FissionByOwnerAndId::<Test>::get(2, 0).unwrap();
-		assert_eq!(remainder.satoshis, 20_000_000);
-		assert_eq!(remainder.liquidity_promised, 20_000 * MICROGONS_PER_ARGON);
-		assert_eq!(LocksById::<Test>::get(1).unwrap().fissioned_satoshis, 20_000_000);
+		assert_eq!(LocksById::<Test>::get(1).unwrap().fissioned_satoshis, 0);
 		assert_eq!(Balances::free_balance(2), ExistentialDeposit::get());
 		assert_eq!(Balances::total_issuance(), issuance - budget);
 	});

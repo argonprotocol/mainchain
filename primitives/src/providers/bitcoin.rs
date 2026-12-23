@@ -13,6 +13,7 @@ use crate::{
 		LiquidRepayPrices, Satoshis, UtxoRef,
 	},
 	block_seal::FrameId,
+	gateway::GatewayActivityNonce,
 	tick::Tick,
 	vault::{BitcoinSecuritizationBasis, CosignerGuarantee},
 	RValueHighWaterMark,
@@ -214,6 +215,9 @@ impl<AccountId> LiquidRepaymentProvider<AccountId> for () {
 
 pub trait BitcoinFissionsProviderWeightInfo {
 	fn has_repayment_window() -> Weight;
+	fn reserve_liquid_repayment() -> Weight {
+		Weight::zero()
+	}
 	fn next_r_value_high_water() -> Weight;
 	fn repay_liquid(_burn_callback_weight: Weight) -> Weight;
 	fn get_account_fission_liquidity() -> Weight;
@@ -275,8 +279,9 @@ pub trait BitcoinFissionsProvider<AccountId, Balance> {
 	}
 
 	/// Checks that the Liquid has active Fissions, its creation and latest ratchet precede the
-	/// purchase by more than one tick, and all source Locks outlive the hold and release notice.
-	/// Creation timing is unavailable for Liquids migrated before this tracking was introduced.
+	/// purchase by more than one tick, and unreserved source Locks outlive the hold and release
+	/// notice. Creation timing is unavailable for Liquids migrated before this tracking was
+	/// introduced.
 	fn is_liquid_repayment_valid(
 		_account: &AccountId,
 		_liquid_id: LiquidId,
@@ -289,6 +294,44 @@ pub trait BitcoinFissionsProvider<AccountId, Balance> {
 	/// First retained frame at or after `from_frame`, without loading the complete history.
 	fn next_r_value_high_water(_from_frame: FrameId) -> Option<(FrameId, RValueHighWaterMark)> {
 		None
+	}
+
+	/// Reserve Bitcoin in the purchase admission transaction. Returns false if the requested
+	/// repayment cannot be admitted and the purchase must follow the ordinary buy rules.
+	fn reserve_liquid_repayment(
+		_account: &AccountId,
+		_liquid_id: LiquidId,
+		_gateway_activity_nonce: GatewayActivityNonce,
+		_budget: Balance,
+		_prices: LiquidRepayPrices,
+	) -> Result<bool, DispatchError> {
+		Ok(false)
+	}
+
+	/// Preserve the legacy quote when reserving Bitcoin for an already-admitted purchase.
+	/// The upgrade caller must ensure this is the only pending purchase for the Liquid and
+	/// isolate the reservation so any failure leaves the purchase on legacy settlement.
+	fn reserve_existing_liquid_repayment(
+		_account: &AccountId,
+		_liquid_id: LiquidId,
+		_gateway_activity_nonce: GatewayActivityNonce,
+		_budget: Balance,
+		_prices: LiquidRepayPrices,
+	) -> Result<bool, DispatchError> {
+		Ok(false)
+	}
+
+	/// Settle the Bitcoin selected for this purchase, including purchases admitted before
+	/// reservations.
+	fn settle_liquid_repayment<BurnCallback: FnMut(Balance) -> DispatchResult>(
+		account: &AccountId,
+		liquid_id: LiquidId,
+		_gateway_activity_nonce: GatewayActivityNonce,
+		budget: Balance,
+		prices: LiquidRepayPrices,
+		burn_callback: BurnCallback,
+	) -> Result<Balance, DispatchError> {
+		Self::repay_liquid(account, liquid_id, budget, prices, burn_callback)
 	}
 
 	/// Select Bitcoin against the captured purchase commitment, then return the recovery-adjusted
@@ -324,11 +367,13 @@ pub trait BitcoinFissionsProvider<AccountId, Balance> {
 
 	fn get_account_fission_liquidity(_account_id: &AccountId) -> Balance;
 
-	/// Return each active Fission's redemption basis and owned cosigner guarantee.
+	/// Return each active Fission's redemption basis, cosigner guarantee and original
+	/// owner-local Fission ID. An untouched reservation and its remainder share an ID for
+	/// terminal pricing, but contribute their own guarantees.
 	fn get_lock_fission_guarantees(
 		_account_id: &AccountId,
 		_lock_id: BitcoinLockId,
-	) -> Vec<(BitcoinSecuritizationBasis<Balance>, CosignerGuarantee<Balance>)>
+	) -> Vec<(BitcoinSecuritizationBasis<Balance>, CosignerGuarantee<Balance>, FissionId)>
 	where
 		Balance: Codec + MaxEncodedLen,
 	{

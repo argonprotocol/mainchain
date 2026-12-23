@@ -257,20 +257,21 @@ fn deferred_repayment_preserves_principal_and_backs_bonuses_for_collect() {
 		ratchet_first,
 		reward_bid,
 		treasury_funding_percent,
+		migrate_pending_paydown,
 	) in [
-		(false, true, 100, 100, 100_000, 100_000, 100, false, None, 0),
-		(true, true, 100, 100, 100_000, 100_000, 100, false, None, 0),
-		(false, true, 50, 50, 135_060, 135_060, 100, false, None, 0),
-		(false, true, 50, 80, 135_060, 105_480, 100, false, None, 0),
-		(false, false, 50, 100, 135_060, 100_000, 100, false, None, 0),
-		(false, true, 98, 100, 96_864, 96_800, 100, false, None, 0),
+		(false, true, 100, 100, 100_000, 100_000, 100, false, None, 0, false),
+		(true, true, 100, 100, 100_000, 100_000, 100, false, None, 0, false),
+		(false, true, 50, 50, 135_060, 135_060, 100, false, None, 0, false),
+		(false, true, 50, 80, 135_060, 105_480, 100, false, None, 0, false),
+		(false, false, 50, 100, 135_060, 100_000, 100, false, None, 0, false),
+		(false, true, 98, 100, 96_864, 96_800, 100, false, None, 0, false),
 		// R=0.95 is observed before R=1: retain its cheaper quote and repay only 10%.
-		(false, true, 90, 95, 100_000, 95_000, 10, false, None, 0),
-		(false, true, 90, 100, 100_000, 100_000, 10, false, None, 0),
-		(false, true, 50, 100, 135_060, 100_000, 100, true, None, 0),
-		(false, true, 50, 100, 135_060, 100_000, 100, false, Some(60), 100),
-		(false, true, 50, 100, 135_060, 100_000, 100, false, Some(0), 0),
-		(false, true, 50, 100, 135_060, 100_000, 100, false, Some(100), 50),
+		(false, true, 90, 95, 100_000, 95_000, 10, false, None, 0, true),
+		(false, true, 90, 100, 100_000, 100_000, 10, false, None, 0, false),
+		(false, true, 50, 100, 135_060, 100_000, 100, true, None, 0, false),
+		(false, true, 50, 100, 135_060, 100_000, 100, false, Some(60), 100, false),
+		(false, true, 50, 100, 135_060, 100_000, 100, false, Some(0), 0, false),
+		(false, true, 50, 100, 135_060, 100_000, 100, false, Some(100), 50, false),
 	] {
 		let owner = AccountId::from([42; 32]);
 		let sats = SATOSHIS_PER_BITCOIN;
@@ -428,6 +429,7 @@ fn deferred_repayment_preserves_principal_and_backs_bonuses_for_collect() {
 			pallet_bitcoin_fissions::FissionIdsByLockId::<Runtime>::mutate(1, |ids| {
 				ids.try_insert(0).unwrap();
 			});
+			pallet_bitcoin_fissions::NextFissionIdByOwner::<Runtime>::insert(&owner, 1);
 			let index = pallet_price_index::Current::<Runtime>::get().unwrap();
 			<(StabilizerBuys, BitcoinFissions) as PriceIndexUpdated>::on_price_index(&index, None);
 			let mut purchase = UniswapPurchase {
@@ -475,6 +477,9 @@ fn deferred_repayment_preserves_principal_and_backs_bonuses_for_collect() {
 					None
 				));
 			}
+			let original = migrate_pending_paydown.then(|| {
+				pallet_bitcoin_fissions::FissionByOwnerAndId::<Runtime>::get(&owner, 0).unwrap()
+			});
 			assert_ok!(with_storage_layer(|| <StabilizerBuys as UniswapPurchaseProvider<
 				AccountId,
 			>>::record_transferred_purchase(&owner, &purchase)));
@@ -486,7 +491,43 @@ fn deferred_repayment_preserves_principal_and_backs_bonuses_for_collect() {
 				);
 				return;
 			}
+			if let Some(original) = original {
+				use frame_support::traits::OnRuntimeUpgrade;
+				use pallet_bitcoin_fissions::{
+					FissionByOwnerAndId, FissionIdsByLockId, FissionIdsByOwnerAndLiquid,
+					NextFissionIdByOwner, RepaymentReservationByOwnerAndFissionId,
+					ReservedFissionIdsByOwnerLiquidAndGatewayNonce,
+				};
+				use pallet_stabilizer_buys::migrations::ReservePendingLiquidRepayments;
+
+				// Keep the real admission records and held funds. Spec 166 left the original
+				// Fission intact and did not assign any Bitcoin until payout.
+				FissionByOwnerAndId::<Runtime>::insert(&owner, 0, original);
+				FissionByOwnerAndId::<Runtime>::remove(&owner, 1);
+				FissionIdsByOwnerAndLiquid::<Runtime>::remove((&owner, 1), 1);
+				FissionIdsByLockId::<Runtime>::mutate(1, |ids| {
+					ids.remove(&1);
+				});
+				NextFissionIdByOwner::<Runtime>::insert(&owner, 1);
+				RepaymentReservationByOwnerAndFissionId::<Runtime>::remove(&owner, 1);
+				ReservedFissionIdsByOwnerLiquidAndGatewayNonce::<Runtime>::remove((&owner, 1), 1);
+				StorageVersion::new(2).put::<StabilizerBuys>();
+				ReservePendingLiquidRepayments::<Runtime>::on_runtime_upgrade();
+				let hold_reason = PurchaseHoldReason::PurchasePrincipal.into();
+				assert_eq!(Balances::balance_on_hold(&hold_reason, &owner), principal);
+				assert_eq!(
+					FissionByOwnerAndId::<Runtime>::get(&owner, 1)
+						.unwrap()
+						.last_updated_argon_block,
+					2
+				);
+			}
 			assert!(StabilizerBuys::has_pending_repayment(&owner, 1));
+			let reserved_id = if remaining_satoshis > 0 { 1 } else { 0 };
+			let reserved =
+				pallet_bitcoin_fissions::FissionByOwnerAndId::<Runtime>::get(&owner, reserved_id)
+					.unwrap();
+			assert_eq!(reserved.satoshis, sats - remaining_satoshis);
 			let mut ordinary_reward = 0;
 			let mut repayment_reward = 0;
 			if let Some(rate) = reward_bid {
@@ -519,7 +560,7 @@ fn deferred_repayment_preserves_principal_and_backs_bonuses_for_collect() {
 			assert_noop!(
 				BitcoinFissions::ratchet(
 					RuntimeOrigin::signed(owner.clone()),
-					0,
+					reserved_id,
 					redemption * 2,
 					None
 				),
@@ -544,7 +585,7 @@ fn deferred_repayment_preserves_principal_and_backs_bonuses_for_collect() {
 			pallet_price_index::Current::<Runtime>::kill();
 			assert_ok!(<Balances as MutateT<AccountId>>::mint_into(&owner, redemption));
 			assert_noop!(
-				BitcoinFissions::close(RuntimeOrigin::signed(owner.clone()), 0),
+				BitcoinFissions::close(RuntimeOrigin::signed(owner.clone()), reserved_id),
 				pallet_bitcoin_fissions::Error::<Runtime>::LiquidRepaymentPending
 			);
 			assert_ok!(Balances::force_set_balance(RuntimeOrigin::root(), owner.clone().into(), 0));
@@ -569,6 +610,10 @@ fn deferred_repayment_preserves_principal_and_backs_bonuses_for_collect() {
 				assert!(remaining_fission.is_none());
 			}
 			assert!(!StabilizerBuys::has_pending_repayment(&owner, 1));
+			assert!(!pallet_bitcoin_fissions::FissionByOwnerAndId::<Runtime>::contains_key(
+				&owner,
+				reserved_id,
+			));
 			assert_eq!(
 				pallet_bitcoin_locks::LocksById::<Runtime>::get(1).unwrap().fissioned_satoshis,
 				remaining_satoshis
