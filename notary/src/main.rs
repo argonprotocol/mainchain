@@ -22,8 +22,8 @@ use polkadot_sdk::*;
 use prometheus::Registry;
 use sp_core::{crypto::Ss58Codec, sr25519, ByteArray, Pair};
 use sqlx::{migrate, postgres::PgPoolOptions};
-use std::{env, time::Duration};
-use tokio::task::JoinHandle;
+use std::{env, sync::Arc, time::Duration};
+use tokio::{sync::RwLock, task::JoinHandle};
 use tracing::warn;
 
 #[derive(Parser, Debug)]
@@ -242,8 +242,9 @@ async fn main() -> anyhow::Result<()> {
 			let archive_host = archive_public_host
 				.ok_or(Error::Input("Archive public host is required".to_string()))?;
 
-			let (operator_account_id, ticker) =
+			let (operator_account_id, ticker, version_policy) =
 				check_notary(notary_id, trusted_rpc_url.clone(), operator_address.clone()).await?;
+			let notebook_version_policy = Arc::new(RwLock::new(version_policy));
 			let prom_registry = Registry::new();
 			let server = NotaryServer::start(
 				notary_id,
@@ -271,6 +272,7 @@ async fn main() -> anyhow::Result<()> {
 					pool.clone(),
 					ticker,
 					Duration::from_secs(5),
+					notebook_version_policy.clone(),
 				)
 				.await?;
 				tokio::spawn(async move {
@@ -292,6 +294,7 @@ async fn main() -> anyhow::Result<()> {
 					server.completed_notebook_sender.clone(),
 					s3_buckets.clone(),
 					server.notary_metrics.clone(),
+					notebook_version_policy,
 				)?;
 
 				wait_for_notebook_processing_shutdown(&server, handles).await?;
@@ -414,9 +417,18 @@ async fn check_notary(
 	notary_id: NotaryId,
 	mainchain_url: String,
 	operator_address: Option<String>,
-) -> anyhow::Result<(AccountId, Ticker)> {
+) -> anyhow::Result<(AccountId, Ticker, argon_primitives::NotebookVersionPolicy)> {
 	let client = MainchainClient::try_until_connected(&mainchain_url, 2500, 10000).await?;
 	let ticker: Ticker = client.lookup_ticker().await?;
+	let version_policy = client.notebook_version_policy().await?;
+	let required_version = version_policy.required_version_at(ticker.current());
+	if required_version > argon_primitives::NOTEBOOK_VERSION {
+		return Err(NotaryApiError::UnsupportedNotebookVersion {
+			required_version,
+			supported_version: argon_primitives::NOTEBOOK_VERSION,
+		}
+		.into());
+	}
 	let active_notaries = client
 		.fetch_storage(&storage().notaries().active_notaries(), FetchAt::Finalized)
 		.await?
@@ -438,10 +450,10 @@ async fn check_notary(
 		{
 			return Err(Error::Input("Notary operator account id does not match".to_string()).into());
 		}
-		return Ok((notary.operator_account_id.0.into(), ticker));
+		return Ok((notary.operator_account_id.0.into(), ticker, version_policy));
 	}
 	if let Some(operator_account_id) = operator_account_id {
-		return Ok((operator_account_id, ticker));
+		return Ok((operator_account_id, ticker, version_policy));
 	}
 	Err(Error::Input("Notary not registered".to_string()).into())
 }

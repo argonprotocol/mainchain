@@ -12,7 +12,11 @@ use crate::{
 	},
 };
 use argon_notary_apis::error::Error;
-use argon_primitives::{tick::Ticker, AccountId, NotaryId, NotebookNumber, SignedNotebookHeader};
+use argon_primitives::{
+	tick::{Tick, Ticker},
+	AccountId, NotaryId, NotebookNumber, NotebookVersionPolicy, SignedNotebookHeader,
+	NOTEBOOK_VERSION,
+};
 use futures::FutureExt;
 use polkadot_sdk::*;
 use sc_utils::notification::NotificationSender;
@@ -23,7 +27,7 @@ use std::{
 	sync::Arc,
 	time::{Duration, Instant},
 };
-use tokio::task::JoinHandle;
+use tokio::{sync::RwLock, task::JoinHandle};
 
 pub const NOTARY_KEYID: sp_core::crypto::KeyTypeId = sp_core::crypto::KeyTypeId(*b"nota");
 
@@ -36,6 +40,7 @@ pub struct NotebookCloser {
 	pub ticker: Ticker,
 	pub s3_buckets: S3Archive,
 	pub notary_metrics: Arc<NotaryMetrics>,
+	pub notebook_version_policy: Arc<RwLock<NotebookVersionPolicy>>,
 }
 
 pub struct FinalizedNotebookHeaderListener {
@@ -177,6 +182,7 @@ pub fn spawn_notebook_closer(
 	completed_notebook_sender: NotificationSender<NotebookHeaderInfo>,
 	s3_buckets: S3Archive,
 	notary_metrics: Arc<NotaryMetrics>,
+	notebook_version_policy: Arc<RwLock<NotebookVersionPolicy>>,
 ) -> anyhow::Result<NotebookCloserHandles> {
 	let notification_timeout = Duration::from_millis(ticker.tick_duration_millis.saturating_mul(2));
 	let pool1 = pool.clone();
@@ -189,6 +195,7 @@ pub fn spawn_notebook_closer(
 			ticker,
 			s3_buckets,
 			notary_metrics,
+			notebook_version_policy,
 		};
 		notebook_closer.create_task().await?;
 		Ok(())
@@ -210,6 +217,7 @@ pub fn spawn_notebook_closer(
 impl NotebookCloser {
 	pub async fn create_task(&'_ mut self) -> anyhow::Result<(), Error> {
 		loop {
+			self.check_required_notebook_version(self.ticker.current()).await?;
 			let has_failed_audit =
 				match NotebookAuditFailureStore::has_unresolved_audit_failure(&self.pool).await {
 					Ok(has_failed_audit) => has_failed_audit,
@@ -275,15 +283,23 @@ impl NotebookCloser {
 		async move {
 			let start_time = Instant::now();
 			let mut tx = self.pool.begin().await?;
-			let step = NotebookFinalizationStep::ReadyForClose;
 			let (notebook_number, tick) =
 				match NotebookStatusStore::find_and_lock_ready_for_close(&mut tx).await? {
 					Some(notebook_number) => notebook_number,
 					None => return Ok(()),
 				};
 
-			let public = RegisteredKeyStore::get_valid_public(&mut *tx, tick).await?;
+			self.check_required_notebook_version(tick).await?;
+			NotebookHeaderStore::get_or_create_secret(&mut tx, notebook_number).await?;
+			tx.commit().await?;
 
+			// The secret must survive a later upload or completion-commit failure.
+			let mut tx = self.pool.begin().await?;
+			let ready = NotebookStatusStore::find_and_lock_ready_for_close(&mut tx).await?;
+			if ready != Some((notebook_number, tick)) {
+				return Ok(());
+			}
+			let public = RegisteredKeyStore::get_valid_public(&mut *tx, tick).await?;
 			let NotebookBytes { signed_header, notebook } = NotebookStore::close_notebook(
 				&mut tx,
 				notebook_number,
@@ -296,10 +312,15 @@ impl NotebookCloser {
 			let header_bytes = signed_header.len();
 			let notebook_bytes = notebook.len();
 
-			self.s3_buckets.put_header(notebook_number, signed_header).await?;
 			self.s3_buckets.put_notebook(notebook_number, notebook).await?;
+			self.s3_buckets.put_header(notebook_number, signed_header).await?;
 
-			NotebookStatusStore::next_step(&mut *tx, notebook_number, step).await?;
+			NotebookStatusStore::next_step(
+				&mut *tx,
+				notebook_number,
+				NotebookFinalizationStep::ReadyForClose,
+			)
+			.await?;
 			tx.commit().await?;
 
 			let expected_tick_time = self
@@ -318,6 +339,16 @@ impl NotebookCloser {
 			Ok(())
 		}
 		.boxed()
+	}
+	async fn check_required_notebook_version(&self, tick: Tick) -> Result<(), Error> {
+		let required_version = self.notebook_version_policy.read().await.required_version_at(tick);
+		if required_version > NOTEBOOK_VERSION {
+			return Err(Error::UnsupportedNotebookVersion {
+				required_version,
+				supported_version: NOTEBOOK_VERSION,
+			});
+		}
+		Ok(())
 	}
 }
 
@@ -507,9 +538,16 @@ mod tests {
 		)
 		.await?;
 		let addr = server.local_addr()?;
-		let block_tracker =
-			spawn_block_sync(ws_url.clone(), 1, pool.clone(), ticker, Duration::from_millis(100))
-				.await?;
+		let notebook_version_policy = Arc::new(RwLock::new(NotebookVersionPolicy::default()));
+		let block_tracker = spawn_block_sync(
+			ws_url.clone(),
+			1,
+			pool.clone(),
+			ticker,
+			Duration::from_millis(100),
+			notebook_version_policy.clone(),
+		)
+		.await?;
 		let block_tracker = Arc::new(Mutex::new(Some(block_tracker)));
 
 		let (s3_buckets, archive_settings) =
@@ -535,6 +573,7 @@ mod tests {
 			notary_server.completed_notebook_sender.clone(),
 			s3_buckets,
 			notary_metrics.clone(),
+			notebook_version_policy,
 		)?;
 
 		propose_bob_as_notary(&ctx.client.live, notary_key, addr).await?;

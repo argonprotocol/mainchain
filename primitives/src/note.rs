@@ -79,12 +79,10 @@ impl Display for Note {
 	}
 }
 
+/// Round a percentage of a balance up to whole microgons. The percentage is at most 100.
 pub fn round_up(value: u128, percentage: u128) -> u128 {
-	let numerator = value * percentage;
-
-	let round = if numerator.is_multiple_of(100) { 0 } else { 1 };
-
-	numerator.saturating_div(100) + round
+	// Split the balance before multiplying so a representable tax cannot overflow.
+	(value / 100) * percentage + ((value % 100) * percentage).div_ceil(100)
 }
 
 pub const CHANNEL_HOLD_CLAWBACK_TICKS: Tick = 15;
@@ -207,6 +205,18 @@ impl Display for NoteType {
 			NoteType::ChannelHoldClaim => {
 				write!(f, "ChannelHoldClaim")
 			},
+		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn channel_hold_tax_rounds_up_without_overflowing() {
+		for amount in [0, 1, 4, 5, 99, 100, u128::MAX - 1, u128::MAX] {
+			assert_eq!(Note::calculate_channel_hold_tax(amount), amount.div_ceil(5));
 		}
 	}
 }

@@ -1,6 +1,7 @@
 extern crate core;
 
 use anyhow::anyhow;
+use codec::Decode;
 use jsonrpsee::{
 	client_transport::ws::{Url, WsTransportClientBuilder},
 	core::client::ClientBuilder,
@@ -35,8 +36,8 @@ use tracing::{info, log::debug, warn};
 
 pub use argon_primitives::block_seal::mining_bid_max_hash;
 use argon_primitives::{
-	prelude::FrameId, tick::Tick, AccountId, BlockNumber, Chain, ChainIdentity, Nonce, Signature,
-	VotingSchedule,
+	prelude::FrameId, tick::Tick, AccountId, BlockNumber, Chain, ChainIdentity, Nonce,
+	NotebookVersionPolicy, Signature, VotingSchedule,
 };
 
 use crate::api::{
@@ -122,6 +123,20 @@ impl Drop for MainchainClient {
 }
 
 impl MainchainClient {
+	/// Fetch the global notebook-format policy using the connected runtime metadata.
+	/// Requires a runtime exposing `Notebook.MinimumNotebookVersion`.
+	pub async fn notebook_version_policy(&self) -> anyhow::Result<NotebookVersionPolicy> {
+		let address = subxt::dynamic::storage(
+			"Notebook",
+			"MinimumNotebookVersion",
+			Vec::<subxt::dynamic::Value>::new(),
+		);
+		let Some(value) = self.fetch_storage(&address, FetchAt::Finalized).await? else {
+			return Ok(Default::default());
+		};
+		Ok(NotebookVersionPolicy::decode(&mut value.encoded())?)
+	}
+
 	pub fn ext_params_builder() -> ArgonExtrinsicParamsBuilder<ArgonConfig> {
 		ArgonExtrinsicParamsBuilder::<ArgonConfig>::new()
 	}

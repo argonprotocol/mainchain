@@ -2,13 +2,10 @@ use argon_primitives::tick::Tick;
 use argon_primitives::{
   BalanceChange, BalanceProof, BalanceTip, MerkleProof, NotaryId, NotebookNumber,
 };
-use binary_merkle_tree::{verify_proof, Leaf};
 use chrono::NaiveDateTime;
-use codec::Encode;
 use polkadot_sdk::*;
 use serde_json::{from_value, json};
 use sp_core::{bounded_vec, ed25519, H256};
-use sp_runtime::traits::BlakeTwo256;
 use sqlx::{FromRow, Sqlite, SqliteConnection, SqlitePool, Transaction};
 
 use crate::accounts::{AccountStore, LocalAccount};
@@ -68,19 +65,14 @@ impl BalanceChangeRow {
     &self,
     account: &LocalAccount,
     account_change_root: H256,
+    notebook_tick: Tick,
   ) -> Result<bool> {
     let tip = self.get_balance_tip(account)?;
 
     let notebook_proof = self
       .get_proof()?
       .ok_or_else(|| anyhow::anyhow!("Balance change {} has no proof", self.change_number))?;
-    let result = verify_proof::<'_, BlakeTwo256, _, _>(
-      &H256::from_slice(&account_change_root[..]),
-      notebook_proof.proof.clone().into_inner(),
-      notebook_proof.number_of_leaves,
-      notebook_proof.leaf_index,
-      Leaf::Value(&tip.encode()),
-    );
+    let result = tip.verify_notebook_proof(&account_change_root, &notebook_proof, notebook_tick);
     if !result {
       Err(anyhow::anyhow!(
         "Invalid proof recorded when tried against mainchain change root"
@@ -485,9 +477,10 @@ impl BalanceChangeStore {
     balance_change: &mut BalanceChangeRow,
     account: &LocalAccount,
     account_change_root: H256,
+    notebook_tick: Tick,
     finalized_block_number: u32,
   ) -> Result<()> {
-    balance_change.verify_balance_proof(account, account_change_root)?;
+    balance_change.verify_balance_proof(account, account_change_root, notebook_tick)?;
     balance_change.status = BalanceChangeStatus::Immortalized;
     balance_change.finalized_block_number = Some(finalized_block_number as i64);
 
@@ -552,6 +545,85 @@ mod test {
   use crate::*;
 
   use super::*;
+
+  #[sqlx::test]
+  async fn verifies_channel_hold_tick_after_reload(pool: SqlitePool) -> Result<()> {
+    use binary_merkle_tree::merkle_root;
+    use codec::Encode;
+    use sp_core::Blake2Hasher;
+
+    let mut db = pool.acquire().await?;
+    let account = AccountStore::db_insert(
+      &mut db,
+      AccountStore::to_address(&Ferdie.to_account_id()),
+      AccountType::Deposit,
+      1,
+      None,
+    )
+    .await?;
+    AccountStore::db_update_origin(&mut db, account.id, 1, 1).await?;
+    let account = AccountStore::db_get_by_id(&mut db, account.id).await?;
+    let (mut change, _) = BalanceChangeStore::db_build_for_account(&mut db, &account).await?;
+    change.balance = 10_000;
+    change.push_note(10_000, NoteType::ClaimFromMainchain { transfer_id: 1 });
+    change.push_note(
+      10_000,
+      NoteType::ChannelHold {
+        recipient: sp_keyring::Sr25519Keyring::Alice.to_account_id(),
+        delegated_signer: None,
+        domain_hash: None,
+      },
+    );
+    let notarization_id = sqlx::query!(
+      "INSERT into notarizations (json, notary_id, notebook_number, tick) VALUES (?, ?, ?, ?)",
+      "{}",
+      1,
+      1,
+      37
+    )
+    .execute(&mut *db)
+    .await?
+    .last_insert_rowid();
+
+    let mut tx = pool.begin().await?;
+    let change_id = BalanceChangeStore::tx_upsert_notarized(
+      &mut tx,
+      account.id,
+      &change,
+      1,
+      notarization_id,
+      None,
+    )
+    .await?;
+    tx.commit().await?;
+    let mut row = BalanceChangeStore::db_get_by_id(&mut db, change_id).await?;
+    let tip = row.get_balance_tip(&account)?;
+    let leaves = BalanceTip::merkle_leaves([&tip], 37, argon_primitives::NOTEBOOK_VERSION_3);
+    let root = BalanceTip::merkle_root(&leaves);
+    let proof = BalanceProof {
+      notary_id: 1,
+      notebook_number: 1,
+      tick: 37,
+      balance: 10_000,
+      account_origin: tip.account_origin.clone(),
+      notebook_proof: Some(BalanceTip::merkle_proof(&leaves, 0)),
+    };
+    let mut tx = pool.begin().await?;
+    BalanceChangeStore::tx_save_notebook_proof(&mut tx, &mut row, &proof).await?;
+    tx.commit().await?;
+
+    let row = BalanceChangeStore::db_get_by_id(&mut db, change_id).await?;
+    assert!(row.verify_balance_proof(&account, root, 37)?);
+    assert!(row.verify_balance_proof(&account, root, 36).is_err());
+    let older_root = merkle_root::<Blake2Hasher, _>([tip.encode()]);
+    let mut older_row = row;
+    older_row.proof_json = Some(serde_json::to_string(&BalanceTip::merkle_proof(
+      &[tip.encode()],
+      0,
+    ))?);
+    assert!(older_row.verify_balance_proof(&account, older_root, 37)?);
+    Ok(())
+  }
 
   #[sqlx::test]
   async fn test_storage(

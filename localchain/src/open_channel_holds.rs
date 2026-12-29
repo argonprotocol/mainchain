@@ -557,8 +557,19 @@ impl OpenChannelHoldsStore {
         current_tip
       );
     }
-    channel_hold.expiration_tick =
-      (balance_proof.tick + self.ticker.channel_hold_expiration_ticks()) as i64;
+    if balance_proof.notebook_number != balance_tip.notebook_number {
+      bail!("Channel hold notebook does not match the notary balance tip");
+    }
+    if balance_proof.tick != balance_tip.tick {
+      bail!("Channel hold tick does not match the notary balance tip");
+    }
+
+    let expiration_tick = balance_proof
+      .tick
+      .checked_add(self.ticker.channel_hold_expiration_ticks())
+      .ok_or_else(|| anyhow!("Channel hold expiration tick overflow"))?;
+    channel_hold.expiration_tick = i64::try_from(expiration_tick)
+      .map_err(|_| anyhow!("Channel hold expiration tick is out of range"))?;
     channel_hold.db_insert(&mut db).await?;
     Ok(OpenChannelHold::new(
       self.db.clone(),
@@ -1062,6 +1073,18 @@ mod tests {
     }
     println!("registering balance tip");
     register_balance_tip(&bob_account, &mock_notary, &bob_hold, 1, 1).await?;
+
+    // The proof metadata is outside the sender signature. Match the current notary tip.
+    for (proof_tick, notebook_number) in [(0, 1), (2, 1), (Tick::MAX, 1), (1, 2)] {
+      let mut changed: BalanceChange = serde_json::from_str(&json)?;
+      let proof = changed.previous_balance_proof.as_mut().unwrap();
+      proof.tick = proof_tick;
+      proof.notebook_number = notebook_number;
+      assert!(alice_store
+        .import_channel_hold(serde_json::to_string(&changed)?)
+        .await
+        .is_err());
+    }
 
     println!("importing channel_hold");
     let alice_channel_hold = alice_store.import_channel_hold(json).await?;

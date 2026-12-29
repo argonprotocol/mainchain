@@ -150,6 +150,7 @@ fn test_verify_previous_balance() {
 			&TestLookup,
 			&change.previous_balance_proof.clone().unwrap(),
 			7,
+			7,
 			&mut final_balances,
 			&change,
 			&localchain_account_id,
@@ -163,6 +164,7 @@ fn test_verify_previous_balance() {
 			&TestLookup,
 			&change.previous_balance_proof.clone().unwrap(),
 			7,
+			7,
 			&mut final_balances,
 			&change,
 			&localchain_account_id,
@@ -174,6 +176,7 @@ fn test_verify_previous_balance() {
 	assert_ok!(verify_previous_balance_proof(
 		&TestLookup,
 		&change.previous_balance_proof.clone().unwrap(),
+		7,
 		7,
 		&mut final_balances,
 		&change,
@@ -258,6 +261,7 @@ fn test_verify_previous_balance_rejects_malformed_merkle_proofs() {
 			&TestLookup,
 			&missing_siblings,
 			7,
+			7,
 			&mut final_balances,
 			&change,
 			&localchain_account_id,
@@ -275,6 +279,7 @@ fn test_verify_previous_balance_rejects_malformed_merkle_proofs() {
 		verify_previous_balance_proof(
 			&TestLookup,
 			&zero_leaves,
+			7,
 			7,
 			&mut final_balances,
 			&change,
@@ -295,6 +300,7 @@ fn test_verify_previous_balance_rejects_malformed_merkle_proofs() {
 		verify_previous_balance_proof(
 			&TestLookup,
 			&out_of_range_leaf_index,
+			7,
 			7,
 			&mut final_balances,
 			&change,
@@ -320,6 +326,7 @@ fn test_verify_previous_balance_rejects_malformed_merkle_proofs() {
 		verify_previous_balance_proof(
 			&TestLookup,
 			&duplicated_sibling,
+			7,
 			7,
 			&mut final_balances,
 			&change,
@@ -643,6 +650,48 @@ fn test_multiple_changesets_in_a_notebook() {
 	notebook.hash = notebook.calculate_hash();
 	assert_ok!(notebook_verify(&TestLookup, &notebook, &notary_operator(), 2),);
 
+	let mut missing_proof = notebook.clone();
+	missing_proof.notarizations[0]
+		.balance_changes
+		.try_push(
+			BalanceChange {
+				account_id: Alice.to_account_id(),
+				account_type: AccountType::Deposit,
+				change_number: 2,
+				balance: 0,
+				previous_balance_proof: None,
+				channel_hold_note: None,
+				notes: bounded_vec![],
+				signature: empty_signature(),
+			}
+			.sign(Alice.pair())
+			.clone(),
+		)
+		.unwrap();
+	let mut updated_tips = balance_tips.clone();
+	updated_tips
+		.get_mut(&(Alice.to_account_id(), AccountType::Deposit))
+		.unwrap()
+		.change_number = 2;
+	missing_proof.header.changed_accounts_root = merkle_root::<Blake2Hasher, _>(
+		updated_tips.values().map(|tip| tip.encode()).collect::<Vec<_>>(),
+	);
+	missing_proof.hash = missing_proof.calculate_hash();
+	assert_err!(
+		notebook_verify(&TestLookup, &missing_proof, &notary_operator(), 2),
+		VerifyError::MissingBalanceProof
+	);
+	missing_proof.notarizations[0].balance_changes[3].previous_balance_proof = Some(BalanceProof {
+		notary_id: 1,
+		notebook_number: 1,
+		tick: 0,
+		balance: 0,
+		account_origin: AccountOrigin { notebook_number: 1, account_uid: 1 },
+		notebook_proof: None,
+	});
+	missing_proof.hash = missing_proof.calculate_hash();
+	assert_ok!(notebook_verify(&TestLookup, &missing_proof, &notary_operator(), 2));
+
 	let changeset2 = vec![
 		BalanceChange {
 			balance: 0,
@@ -810,7 +859,7 @@ fn test_cannot_remove_lock_between_changesets_in_a_notebook() {
 	ValidLocalchainTransfers::mutate(|a| a.insert((Alice.to_account_id(), 1)));
 	let mut notebook = Notebook {
 		header: NotebookHeader {
-			version: 1,
+			version: argon_primitives::NOTEBOOK_VERSION_3,
 			notary_id: 1,
 			notebook_number: 1,
 			tick: 0,
@@ -865,17 +914,27 @@ fn test_cannot_remove_lock_between_changesets_in_a_notebook() {
 
 	let hold_note = notebook.notarizations[1].balance_changes[0].notes[0].clone();
 
-	notebook.header.changed_accounts_root = merkle_root::<Blake2Hasher, _>(vec![BalanceTip {
+	let held_balance = BalanceTip {
 		account_id: Alice.to_account_id(),
 		account_type: AccountType::Deposit,
 		balance: 1_000_000,
 		change_number: 2,
 		account_origin: AccountOrigin { notebook_number: 1, account_uid: 1 },
 		channel_hold_note: Some(hold_note),
-	}
-	.encode()]);
+	};
+	let leaves =
+		BalanceTip::merkle_leaves([&held_balance], 0, argon_primitives::NOTEBOOK_VERSION_3);
+	notebook.header.changed_accounts_root = BalanceTip::merkle_root(&leaves);
 	notebook.hash = notebook.calculate_hash();
-	assert_ok!(notebook_verify(&TestLookup, &notebook, &notary_operator(), 2),);
+	assert_ok!(notebook_verify(&TestLookup, &notebook, &notary_operator(), 2));
+
+	// Older notebooks may still arrive after the runtime upgrade.
+	let mut older_version = notebook.clone();
+	older_version.header.version = argon_primitives::NOTEBOOK_VERSION_1;
+	older_version.header.changed_accounts_root =
+		merkle_root::<Blake2Hasher, _>([held_balance.encode()]);
+	older_version.hash = older_version.calculate_hash();
+	assert_ok!(notebook_verify(&TestLookup, &older_version, &notary_operator(), 2));
 
 	// now confirm we can't remove the hold in the same set of changes
 	{
@@ -962,21 +1021,46 @@ fn test_cannot_remove_lock_between_changesets_in_a_notebook() {
 			vec![],
 			vec![],
 		));
-		let hold_note = notebook.notarizations[2].balance_changes[0].notes[0].clone();
-
 		notebook.header.changed_accounts_root = merkle_root::<Blake2Hasher, _>(vec![BalanceTip {
 			account_id: Alice.to_account_id(),
 			account_type: AccountType::Deposit,
 			balance: 1_000_000,
 			change_number: 3,
 			account_origin: AccountOrigin { notebook_number: 1, account_uid: 1 },
-			channel_hold_note: Some(hold_note),
+			channel_hold_note: None,
 		}
 		.encode()]);
 		assert!(matches!(
 			notebook_verify(&TestLookup, &notebook, &notary_operator(), 2),
 			Err(VerifyError::ChannelHoldNotReadyForClaim { .. })
 		),);
+
+		// A forged earlier tick cannot expire a hold created in this same notebook.
+		let mut backdated = notebook.clone();
+		backdated.header.tick = 100;
+		backdated.notarizations[1].block_votes[0] =
+			BlockVote::create_default_vote(notary_operator(), 100);
+		backdated.header.block_votes_root = block_votes_root(backdated.notarizations.to_vec());
+		backdated.notarizations[2].balance_changes[0]
+			.previous_balance_proof
+			.as_mut()
+			.unwrap()
+			.tick = 0;
+		backdated.hash = backdated.calculate_hash();
+		assert_err!(
+			notebook_verify(&TestLookup, &backdated, &notary_operator(), 2),
+			VerifyError::InvalidPreviousBalanceProof
+		);
+
+		// An empty update must not release the hold either.
+		let change = &mut notebook.notarizations[2].balance_changes[0];
+		change.notes.clear();
+		change.sign(Alice.pair());
+		notebook.hash = notebook.calculate_hash();
+		assert_err!(
+			notebook_verify(&TestLookup, &notebook, &notary_operator(), 2),
+			VerifyError::AccountLocked
+		);
 	}
 }
 
@@ -1283,6 +1367,90 @@ fn test_votes_must_add_up() {
 
 	notebook.hash = notebook.calculate_hash();
 	assert_ok!(notebook_verify(&TestLookup, &notebook, &notary_operator(), 2,),);
+
+	let mut duplicate_votes = notebook.clone();
+	let replacement = &mut duplicate_votes.notarizations[0].block_votes[1];
+	replacement.index = 0;
+	replacement.block_hash = H256::repeat_byte(2);
+	replacement.sign(Alice.pair());
+	duplicate_votes.header.block_votes_count = 1;
+	duplicate_votes.header.block_votes_root =
+		merkle_root::<Blake2Hasher, _>([replacement.encode()]);
+	duplicate_votes.header.blocks_with_votes =
+		bounded_vec![vote_block_hash, replacement.block_hash];
+	for version in [argon_primitives::NOTEBOOK_VERSION_1, argon_primitives::NOTEBOOK_VERSION_2] {
+		duplicate_votes.header.version = version;
+		duplicate_votes.hash = duplicate_votes.calculate_hash();
+		assert_ok!(notebook_verify(&TestLookup, &duplicate_votes, &notary_operator(), 2));
+	}
+
+	duplicate_votes.header.version = argon_primitives::NOTEBOOK_VERSION_3;
+	duplicate_votes.header.block_voting_power = 30_000;
+	duplicate_votes.header.blocks_with_votes = bounded_vec![H256::repeat_byte(2)];
+	duplicate_votes.hash = duplicate_votes.calculate_hash();
+	assert_ok!(notebook_verify(&TestLookup, &duplicate_votes, &notary_operator(), 2));
+
+	duplicate_votes.header.block_voting_power = 34_000;
+	duplicate_votes.hash = duplicate_votes.calculate_hash();
+	assert_err!(
+		notebook_verify(&TestLookup, &duplicate_votes, &notary_operator(), 2),
+		VerifyError::InvalidBlockVotingPower
+	);
+	duplicate_votes.header.block_voting_power = 30_000;
+	duplicate_votes.header.blocks_with_votes.try_push(vote_block_hash).unwrap();
+	duplicate_votes.hash = duplicate_votes.calculate_hash();
+	assert_err!(
+		notebook_verify(&TestLookup, &duplicate_votes, &notary_operator(), 2),
+		VerifyError::InvalidBlockVoteList
+	);
+
+	let replacement = &mut duplicate_votes.notarizations[0].block_votes[1];
+	replacement.block_hash = H256::zero();
+	replacement.sign(Alice.pair());
+	duplicate_votes.header.block_votes_root =
+		merkle_root::<Blake2Hasher, _>([replacement.encode()]);
+	duplicate_votes.header.blocks_with_votes.clear();
+	duplicate_votes.hash = duplicate_votes.calculate_hash();
+	assert_ok!(notebook_verify(&TestLookup, &duplicate_votes, &notary_operator(), 2));
+
+	// Existing channels above retain their original proofs. New proofs also work in old clients.
+	let leaves =
+		BalanceTip::merkle_leaves(notebook_1_tips.iter(), 1, argon_primitives::NOTEBOOK_VERSION_3);
+	let root = BalanceTip::merkle_root(&leaves);
+	NotebookRoots::mutate(|roots| roots.insert(1, root));
+	for (change_index, tip_index) in [(0, 1), (1, 2), (3, 0)] {
+		let tip = &notebook_1_tips[tip_index];
+		let leaf_index = leaves.iter().position(|leaf| *leaf == tip.encode()).unwrap() as u32;
+		let proof = BalanceTip::merkle_proof(&leaves, leaf_index);
+		assert!(binary_merkle_tree::verify_proof::<Blake2Hasher, _, _>(
+			&root,
+			proof.proof.to_vec(),
+			proof.number_of_leaves,
+			proof.leaf_index,
+			binary_merkle_tree::Leaf::Value(&tip.encode()),
+		));
+		notebook.notarizations[0].balance_changes[change_index]
+			.previous_balance_proof
+			.as_mut()
+			.unwrap()
+			.notebook_proof = Some(proof);
+	}
+	notebook.hash = notebook.calculate_hash();
+	assert_ok!(notebook_verify(&TestLookup, &notebook, &notary_operator(), 2));
+
+	// The previous proof is outside the account signature; changing only its tick must fail.
+	for tick in [0, Tick::MAX] {
+		notebook.notarizations[0].balance_changes[0]
+			.previous_balance_proof
+			.as_mut()
+			.unwrap()
+			.tick = tick;
+		notebook.hash = notebook.calculate_hash();
+		assert_err!(
+			notebook_verify(&TestLookup, &notebook, &notary_operator(), 2),
+			VerifyError::InvalidPreviousBalanceProof
+		);
+	}
 }
 
 fn proof(leaves: Vec<BalanceTip>, index: usize) -> MerkleProof {

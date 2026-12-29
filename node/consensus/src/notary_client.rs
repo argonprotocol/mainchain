@@ -1490,20 +1490,28 @@ impl NotebookDownloader {
 #[cfg(test)]
 mod test {
 	use super::*;
-	use crate::{error::Error, mock_notary::MockNotary, notary_client::NotaryApisExt};
+	use crate::{
+		block_creator::prepare_notebook_retry, error::Error, mock_notary::MockNotary,
+		notary_client::NotaryApisExt,
+	};
 	use argon_primitives::{
 		notary::{
 			NotaryMeta, NotaryNotebookAuditSummary, NotaryNotebookAuditSummaryDetails,
 			NotaryNotebookRawVotes, NotaryRecordWithState,
 		},
-		AccountId, ChainTransfer, NotaryId, NotebookHeader, NotebookMeta, NotebookNumber,
+		tick::TickDigest,
+		AccountId, ChainTransfer, Digestset, NotaryId, NotebookDigest, NotebookHeader,
+		NotebookMeta, NotebookNumber, SignedNotebookHeader,
 	};
 	use argon_runtime::Block;
 	use codec::{Decode, Encode};
 
 	use crate::mock_notary::setup_logs;
-	use sp_core::{bounded_vec, H256};
+	use frame_support::{assert_ok, traits::OnInitialize};
+	use sp_blockchain::{ApplyExtrinsicFailed, Error as BlockchainError};
+	use sp_core::{bounded_vec, Pair, H256};
 	use sp_keyring::Ed25519Keyring;
+	use sp_runtime::transaction_validity::InvalidTransaction;
 	use std::collections::BTreeMap;
 
 	#[derive(Clone, Default)]
@@ -1900,6 +1908,238 @@ mod test {
 			)
 			.await
 			.expect("Could not retrieve missing notebooks");
+	}
+
+	#[tokio::test]
+	async fn submits_first_failed_notebook_without_successors_or_vote_power() {
+		let (test_notary, client, notary_client) = system().await;
+		*client.current_tick.lock() = 3;
+		notary_client.update_notaries(&client.best_hash()).await.unwrap();
+
+		for notebook_number in 1..=3 {
+			let header = test_notary.create_notebook_header(vec![]).await;
+			test_notary
+				.state
+				.lock()
+				.await
+				.headers
+				.get_mut(&notebook_number)
+				.unwrap()
+				.signature = Ed25519Keyring::Bob.pair().sign(header.hash().as_ref());
+			assert_eq!(
+				notary_client.next_subscription(Duration::from_millis(500)).await,
+				Some((1, notebook_number))
+			);
+			if notebook_number == 2 {
+				*client.audit_failure.lock() = Some(NotebookVerifyError::InvalidBlockVoteList);
+			}
+			notary_client.process_queues(None).await.unwrap();
+		}
+
+		// A restarted author must also submit the failure retained in auxiliary storage.
+		let restored_aux = ArgonAux::<Block, _>::new(client.clone());
+		for (latest_notebook, notebook_tick, limit, expected_numbers, expected_vote_notebook) in [
+			(0, 3, 20, vec![1, 2], None),
+			(1, 2, 20, vec![2], None),
+			(0, 1, 20, vec![1], Some(1)),
+			(0, 3, 1, vec![1], None),
+			(2, 3, 20, vec![3], Some(3)),
+		] {
+			let (headers, vote_notebook) = restored_aux
+				.get_notary_notebooks_for_header(
+					1,
+					latest_notebook,
+					&VotingSchedule::on_notebook_tick_state(notebook_tick),
+					limit,
+				)
+				.unwrap();
+			let signed_numbers = headers
+				.signed_headers
+				.iter()
+				.map(|raw| {
+					SignedNotebookHeader::decode(&mut raw.0.as_slice())
+						.unwrap()
+						.header
+						.notebook_number
+				})
+				.collect::<Vec<_>>();
+			assert_eq!(signed_numbers, expected_numbers);
+			assert_eq!(
+				headers
+					.notebook_digest
+					.notebooks
+					.iter()
+					.map(|n| n.notebook_number)
+					.collect::<Vec<_>>(),
+				expected_numbers
+			);
+			assert_eq!(vote_notebook.map(|n| n.notebook_number), expected_vote_notebook);
+		}
+
+		let (headers, _) = restored_aux
+			.get_notary_notebooks_for_header(1, 1, &VotingSchedule::on_notebook_tick_state(2), 20)
+			.unwrap();
+		let digest = NotebookDigest::<NotebookVerifyError>::decode(
+			&mut headers.notebook_digest.encode().as_slice(),
+		)
+		.unwrap();
+		assert_eq!(
+			digest.notebooks[0].audit_first_failure,
+			Some(NotebookVerifyError::InvalidBlockVoteList)
+		);
+		notary_client
+			.verify_notebook_audits(&client.best_hash(), digest.notebooks.to_vec())
+			.await
+			.unwrap();
+
+		// A peer without the cached audit downloads and independently checks the same failure.
+		let peer = Arc::new(TestNode {
+			aux: Default::default(),
+			latest_notebook_by_notary: Arc::new(parking_lot::Mutex::new(BTreeMap::from([(
+				1,
+				(1, 1),
+			)]))),
+			audit_failure: Arc::new(parking_lot::Mutex::new(Some(
+				NotebookVerifyError::InvalidBlockVoteList,
+			))),
+			..client.as_ref().clone()
+		});
+		let peer_notary_client = Arc::new(NotaryClient::<Block, _, AccountId>::new(
+			peer.clone(),
+			ArgonAux::new(peer.clone()),
+			NotebookDownloader::new(
+				vec![test_notary.archive_host.clone()],
+				DownloadTrustMode::Dev,
+				None,
+				None,
+			)
+			.unwrap(),
+			Arc::new(None),
+			Ticker::new(2000, 2),
+			false,
+		));
+		peer_notary_client
+			.verify_notebook_audits(&peer.best_hash(), digest.notebooks.to_vec())
+			.await
+			.unwrap();
+
+		let mut mismatched_digest = digest;
+		mismatched_digest.notebooks[0].audit_first_failure = None;
+		assert!(matches!(
+			peer_notary_client
+				.verify_notebook_audits(&peer.best_hash(), mismatched_digest.notebooks.to_vec())
+				.await,
+			Err(Error::InvalidNotebookDigest(_))
+		));
+
+		// Apply the report with the real runtime and its registered signing-key provider.
+		let (runtime_headers, _) = restored_aux
+			.get_notary_notebooks_for_header(1, 0, &VotingSchedule::on_notebook_tick_state(2), 20)
+			.unwrap();
+		for valid_signature in [false, true] {
+			sp_io::TestExternalities::default().execute_with(|| {
+				use argon_runtime::{Notaries, Notebook, RuntimeOrigin, System, Ticks};
+				let operator = Ed25519Keyring::Bob.to_account_id();
+				let digests = Digestset::<NotebookVerifyError, AccountId> {
+					author: operator.clone(),
+					tick: TickDigest(3),
+					notebooks: runtime_headers.notebook_digest.clone(),
+					block_vote: Default::default(),
+					frame_info: Default::default(),
+					voting_key: Default::default(),
+					fork_power: Default::default(),
+				}
+				.create_pre_runtime_digest();
+				assert_ok!(Notaries::propose(
+					RuntimeOrigin::signed(operator.clone()),
+					NotaryMeta {
+						name: "".into(),
+						public: Ed25519Keyring::Bob.public(),
+						hosts: Default::default(),
+					},
+				));
+				assert_ok!(Notaries::activate(RuntimeOrigin::root(), operator));
+				if !valid_signature {
+					sp_io::storage::start_transaction();
+				}
+				System::initialize(&1, &H256::zero(), &digests);
+				Ticks::on_initialize(1);
+
+				let mut signed_headers = runtime_headers
+					.signed_headers
+					.iter()
+					.map(|raw| SignedNotebookHeader::decode(&mut raw.0.as_slice()).unwrap())
+					.collect::<Vec<_>>();
+				if !valid_signature {
+					signed_headers[1].signature =
+						Ed25519Keyring::Alice.pair().sign(signed_headers[1].header.hash().as_ref());
+					let mut rejected_headers = runtime_headers.clone();
+					rejected_headers.signed_headers[1].0 = signed_headers[1].encode();
+					assert!(Notebook::submit(RuntimeOrigin::none(), signed_headers).is_err());
+					assert_eq!(Notebook::notary_failed_audit_by_id(1), None);
+					// Discard the failed proposal's overlay before rebuilding on the same parent.
+					sp_io::storage::rollback_transaction();
+
+					let mandatory_error = BlockchainError::ApplyExtrinsicFailed(
+						ApplyExtrinsicFailed::Validity(InvalidTransaction::BadMandatory.into()),
+					);
+					let retry_headers =
+						prepare_notebook_retry(rejected_headers.clone(), &mandatory_error).unwrap();
+					assert!(
+						prepare_notebook_retry(retry_headers.clone(), &mandatory_error).is_none()
+					);
+					assert!(prepare_notebook_retry(
+						rejected_headers,
+						&BlockchainError::Backend("test backend error".into()),
+					)
+					.is_none());
+
+					let mut retry_digests =
+						Digestset::<NotebookVerifyError, AccountId>::try_from(digests).unwrap();
+					retry_digests.notebooks = retry_headers.notebook_digest;
+					System::initialize(
+						&1,
+						&H256::zero(),
+						&retry_digests.create_pre_runtime_digest(),
+					);
+					Ticks::on_initialize(1);
+					let retry_signed_headers = retry_headers
+						.signed_headers
+						.iter()
+						.map(|raw| SignedNotebookHeader::decode(&mut raw.0.as_slice()).unwrap())
+						.collect();
+					assert_ok!(Notebook::submit(RuntimeOrigin::none(), retry_signed_headers));
+					assert_eq!(
+						Notebook::latest_notebook_by_notary(),
+						BTreeMap::from([(1, (1, 1))])
+					);
+					assert_eq!(Notebook::notary_failed_audit_by_id(1), None);
+					return;
+				}
+
+				assert_ok!(Notebook::submit(RuntimeOrigin::none(), signed_headers));
+				assert_eq!(Notebook::latest_notebook_by_notary(), BTreeMap::from([(1, (1, 1))]));
+				assert_eq!(
+					Notebook::notary_failed_audit_by_id(1),
+					Some((2, 2, NotebookVerifyError::InvalidBlockVoteList))
+				);
+			});
+		}
+
+		restored_aux
+			.get_notary_audit_history(1)
+			.unwrap()
+			.mutate(|history| {
+				let raw = &mut history.get_mut(&2).unwrap().raw_signed_header.0;
+				raw.truncate(raw.len() - 64);
+			})
+			.unwrap();
+		let (headers, _) = restored_aux
+			.get_notary_notebooks_for_header(1, 0, &VotingSchedule::on_notebook_tick_state(2), 20)
+			.unwrap();
+		assert_eq!(headers.signed_headers.len(), 1);
+		assert_eq!(headers.notebook_digest.notebooks.len(), 1);
+		assert_eq!(headers.notebook_digest.notebooks[0].notebook_number, 1);
 	}
 
 	#[tokio::test]

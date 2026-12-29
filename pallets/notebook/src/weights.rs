@@ -6,6 +6,8 @@ use pallet_prelude::*;
 
 /// Weight functions needed for pallet_notebook.
 pub trait WeightInfo {
+	fn reject_notebook(b: u32) -> Weight;
+	fn schedule_minimum_notebook_version() -> Weight;
 	fn submit(n: u32) -> Weight;
 	fn submit_with_account_origins(a: u32) -> Weight;
 	fn submit_with_chain_transfers(t: u32) -> Weight;
@@ -40,6 +42,10 @@ where
 	ChainTransferLookupWeight: ChainTransferLookupWeightInfo,
 	TickProviderWeight: TickProviderWeightInfo,
 {
+	fn reject_notebook(b: u32) -> Weight {
+		Base::reject_notebook(b).saturating_add(TickProviderWeight::current_tick())
+	}
+
 	fn submit(n: u32) -> Weight {
 		Base::submit(n).saturating_add(
 			TickProviderWeight::current_tick().saturating_mul(n.saturating_add(1).into()),
@@ -54,6 +60,10 @@ where
 		Base::submit_with_chain_transfers(t).saturating_add(
 			ChainTransferLookupWeight::is_valid_transfer_to_localchain().saturating_mul(t.into()),
 		)
+	}
+
+	fn schedule_minimum_notebook_version() -> Weight {
+		Base::schedule_minimum_notebook_version().saturating_add(TickProviderWeight::current_tick())
 	}
 
 	fn unlock() -> Weight {
@@ -106,6 +116,12 @@ impl<T: crate::Config> NotebookProviderWeightInfo for ProviderWeightAdapter<T> {
 
 // For backwards compatibility and tests.
 impl WeightInfo for () {
+	fn reject_notebook(_b: u32) -> Weight {
+		Weight::zero()
+	}
+	fn schedule_minimum_notebook_version() -> Weight {
+		Weight::zero()
+	}
 	fn submit(_n: u32) -> Weight {
 		Weight::zero()
 	}

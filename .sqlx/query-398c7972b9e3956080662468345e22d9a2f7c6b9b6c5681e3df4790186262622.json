@@ -1,0 +1,34 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT value, last_changed_notebook, last_changed_tick FROM balance_tips WHERE key = $1 FOR UPDATE LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "value",
+        "type_info": "Bytea"
+      },
+      {
+        "ordinal": 1,
+        "name": "last_changed_notebook",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 2,
+        "name": "last_changed_tick",
+        "type_info": "Int4"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bytea"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "398c7972b9e3956080662468345e22d9a2f7c6b9b6c5681e3df4790186262622"
+}

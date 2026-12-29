@@ -380,6 +380,7 @@ impl NotebookRpcServer for NotaryServer {
 		self.disallow_notebook_after_audit_failure(notebook_number).await?;
 		let mut db = self.get_conn().await?;
 
+		let tick = NotebookHeaderStore::get_notebook_tick(&mut db, notebook_number).await?;
 		let merkle_proof = NotebookStore::get_balance_proof(
 			&mut *db,
 			self.notary_id,
@@ -388,7 +389,6 @@ impl NotebookRpcServer for NotaryServer {
 		)
 		.await?;
 
-		let tick = NotebookHeaderStore::get_notebook_tick(&mut db, notebook_number).await?;
 		Ok(BalanceProof {
 			notebook_number,
 			notary_id: self.notary_id,
@@ -638,6 +638,7 @@ mod tests {
 		RegisteredKeyStore::store_public(&mut *db, key, 0).await?;
 
 		let mut closer = NotebookCloser {
+			notebook_version_policy: Default::default(),
 			pool: pool.clone(),
 			notary_id: notary.notary_id,
 			keystore: keystore.clone(),
@@ -736,6 +737,7 @@ mod tests {
 		RegisteredKeyStore::store_public(&mut *db, notary_key, 1).await?;
 
 		let mut notebook_closer = NotebookCloser {
+			notebook_version_policy: Default::default(),
 			pool: pool.clone(),
 			notary_id: notary.notary_id,
 			keystore: keystore.clone(),

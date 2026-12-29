@@ -8,7 +8,8 @@ use argon_primitives::{
 		NotaryNotebookTickState, NotaryNotebookVoteDigestDetails, SignedHeaderBytes,
 	},
 	tick::Tick,
-	AccountId, NotaryId, NotebookAuditResult, NotebookHeaderData, NotebookNumber, VotingSchedule,
+	AccountId, NotaryId, NotebookAuditResult, NotebookHeaderData, NotebookNumber,
+	SignedNotebookHeader, VotingSchedule,
 };
 use argon_runtime::NotebookVerifyError;
 use codec::{Codec, Decode, Encode};
@@ -325,21 +326,16 @@ impl<B: BlockT, C: AuxStore + 'static> ArgonAux<B, C> {
 			if notebook_number <= latest_runtime_notebook_number || notebook.tick > notebook_tick {
 				continue;
 			}
-			if let Some(audit_failure) = &notebook.audit_first_failure {
+			if notebook.audit_first_failure.is_some() &&
+				SignedNotebookHeader::decode(&mut notebook.raw_signed_header.0.as_slice())
+					.is_err()
+			{
 				warn!(
-					"Not adding additional notebooks for notary {} due to audit failure {}",
-					notary_id, audit_failure
+					"Cannot report failed notebook {notebook_number} for notary {notary_id}: malformed signed header"
 				);
 				break;
 			}
 			let tick = notebook.tick;
-			if tick == notebook_tick {
-				let state = self.get_notebook_tick_state()?.get();
-				if let Some(at_tick) = state.get(&tick) {
-					tick_notebook = at_tick.notebook_key_details_by_notary.get(&notary_id).cloned();
-				}
-			}
-
 			notebook_count += 1;
 			headers.signed_headers.push(notebook.raw_signed_header.clone());
 			let res = headers.notebook_digest.notebooks.try_push(NotebookAuditResult {
@@ -351,6 +347,23 @@ impl<B: BlockT, C: AuxStore + 'static> ArgonAux<B, C> {
 			// if we can't push more notebooks, we stop
 			if res.is_err() {
 				break;
+			}
+
+			// Submit the failed audit so the runtime can lock the notary. Its votes and later
+			// notebooks must not participate in this block.
+			if let Some(audit_failure) = &notebook.audit_first_failure {
+				warn!(
+					"Not adding additional notebooks for notary {} due to audit failure {}",
+					notary_id, audit_failure
+				);
+				break;
+			}
+
+			if tick == notebook_tick {
+				let state = self.get_notebook_tick_state()?.get();
+				if let Some(at_tick) = state.get(&tick) {
+					tick_notebook = at_tick.notebook_key_details_by_notary.get(&notary_id).cloned();
+				}
 			}
 
 			if headers.signed_headers.len() >= max_notebooks as usize {

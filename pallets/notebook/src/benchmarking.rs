@@ -120,12 +120,82 @@ mod benchmarks {
 	use super::*;
 
 	#[benchmark]
+	fn reject_notebook(b: Linear<0, 5_242_880>) {
+		let current_tick = T::TickProvider::current_tick();
+		let notebook_tick = current_tick.saturating_sub(1);
+		seed_notary_history_with_max_depth::<T>(1, notebook_tick.saturating_sub(1));
+		let mut header = make_signed_header(1, 17, notebook_tick, 0, 0).header;
+		// Two-byte origins maximize per-item encoding work for a given input size. Dispatch
+		// charges the entire header, including fixed overhead, up to the 5 MiB block limit.
+		header.changed_account_origins =
+			BoundedVec::truncate_from(vec![
+				AccountOrigin { notebook_number: 0, account_uid: 0 };
+				(b / 2) as usize
+			]);
+		let header = Box::new(header);
+		let hash = header.hash();
+		NotariesLockedForFailedAudit::<T>::insert(
+			1,
+			(17, notebook_tick, NotebookVerifyError::InvalidBlockVoteList),
+		);
+		LockedNotaryReadyForReprocess::<T>::insert(1, 17);
+
+		#[block]
+		{
+			// Include the encoded-size traversal used to calculate this call's dispatch weight.
+			core::hint::black_box(header.encoded_size());
+			NotebookPallet::<T>::reject_notebook(RawOrigin::Root.into(), hash, header)
+				.expect("benchmark recovery header is authorized");
+		}
+
+		assert_eq!(LastNotebookDetailsByNotary::<T>::get(1)[0].0.notebook_number, 17);
+		assert!(!NotariesLockedForFailedAudit::<T>::contains_key(1));
+		assert_eq!(LockedNotaryReadyForReprocess::<T>::get(1), Some(17));
+		assert!(!NotebookChangedAccountsRootByNotary::<T>::contains_key(1, 17));
+	}
+
+	#[benchmark]
+	fn schedule_minimum_notebook_version() {
+		let effective_tick = T::TickProvider::current_tick().saturating_add(10);
+		MinimumNotebookVersion::<T>::put(argon_primitives::NotebookVersionPolicy {
+			minimum_version: 1,
+			scheduled: Some(argon_primitives::NotebookVersionRequirement {
+				version: 2,
+				effective_tick: 0,
+			}),
+		});
+		#[extrinsic_call]
+		_(RawOrigin::Root, argon_primitives::NOTEBOOK_VERSION, effective_tick);
+		assert_eq!(
+			MinimumNotebookVersion::<T>::get().scheduled,
+			Some(argon_primitives::NotebookVersionRequirement {
+				version: argon_primitives::NOTEBOOK_VERSION,
+				effective_tick
+			})
+		);
+	}
+
+	#[benchmark]
 	fn submit(n: Linear<1, 100>) {
 		let current_tick = T::TickProvider::current_tick();
+		MinimumNotebookVersion::<T>::put(argon_primitives::NotebookVersionPolicy {
+			minimum_version: 1,
+			scheduled: Some(argon_primitives::NotebookVersionRequirement {
+				version: 3,
+				effective_tick: current_tick.saturating_add(10),
+			}),
+		});
 		let notebook_tick = current_tick.saturating_sub(1);
 		let notebooks = (0..n)
 			.map(|index| make_signed_header(index.saturating_add(1), 1, notebook_tick, 0, 0))
 			.collect::<Vec<_>>();
+		// Reprocessing adds a marker removal to the normal submission path.
+		for notebook in &notebooks {
+			LockedNotaryReadyForReprocess::<T>::insert(
+				notebook.header.notary_id,
+				notebook.header.notebook_number,
+			);
+		}
 		let digest = notebook_digest(&notebooks);
 		ensure_required_digests::<T>(digest);
 
@@ -133,6 +203,7 @@ mod benchmarks {
 		submit(RawOrigin::None, notebooks);
 
 		assert_eq!(BlockNotebooks::<T>::get().notebooks.len(), n as usize);
+		assert_eq!(LockedNotaryReadyForReprocess::<T>::iter().count(), 0);
 	}
 
 	#[benchmark]
@@ -274,5 +345,13 @@ mod benchmarks {
 		}
 	}
 
-	impl_benchmark_test_suite!(NotebookPallet, crate::mock::new_test_ext(), crate::mock::Test);
+	impl_benchmark_test_suite!(
+		NotebookPallet,
+		{
+			let mut ext = crate::mock::new_test_ext();
+			ext.execute_with(|| crate::mock::CurrentTick::set(15));
+			ext
+		},
+		crate::mock::Test
+	);
 }

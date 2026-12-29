@@ -23,7 +23,7 @@ use sc_service::TaskManager;
 use sc_utils::mpsc::tracing_unbounded;
 use schnellru::{ByLength, LruMap};
 use sp_api::ProvideRuntimeApi;
-use sp_blockchain::HeaderBackend;
+use sp_blockchain::{Error as BlockchainError, HeaderBackend};
 use sp_consensus::{BlockOrigin, Environment, SelectChain, SyncOracle};
 use sp_keystore::{Keystore, KeystorePtr};
 use sp_runtime::traits::{Block as BlockT, Header};
@@ -127,7 +127,7 @@ pub fn run_block_builder_task<Block, BI, C, PF, A, SC, SO, JS, B>(
 		+ TickApis<Block>
 		+ BitcoinApis<Block, Balance>,
 	PF: Environment<Block> + Send + Sync + 'static,
-	PF::Proposer: sp_consensus::Proposer<Block>,
+	PF::Proposer: sp_consensus::Proposer<Block, Error = BlockchainError>,
 	A: Codec + Clone + MaxEncodedLen + PartialEq + Send + Sync + 'static,
 	SC: SelectChain<Block> + Clone + Send + Sync + 'static,
 	SO: SyncOracle + Clone + Send + Sync + 'static,

@@ -1,11 +1,15 @@
 use alloc::vec::Vec;
+use binary_merkle_tree::{merkle_proof_raw, merkle_root_raw, verify_proof, Leaf};
 use codec::{Decode, DecodeWithMemTracking, Encode, MaxEncodedLen};
 use polkadot_sdk::*;
 use scale_info::TypeInfo;
 use serde::{Deserialize, Serialize};
 use sp_core::{bounded::BoundedVec, ecdsa, ed25519, sr25519, ConstU32, H256};
 use sp_crypto_hashing::blake2_256;
-use sp_runtime::{traits::Verify, MultiSignature};
+use sp_runtime::{
+	traits::{BlakeTwo256, Verify},
+	MultiSignature,
+};
 
 #[cfg(feature = "std")]
 use sp_core::crypto::Pair;
@@ -15,7 +19,7 @@ use crate::serialize_unsafe_u128_as_string;
 
 use crate::{
 	notary::NotaryId, tick::Tick, AccountId, AccountOriginUid, AccountType, Note, NoteType,
-	NotebookNumber,
+	NotebookNumber, NOTEBOOK_VERSION_3,
 };
 
 #[derive(
@@ -144,7 +148,7 @@ pub struct BalanceProof {
 	/// The notebook where this proof can be verified
 	#[codec(compact)]
 	pub notebook_number: NotebookNumber,
-	/// The tick where this proof can be verified
+	/// Tick of the source notebook. New channel-hold leaves commit to it; older leaves do not.
 	#[codec(compact)]
 	pub tick: Tick,
 	/// The source balance being proven
@@ -203,6 +207,76 @@ pub struct BalanceTip {
 }
 
 impl BalanceTip {
+	/// Build notebook leaves without changing balance-record encoding. Version 3 pairs each held
+	/// balance with a tick node. Alignment nodes keep that tick adjacent in ordinary Merkle proofs.
+	pub fn merkle_leaves<'a>(
+		balances: impl IntoIterator<Item = &'a Self>,
+		notebook_tick: Tick,
+		notebook_version: u16,
+	) -> Vec<Vec<u8>> {
+		let mut leaves = Vec::new();
+		let tick_node = channel_hold_tick_node(notebook_tick);
+		for balance in balances {
+			if notebook_version < NOTEBOOK_VERSION_3 || balance.channel_hold_note.is_none() {
+				leaves.push(balance.encode());
+				continue;
+			}
+
+			if !leaves.len().is_multiple_of(2) {
+				leaves.push(tick_node.as_bytes().to_vec());
+			}
+			leaves.push(balance.encode());
+			leaves.push(tick_node.as_bytes().to_vec());
+		}
+		leaves
+	}
+
+	/// Commit ordinary balance hashes and raw tick nodes in the same Merkle root.
+	pub fn merkle_root(leaves: &[Vec<u8>]) -> H256 {
+		merkle_root_raw::<BlakeTwo256, _>(leaves.iter().map(|leaf| balance_merkle_node(leaf)))
+	}
+
+	/// Existing clients can verify these proofs against their unchanged balance records.
+	pub fn merkle_proof(leaves: &[Vec<u8>], leaf_index: u32) -> MerkleProof {
+		let proof = merkle_proof_raw::<BlakeTwo256, _>(
+			leaves.iter().map(|leaf| balance_merkle_node(leaf)),
+			leaf_index,
+		);
+		MerkleProof {
+			proof: BoundedVec::truncate_from(proof.proof),
+			number_of_leaves: proof.number_of_leaves,
+			leaf_index: proof.leaf_index,
+		}
+	}
+
+	/// Verify a balance against its notebook root. Older channels retain their original leaves;
+	/// that compatibility path cannot match a root committing a newer, tick-bound channel leaf.
+	pub fn verify_notebook_proof(
+		&self,
+		root: &H256,
+		proof: &MerkleProof,
+		notebook_tick: Tick,
+	) -> bool {
+		if !verify_proof::<BlakeTwo256, _, _>(
+			root,
+			proof.proof.to_vec(),
+			proof.number_of_leaves,
+			proof.leaf_index,
+			Leaf::Value(&self.encode()),
+		) {
+			return false;
+		}
+		if self.channel_hold_note.is_none() {
+			return true;
+		}
+		if let Some(node) = proof.proof.first() &&
+			node.as_bytes().starts_with(CHANNEL_HOLD_TICK_PREFIX)
+		{
+			return *node == channel_hold_tick_node(notebook_tick);
+		}
+		true
+	}
+
 	pub fn tip(&self) -> [u8; 32] {
 		Self::compute_tip(
 			self.change_number,
@@ -225,6 +299,22 @@ impl BalanceTip {
 	pub fn create_key(account_id: &AccountId, account_type: &AccountType) -> [u8; 32] {
 		blake2_256(&[account_id.as_ref(), &account_type.encode()[..]].concat())
 	}
+}
+
+const CHANNEL_HOLD_TICK_PREFIX: &[u8; 24] = b"ArgonChannelHoldTick-v3!";
+
+fn channel_hold_tick_node(tick: Tick) -> H256 {
+	let mut node = [0u8; 32];
+	node[..24].copy_from_slice(CHANNEL_HOLD_TICK_PREFIX);
+	node[24..].copy_from_slice(&tick.to_le_bytes());
+	node.into()
+}
+
+fn balance_merkle_node(leaf: &[u8]) -> H256 {
+	if leaf.len() == 32 && leaf.starts_with(CHANNEL_HOLD_TICK_PREFIX) {
+		return H256::from_slice(leaf);
+	}
+	blake2_256(leaf).into()
 }
 
 #[derive(Encode, Decode)]

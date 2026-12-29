@@ -1181,14 +1181,16 @@ impl BalanceSync {
 
     let latest_finalized = mainchain_client.latest_finalized_number().await?;
 
-    let notebook_number = sqlx::query_scalar!(
-      "SELECT notebook_number FROM notarizations WHERE id = ?",
+    let notarization = sqlx::query!(
+      "SELECT notebook_number, tick FROM notarizations WHERE id = ?",
       balance_change.notarization_id
     )
     .fetch_one(&mut *tx)
     .await?;
 
-    let Some(notebook_number) = notebook_number else {
+    let (Some(notebook_number), Some(notebook_tick)) =
+      (notarization.notebook_number, notarization.tick)
+    else {
       return Ok(());
     };
     let notebook_number = notebook_number as u32;
@@ -1212,6 +1214,7 @@ impl BalanceSync {
       balance_change,
       &account,
       change_root,
+      notebook_tick as Tick,
       latest_finalized,
     )
     .await?;
