@@ -1,5 +1,19 @@
 # Changelog
 
+## [v1.8.5](https://github.com/argonprotocol/mainchain/compare/v1.8.4...83da2d78c972d591a8e1143731422be3b9f6a101) (2026-12-29)
+
+### Features
+
+* allow Liquid actions during pending paydowns
+([5d37395](https://github.com/argonprotocol/mainchain/commit/5d373954b6ec424322f01e2b5027d9cfd431ad1c))
+
+### Fixes
+
+* validate notebooks and recover blocked notaries
+([c67e1a3](https://github.com/argonprotocol/mainchain/commit/c67e1a35cd786f81b5b847dd9e928d4f764a2722))
+* name the return type for fission portions
+([1d738e7](https://github.com/argonprotocol/mainchain/commit/1d738e718b7c4b61c8904d5f02ad79daf59f2534))
+
 ## [v1.8.4](https://github.com/argonprotocol/mainchain/compare/v1.8.3...v1.8.4) (2026-12-21)
 
 ### Fixes

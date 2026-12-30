@@ -1,5 +1,12 @@
 # Changelog
 
+## [v1.8.5](https://github.com/argonprotocol/mainchain/compare/v1.8.4...83da2d78c972d591a8e1143731422be3b9f6a101) (2026-12-29)
+
+### Fixes
+
+* validate notebooks and recover blocked notaries
+([c67e1a3](https://github.com/argonprotocol/mainchain/commit/c67e1a35cd786f81b5b847dd9e928d4f764a2722))
+
 ## [v1.8.4](https://github.com/argonprotocol/mainchain/compare/v1.8.3...v1.8.4) (2026-12-21)
 
 ## [v1.8.3](https://github.com/argonprotocol/mainchain/compare/v1.8.2...v1.8.3) (2026-12-21)
