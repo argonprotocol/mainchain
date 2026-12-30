@@ -37,7 +37,47 @@ pub type NotebookNumber = u32;
 
 pub const NOTEBOOK_VERSION_1: u16 = 1;
 pub const NOTEBOOK_VERSION_2: u16 = 2;
-pub const NOTEBOOK_VERSION: u16 = NOTEBOOK_VERSION_1;
+/// Adds channel-hold tick nodes and final-vote aggregates, retaining version 1 secret timing.
+pub const NOTEBOOK_VERSION_3: u16 = 3;
+pub const NOTEBOOK_VERSION: u16 = NOTEBOOK_VERSION_3;
+
+/// A version deadline shared by governance, notebook audit and notary production.
+#[derive(
+	Clone, PartialEq, Eq, Encode, Decode, DecodeWithMemTracking, Debug, TypeInfo, MaxEncodedLen,
+)]
+pub struct NotebookVersionRequirement {
+	/// Minimum accepted format from the specified notebook tick onward.
+	pub version: u16,
+	/// Notebook tick at which the requirement begins, including notebooks submitted later.
+	pub effective_tick: Tick,
+}
+
+#[derive(
+	Clone, PartialEq, Eq, Encode, Decode, DecodeWithMemTracking, Debug, TypeInfo, MaxEncodedLen,
+)]
+pub struct NotebookVersionPolicy {
+	/// Compatibility floor retained when governance schedules the next upgrade.
+	pub minimum_version: u16,
+	/// The next version requirement, resolved using the notebook's tick rather than arrival time.
+	pub scheduled: Option<NotebookVersionRequirement>,
+}
+
+impl Default for NotebookVersionPolicy {
+	fn default() -> Self {
+		Self { minimum_version: NOTEBOOK_VERSION_1, scheduled: None }
+	}
+}
+
+impl NotebookVersionPolicy {
+	pub fn required_version_at(&self, notebook_tick: Tick) -> u16 {
+		if let Some(requirement) = &self.scheduled &&
+			notebook_tick >= requirement.effective_tick
+		{
+			return requirement.version;
+		}
+		self.minimum_version
+	}
+}
 
 pub const NOTEBOOK_PARENT_SECRET_REVEAL_DELAY_V1: NotebookNumber = 1;
 pub const NOTEBOOK_PARENT_SECRET_REVEAL_DELAY_V2: NotebookNumber = 10;
@@ -233,7 +273,8 @@ pub struct NotebookHeader {
 	/// Leafs are in order of account_id,account_type and must occur only once.
 	/// Nodes contain the account id, account_type, nonce, balance and account origin.
 	/// If a node is in the balance changes twice, only the last entry will be used.
-	/// Nodes are encoded as Scale and hashed with Blake2 256
+	/// Balance records are Scale encoded and hashed with Blake2 256. Version 3 pairs held
+	/// balances with raw tick nodes so existing clients can verify their unchanged records.
 	pub changed_accounts_root: H256,
 	/// All ids (AccountOrigins) that are changed in this notebook.
 	pub changed_account_origins: BoundedVec<AccountOrigin, ConstU32<{ u32::MAX }>>,

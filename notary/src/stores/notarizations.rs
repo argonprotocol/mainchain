@@ -192,6 +192,7 @@ impl NotarizationsStore {
 			None,
 			ticker.channel_hold_expiration_ticks,
 		)?;
+		initial_allocation_result.verify_taxes()?;
 		verify_changeset_signatures(&changes)?;
 
 		let mut voted_blocks = BTreeSet::new();
@@ -259,7 +260,7 @@ impl NotarizationsStore {
 				change.previous_balance_proof.as_ref().map(|p| p.balance).unwrap_or(0);
 
 			let prev_channel_hold_note = change.channel_hold_note;
-			BalanceTipStore::lock(
+			let locked_tip = BalanceTipStore::lock(
 				&mut tx,
 				&account_id,
 				account_type,
@@ -273,6 +274,12 @@ impl NotarizationsStore {
 			.await?;
 
 			if let Some(proof) = change.previous_balance_proof {
+				let stored = locked_tip.as_ref().ok_or(Error::InvalidBalanceProof)?;
+				ensure!(
+					proof.notebook_number == stored.notebook_number,
+					Error::InvalidBalanceProof
+				);
+				ensure!(proof.tick == stored.tick, Error::InvalidBalanceProof);
 				let proof_tip = BalanceTip {
 					account_id: account_id.clone(),
 					account_type,
@@ -315,12 +322,25 @@ impl NotarizationsStore {
 							&mut *tx,
 							&proof_tip,
 							proof.notebook_number,
+							proof.tick,
 							notebook_proof
 						)
 						.await?,
 						Error::InvalidBalanceProof
 					);
 				}
+			} else if change_number > 1 {
+				// Complete later updates to a new account using the tip validated above.
+				let stored = locked_tip.ok_or(Error::InvalidBalanceProof)?;
+				changes_with_proofs[change_index as usize].previous_balance_proof =
+					Some(BalanceProof {
+						notary_id,
+						notebook_number: stored.notebook_number,
+						tick: stored.tick,
+						balance: previous_balance,
+						account_origin: account_origin.clone(),
+						notebook_proof: None,
+					});
 			}
 
 			let mut channel_hold_note = None;
@@ -472,14 +492,311 @@ mod tests {
 	use polkadot_sdk::*;
 	use sp_core::{bounded_vec, ed25519::Signature};
 	use sp_keyring::Sr25519Keyring::{Bob, Ferdie};
+	use sp_keystore::{testing::MemoryKeystore, Keystore};
 	use sqlx::PgPool;
+	use substrate_prometheus_endpoint::Registry;
 
+	use argon_notary_audit::VerifyError;
 	use argon_primitives::{
-		AccountType, AccountType::Deposit, BalanceChange, BlockVote, Domain, DomainTopLevel,
-		Notarization, Note, NoteType,
+		tick::Ticker, AccountOrigin, AccountType, AccountType::Deposit, BalanceChange,
+		BalanceProof, BalanceTip, BlockVote, Domain, DomainTopLevel, Notarization, Note, NoteType,
 	};
 
-	use crate::stores::notarizations::NotarizationsStore;
+	use crate::{
+		notary_metrics::NotaryMetrics,
+		notebook_closer::NOTARY_KEYID,
+		stores::{
+			balance_tip::BalanceTipStore,
+			chain_transfer::ChainTransferStore,
+			notarizations::NotarizationsStore,
+			notebook::NotebookStore,
+			notebook_header::NotebookHeaderStore,
+			notebook_status::{NotebookFinalizationStep, NotebookStatusStore},
+			registered_key::RegisteredKeyStore,
+		},
+		Error,
+	};
+
+	#[sqlx::test]
+	async fn test_apply_validates_previous_balance_proofs(pool: PgPool) -> anyhow::Result<()> {
+		NotebookHeaderStore::create(&mut *pool.acquire().await?, 1, 1, 10, 0).await?;
+		ChainTransferStore::record_transfer_to_local_from_block(
+			&pool,
+			1,
+			100,
+			&Bob.to_account_id(),
+			1,
+			1000,
+		)
+		.await?;
+		let creation = BalanceChange {
+			account_id: Bob.to_account_id(),
+			account_type: Deposit,
+			change_number: 1,
+			balance: 0,
+			previous_balance_proof: None,
+			channel_hold_note: None,
+			notes: bounded_vec![],
+			signature: Signature::from_raw([0u8; 64]).into(),
+		}
+		.sign(Bob.pair())
+		.clone();
+		let mut deposit = creation.clone();
+		deposit.change_number = 2;
+		deposit.balance = 1000;
+		deposit.notes =
+			bounded_vec![Note::create(1000, NoteType::ClaimFromMainchain { transfer_id: 1 })];
+		deposit.sign(Bob.pair());
+
+		let result = NotarizationsStore::apply(
+			&pool,
+			1,
+			&Ferdie.to_account_id(),
+			&Ticker::new(60_000, 2),
+			&NotaryMetrics::new(&Registry::new())?,
+			vec![creation, deposit],
+			vec![],
+			vec![],
+		)
+		.await?;
+		let origin = AccountOrigin {
+			notebook_number: result.notebook_number,
+			account_uid: result.new_account_origins[0].account_uid,
+		};
+		let notarizations = NotarizationsStore::get_for_notebook(&pool, 1).await?;
+		assert_eq!(notarizations.len(), 1);
+		let stored_changes = &notarizations[0].balance_changes;
+		assert!(stored_changes[0].previous_balance_proof.is_none());
+		assert_eq!(
+			stored_changes[1].previous_balance_proof,
+			Some(BalanceProof {
+				notary_id: 1,
+				notebook_number: 1,
+				tick: 10,
+				balance: 0,
+				account_origin: origin.clone(),
+				notebook_proof: None,
+			})
+		);
+		assert!(stored_changes[1].verify_signature());
+		let tip =
+			BalanceTipStore::get_tip(&mut *pool.acquire().await?, &Bob.to_account_id(), Deposit)
+				.await?;
+		assert_eq!(tip.balance_tip, BalanceTip::compute_tip(2, 1000, origin.clone(), None).into());
+
+		let keystore = MemoryKeystore::new();
+		let public = keystore.ed25519_generate_new(NOTARY_KEYID, None)?;
+		let mut tx = pool.begin().await?;
+		RegisteredKeyStore::store_public(&mut *tx, public, 1).await?;
+		NotebookStatusStore::next_step(&mut *tx, 1, NotebookFinalizationStep::Open).await?;
+		NotebookStore::close_notebook(
+			&mut tx,
+			1,
+			10,
+			public,
+			Ferdie.to_account_id(),
+			&keystore.into(),
+		)
+		.await?;
+		NotebookHeaderStore::create(&mut tx, 1, 2, 20, 0).await?;
+		tx.commit().await?;
+		let proof_tip = BalanceTip {
+			account_id: Bob.to_account_id(),
+			account_type: Deposit,
+			change_number: 2,
+			balance: 1000,
+			account_origin: origin.clone(),
+			channel_hold_note: None,
+		};
+		let notebook_proof = NotebookStore::get_balance_proof(&pool, 1, 1, &proof_tip).await?;
+		let mut update = BalanceChange {
+			account_id: Bob.to_account_id(),
+			account_type: Deposit,
+			change_number: 3,
+			balance: 1000,
+			previous_balance_proof: Some(BalanceProof {
+				notary_id: 1,
+				notebook_number: 1,
+				tick: 10,
+				balance: 1000,
+				account_origin: origin,
+				notebook_proof: None,
+			}),
+			channel_hold_note: None,
+			notes: bounded_vec![],
+			signature: Signature::from_raw([0u8; 64]).into(),
+		};
+		update.sign(Bob.pair());
+		let ticker = Ticker::new(60_000, 2);
+		let metrics = NotaryMetrics::new(&Registry::new())?;
+
+		for notebook_proof in [None, Some(notebook_proof)] {
+			for (notebook_number, tick) in [(2, 10), (0, 10), (3, 10), (1, 9), (1, 11)] {
+				let mut invalid = update.clone();
+				let previous = invalid.previous_balance_proof.as_mut().unwrap();
+				previous.notebook_number = notebook_number;
+				previous.tick = tick;
+				previous.notebook_proof = notebook_proof.clone();
+				assert_eq!(
+					NotarizationsStore::apply(
+						&pool,
+						1,
+						&Ferdie.to_account_id(),
+						&ticker,
+						&metrics,
+						vec![invalid],
+						vec![],
+						vec![],
+					)
+					.await
+					.unwrap_err(),
+					Error::InvalidBalanceProof
+				);
+			}
+		}
+		assert!(NotarizationsStore::get_for_notebook(&pool, 2).await?.is_empty());
+		assert_eq!(
+			BalanceTipStore::get_tip(&mut *pool.acquire().await?, &Bob.to_account_id(), Deposit)
+				.await?,
+			tip
+		);
+
+		NotarizationsStore::apply(
+			&pool,
+			1,
+			&Ferdie.to_account_id(),
+			&ticker,
+			&metrics,
+			vec![update.clone()],
+			vec![],
+			vec![],
+		)
+		.await?;
+		let notarizations = NotarizationsStore::get_for_notebook(&pool, 2).await?;
+		let previous = notarizations[0].balance_changes[0].previous_balance_proof.as_ref().unwrap();
+		assert!(
+			NotebookStore::is_valid_proof(
+				&pool,
+				&proof_tip,
+				1,
+				10,
+				previous.notebook_proof.as_ref().unwrap()
+			)
+			.await?
+		);
+
+		update.change_number = 4;
+		let previous = update.previous_balance_proof.as_mut().unwrap();
+		previous.notebook_number = 2;
+		previous.tick = 20;
+		update.sign(Bob.pair());
+		NotarizationsStore::apply(
+			&pool,
+			1,
+			&Ferdie.to_account_id(),
+			&ticker,
+			&metrics,
+			vec![update],
+			vec![],
+			vec![],
+		)
+		.await?;
+		assert_eq!(NotarizationsStore::get_for_notebook(&pool, 2).await?.len(), 2);
+		Ok(())
+	}
+
+	#[sqlx::test]
+	async fn test_apply_requires_transfer_tax(pool: PgPool) -> anyhow::Result<()> {
+		NotebookHeaderStore::create(&mut *pool.acquire().await?, 1, 1, 1, 0).await?;
+		ChainTransferStore::record_transfer_to_local_from_block(
+			&pool,
+			1,
+			100,
+			&Bob.to_account_id(),
+			1,
+			1000,
+		)
+		.await?;
+		let ticker = Ticker::new(60_000, 2);
+		let metrics = NotaryMetrics::new(&Registry::new())?;
+		let sender = BalanceChange {
+			account_id: Bob.to_account_id(),
+			account_type: Deposit,
+			change_number: 1,
+			balance: 0,
+			previous_balance_proof: None,
+			channel_hold_note: None,
+			notes: bounded_vec![
+				Note::create(1000, NoteType::ClaimFromMainchain { transfer_id: 1 }),
+				Note::create(1000, NoteType::Send { to: None }),
+			],
+			signature: Signature::from_raw([0u8; 64]).into(),
+		}
+		.sign(Bob.pair())
+		.clone();
+
+		for tax in [0, 199, 200] {
+			let mut recipient = BalanceChange {
+				account_id: Ferdie.to_account_id(),
+				account_type: Deposit,
+				change_number: 1,
+				balance: 1000 - tax,
+				previous_balance_proof: None,
+				channel_hold_note: None,
+				notes: bounded_vec![Note::create(1000, NoteType::Claim)],
+				signature: Signature::from_raw([0u8; 64]).into(),
+			};
+			if tax > 0 {
+				recipient.notes.try_push(Note::create(tax, NoteType::Tax)).unwrap();
+			}
+			recipient.sign(Ferdie.pair());
+			let mut changes = vec![sender.clone(), recipient];
+			if tax > 0 {
+				changes.push(
+					BalanceChange {
+						account_id: Ferdie.to_account_id(),
+						account_type: AccountType::Tax,
+						change_number: 1,
+						balance: tax,
+						previous_balance_proof: None,
+						channel_hold_note: None,
+						notes: bounded_vec![Note::create(tax, NoteType::Claim)],
+						signature: Signature::from_raw([0u8; 64]).into(),
+					}
+					.sign(Ferdie.pair())
+					.clone(),
+				);
+			}
+
+			let result = NotarizationsStore::apply(
+				&pool,
+				1,
+				&Bob.to_account_id(),
+				&ticker,
+				&metrics,
+				changes,
+				vec![],
+				vec![],
+			)
+			.await;
+			let notarizations = NotarizationsStore::get_for_notebook(&pool, 1).await?;
+			if tax < 200 {
+				assert_eq!(
+					result.unwrap_err(),
+					Error::BalanceChangeVerifyError(VerifyError::InsufficientTaxIncluded {
+						account_id: Ferdie.to_account_id(),
+						tax_sent: tax,
+						tax_owed: 200,
+					})
+				);
+				assert!(notarizations.is_empty());
+			} else {
+				assert_eq!(result?.notebook_number, 1);
+				assert_eq!(notarizations.len(), 1);
+			}
+		}
+		Ok(())
+	}
 
 	#[sqlx::test]
 	async fn test_storage(pool: PgPool) -> anyhow::Result<()> {

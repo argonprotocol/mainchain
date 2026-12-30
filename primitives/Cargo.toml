@@ -48,6 +48,7 @@ polkadot-sdk.features = [
     "sp-arithmetic",
     "sp-core",
     "sp-crypto-hashing",
+    "binary-merkle-tree",
     "frame-support-procedural",
     "frame-support",
 ]

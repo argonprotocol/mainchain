@@ -1,6 +1,7 @@
 #![cfg_attr(not(feature = "std"), no_std)]
 extern crate alloc;
 
+use alloc::boxed::Box;
 pub use argon_notary_audit::VerifyError as NotebookVerifyError;
 pub use pallet::*;
 use pallet_prelude::*;
@@ -34,8 +35,9 @@ pub mod pallet {
 		notebook::{AccountOrigin, Notebook, NotebookHeader},
 		AccountOriginUid, BlockSealSpecProvider, BlockVote, ChainTransfer, ChainTransferLookup,
 		Digestset, NotebookDigest as NotebookDigestT, NotebookEventHandler, NotebookProvider,
-		NotebookSecret, NotebookSecretHash, SignedNotebookHeader, TickProvider,
-		TransferToLocalchainId, VotingSchedule,
+		NotebookSecret, NotebookSecretHash, NotebookVersionPolicy, NotebookVersionRequirement,
+		SignedNotebookHeader, TickProvider, TransferToLocalchainId, VotingSchedule,
+		NOTEBOOK_VERSION,
 	};
 
 	type NotebookDigest = NotebookDigestT<NotebookVerifyError>;
@@ -67,6 +69,11 @@ pub mod pallet {
 	}
 
 	const MAX_NOTEBOOK_DETAILS_PER_NOTARY: u32 = 16;
+
+	/// One global compatibility floor and scheduled version deadline, independent of notebook
+	/// volume.
+	#[pallet::storage]
+	pub type MinimumNotebookVersion<T: Config> = StorageValue<_, NotebookVersionPolicy, ValueQuery>;
 
 	/// Double storage map of notary id + notebook # to the change root
 	#[pallet::storage]
@@ -139,6 +146,16 @@ pub mod pallet {
 			notary_id: NotaryId,
 			notebook_number: NotebookNumber,
 		},
+		MinimumNotebookVersionScheduled {
+			version: u16,
+			effective_tick: Tick,
+		},
+		/// Governance advanced past this exact notebook without accepting its financial state.
+		NotebookRejected {
+			notary_id: NotaryId,
+			notebook_number: NotebookNumber,
+			notebook_hash: H256,
+		},
 	}
 
 	#[pallet::error]
@@ -167,12 +184,22 @@ pub mod pallet {
 		InternalError,
 		/// A notebook was submitted for a notary that failed audit, which is not allowed
 		NotebookSubmittedForLockedNotary,
-		/// Invalid reprocess notebook
+		/// The notebook precedes the pending reprocessing boundary.
 		InvalidReprocessNotebook,
 		/// Invalid notary operator
 		InvalidNotaryOperator,
 		/// Invalid notebook submission tick
 		InvalidNotebookSubmissionTick,
+		/// A successful audit was claimed for a version forbidden at this notebook's tick.
+		InvalidNotebookVersion,
+		/// Governance requested an unknown format or a version no higher than the active minimum.
+		InvalidMinimumNotebookVersion,
+		/// A new deadline must be later than the current chain tick.
+		NotebookVersionDeadlineNotFuture,
+		/// The recovery header does not hash to the notebook hash authorized by governance.
+		InvalidNotebookHeaderHash,
+		/// The recovery header differs from the recorded failure's notebook number or tick.
+		NotebookDoesNotMatchFailure,
 	}
 
 	#[pallet::hooks]
@@ -248,6 +275,7 @@ pub mod pallet {
 			);
 
 			let current_tick = T::TickProvider::current_tick();
+			let version_requirements = MinimumNotebookVersion::<T>::get();
 			let mut notebooks = notebooks;
 			notebooks.sort_by(|a, b| a.header.notebook_number.cmp(&b.header.notebook_number));
 
@@ -267,11 +295,12 @@ pub mod pallet {
 					!Self::is_notary_locked_at_tick(notary_id, header.tick),
 					Error::<T>::NotebookSubmittedForLockedNotary
 				);
-				if let Some(reprocess_notebook_number) =
-					LockedNotaryReadyForReprocess::<T>::get(notary_id)
-				{
+				let reprocess_notebook_number = LockedNotaryReadyForReprocess::<T>::get(notary_id);
+				if let Some(reprocess_notebook_number) = reprocess_notebook_number {
+					// Rejection may already have advanced past this boundary. Ordering still
+					// requires the next notebook, which must be audited before recovery ends.
 					ensure!(
-						reprocess_notebook_number == notebook_number,
+						notebook_number >= reprocess_notebook_number,
 						Error::<T>::InvalidReprocessNotebook
 					);
 				}
@@ -314,9 +343,17 @@ pub mod pallet {
 				);
 
 				if did_pass_audit {
+					ensure!(
+						header.version >= version_requirements.required_version_at(header.tick),
+						Error::<T>::InvalidNotebookVersion
+					);
+					ensure!(header.version <= NOTEBOOK_VERSION, Error::<T>::InvalidNotebookVersion);
 					T::EventHandler::notebook_submitted(&header);
 
 					Self::process_notebook(header);
+					if reprocess_notebook_number.is_some() {
+						LockedNotaryReadyForReprocess::<T>::remove(notary_id);
+					}
 				}
 				trace!(
 					?notary_id,
@@ -346,6 +383,102 @@ pub mod pallet {
 					notebook_number,
 				});
 			}
+			Ok(())
+		}
+
+		/// Require a new format from a notebook tick onward. Replacing a deadline preserves the
+		/// minimum already required at the time governance changes the setting.
+		#[pallet::call_index(2)]
+		#[pallet::weight((T::WeightInfo::schedule_minimum_notebook_version(), DispatchClass::Operational))]
+		pub fn schedule_minimum_notebook_version(
+			origin: OriginFor<T>,
+			version: u16,
+			effective_tick: Tick,
+		) -> DispatchResult {
+			ensure_root(origin)?;
+			let current_tick = T::TickProvider::current_tick();
+			ensure!(effective_tick > current_tick, Error::<T>::NotebookVersionDeadlineNotFuture);
+			ensure!(version <= NOTEBOOK_VERSION, Error::<T>::InvalidMinimumNotebookVersion);
+
+			let mut policy = MinimumNotebookVersion::<T>::get();
+			let active_version = policy.required_version_at(current_tick);
+			ensure!(version > active_version, Error::<T>::InvalidMinimumNotebookVersion);
+			policy.minimum_version = active_version;
+			policy.scheduled = Some(NotebookVersionRequirement { version, effective_tick });
+			MinimumNotebookVersion::<T>::put(policy);
+			Self::deposit_event(Event::MinimumNotebookVersionScheduled { version, effective_tick });
+			Ok(())
+		}
+
+		/// Reject the next notebook using its original header and governance-approved hash.
+		/// Root authorizes this exceptional rejection; no successful audit or financial effects
+		/// are claimed. Retain only the commitments needed to audit the following notebook.
+		/// A lock is optional because an author may have withheld the failed notebook entirely.
+		/// Governance must verify that later notebooks remain valid without the rejected state.
+		#[pallet::call_index(3)]
+		#[pallet::weight((T::WeightInfo::reject_notebook(header.encoded_size() as u32), DispatchClass::Operational))]
+		pub fn reject_notebook(
+			origin: OriginFor<T>,
+			notebook_hash: H256,
+			header: Box<NotebookHeader>,
+		) -> DispatchResult {
+			ensure_root(origin)?;
+			ensure!(header.hash() == notebook_hash, Error::<T>::InvalidNotebookHeaderHash);
+			ensure!(
+				header.tick < T::TickProvider::current_tick(),
+				Error::<T>::InvalidNotebookSubmissionTick
+			);
+			Self::verify_notebook_order(&header)?;
+
+			let notary_id = header.notary_id;
+			let notebook_number = header.notebook_number;
+			if let Some((failed_notebook, failed_tick, _)) =
+				NotariesLockedForFailedAudit::<T>::get(notary_id)
+			{
+				ensure!(
+					notebook_number == failed_notebook,
+					Error::<T>::NotebookDoesNotMatchFailure
+				);
+				ensure!(header.tick == failed_tick, Error::<T>::NotebookDoesNotMatchFailure);
+			}
+			if let Some(reprocess_notebook) = LockedNotaryReadyForReprocess::<T>::get(notary_id) {
+				ensure!(
+					notebook_number >= reprocess_notebook,
+					Error::<T>::InvalidReprocessNotebook
+				);
+			}
+
+			LastNotebookDetailsByNotary::<T>::try_mutate(notary_id, |history| {
+				if history.is_full() {
+					history.pop();
+				}
+				history
+					.try_insert(
+						0,
+						(
+							NotaryNotebookKeyDetails {
+								notebook_number,
+								tick: header.tick,
+								block_votes_root: header.block_votes_root,
+								secret_hash: header.secret_hash,
+								// A rejected notebook contributes neither votes nor a voting-key
+								// reveal.
+								parent_secret: None,
+							},
+							false,
+						),
+					)
+					.map_err(|_| Error::<T>::InternalError)
+			})?;
+			NotariesLockedForFailedAudit::<T>::remove(notary_id);
+			// Existing nodes discard cached audits from the failed notebook before continuing
+			// beyond the new checkpoint. The first accepted successor completes reprocessing.
+			LockedNotaryReadyForReprocess::<T>::insert(notary_id, notebook_number);
+			Self::deposit_event(Event::NotebookRejected {
+				notary_id,
+				notebook_number,
+				notebook_hash,
+			});
 			Ok(())
 		}
 	}
@@ -638,6 +771,15 @@ pub mod pallet {
 				notebook.header.version == requested_version,
 				NotebookVerifyError::InvalidNotebookVersion
 			);
+			let requirements = MinimumNotebookVersion::<T>::get();
+			ensure!(
+				requested_version >= requirements.required_version_at(notebook.header.tick),
+				NotebookVerifyError::InvalidNotebookVersion
+			);
+			ensure!(
+				requested_version <= NOTEBOOK_VERSION,
+				NotebookVerifyError::InvalidNotebookVersion
+			);
 			ensure!(
 				notebook.header.hash() == header_hash,
 				NotebookVerifyError::InvalidNotebookHeaderHash
@@ -825,6 +967,7 @@ pub mod pallet {
 			BlockNotebooks::<T>::get()
 				.notebooks
 				.iter()
+				.filter(|notebook| notebook.audit_first_failure.is_none())
 				.map(|n| (n.notary_id, n.notebook_number, n.tick))
 				.collect()
 		}

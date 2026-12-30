@@ -6,7 +6,7 @@ use alloc::{
 	collections::{btree_map::BTreeMap, btree_set::BTreeSet},
 	vec::Vec,
 };
-use binary_merkle_tree::{merkle_root, verify_proof, Leaf};
+use binary_merkle_tree::merkle_root;
 use codec::{Decode, DecodeWithMemTracking, Encode, MaxEncodedLen};
 use polkadot_sdk::*;
 use serde::{Deserialize, Serialize};
@@ -21,7 +21,7 @@ use argon_primitives::{
 	BalanceChange, BalanceProof, BalanceTip, BlockVote, ChainTransfer, DomainHash,
 	LocalchainAccountId, NewAccountOrigin, NotaryId, Note, NoteType, Notebook, NotebookHeader,
 	NotebookNumber, TransferToLocalchainId, ABSOLUTE_TAX_VOTE_MINIMUM, CHANNEL_HOLD_CLAWBACK_TICKS,
-	DOMAIN_LEASE_COST, MINIMUM_CHANNEL_HOLD_SETTLEMENT, TAX_PERCENT_BASE,
+	DOMAIN_LEASE_COST, MINIMUM_CHANNEL_HOLD_SETTLEMENT, NOTEBOOK_VERSION_3, TAX_PERCENT_BASE,
 };
 
 pub use crate::error::VerifyError;
@@ -111,6 +111,15 @@ pub fn notebook_verify<T: NotebookHistoryLookup>(
 
 	ensure!(!state.block_votes.is_empty(), VerifyError::NoDefaultBlockVote);
 
+	let vote_totals = if header.version >= NOTEBOOK_VERSION_3 {
+		BlockVote::calculate_power_and_blocks(state.block_votes.values())
+	} else {
+		BlockVote::calculate_power_and_blocks(
+			notebook.notarizations.iter().flat_map(|notarization| &notarization.block_votes),
+		)
+	};
+	let (block_power, blocks_voted_on) = vote_totals.ok_or(VerifyError::InvalidBlockVotingPower)?;
+
 	ensure!(
 		state.chain_transfers == header.chain_transfers.to_vec(),
 		VerifyError::InvalidChainTransfersList
@@ -121,7 +130,7 @@ pub fn notebook_verify<T: NotebookHistoryLookup>(
 	);
 	ensure!(state.tax == header.tax, VerifyError::InvalidHeaderTaxRecorded);
 	ensure!(
-		state.get_merkle_root() == header.changed_accounts_root,
+		state.get_merkle_root(header.tick, header.version) == header.changed_accounts_root,
 		VerifyError::InvalidBalanceChangeRoot
 	);
 	ensure!(
@@ -132,9 +141,9 @@ pub fn notebook_verify<T: NotebookHistoryLookup>(
 		state.block_votes.len() == header.block_votes_count as usize,
 		VerifyError::InvalidBlockVotesCount
 	);
-	ensure!(state.block_power == header.block_voting_power, VerifyError::InvalidBlockVotingPower);
+	ensure!(block_power == header.block_voting_power, VerifyError::InvalidBlockVotingPower);
 	ensure!(
-		state.blocks_voted_on == BTreeSet::from_iter(header.blocks_with_votes.clone()),
+		blocks_voted_on == BTreeSet::from_iter(header.blocks_with_votes.clone()),
 		VerifyError::InvalidBlockVoteList
 	);
 
@@ -153,9 +162,7 @@ struct NotebookVerifyState {
 	block_votes: BTreeMap<(AccountId, u32), BlockVote>,
 	seen_transfers_in: BTreeSet<(AccountId, TransferToLocalchainId)>,
 	new_account_origins: BTreeMap<LocalchainAccountId, AccountOriginUid>,
-	blocks_voted_on: BTreeSet<H256>,
 	did_use_default_vote: bool,
-	block_power: u128,
 	tax: u128,
 }
 
@@ -186,7 +193,7 @@ impl NotebookVerifyState {
 		change_state: BalanceChangesetState,
 	) -> anyhow::Result<(), VerifyError> {
 		for (_, amount) in change_state.tax_created_per_account {
-			self.tax += amount;
+			self.tax = self.tax.checked_add(amount).ok_or(VerifyError::InvalidHeaderTaxRecorded)?;
 		}
 		Ok(())
 	}
@@ -206,10 +213,13 @@ impl NotebookVerifyState {
 		Ok(())
 	}
 
-	pub fn get_merkle_root(&self) -> H256 {
-		let merkle_leafs = self.final_balances.values().map(|v| v.encode()).collect::<Vec<_>>();
-
-		merkle_root::<BlakeTwo256, _>(merkle_leafs)
+	pub fn get_merkle_root(&self, notebook_tick: Tick, notebook_version: u16) -> H256 {
+		let leaves = BalanceTip::merkle_leaves(
+			self.final_balances.values(),
+			notebook_tick,
+			notebook_version,
+		);
+		BalanceTip::merkle_root(&leaves)
 	}
 
 	pub fn get_block_votes_root(&self) -> H256 {
@@ -248,13 +258,9 @@ pub(crate) fn track_block_votes(
 	block_votes: &Vec<BlockVote>,
 ) -> anyhow::Result<(), VerifyError> {
 	for block_vote in block_votes {
-		if !block_vote.is_proxy_vote() {
-			state.blocks_voted_on.insert(block_vote.block_hash);
-		}
 		state
 			.block_votes
 			.insert((block_vote.account_id.clone(), block_vote.index), block_vote.clone());
-		state.block_power = state.block_power.saturating_add(block_vote.power);
 
 		if block_vote.is_default_vote() {
 			ensure!(!state.did_use_default_vote, VerifyError::InvalidDefaultBlockVote);
@@ -322,14 +328,13 @@ fn verify_balance_sources<T: NotebookHistoryLookup>(
 				});
 			}
 		} else {
-			let proof = change
-				.previous_balance_proof
-				.as_ref()
-				.expect("Should have been unwrapped in verify_balance_changeset_allocation");
+			let proof =
+				change.previous_balance_proof.as_ref().ok_or(VerifyError::MissingBalanceProof)?;
 			verify_previous_balance_proof(
 				lookup,
 				proof,
 				header.notebook_number,
+				header.tick,
 				&mut state.final_balances,
 				change,
 				&key,
@@ -385,6 +390,7 @@ fn verify_previous_balance_proof<T: NotebookHistoryLookup>(
 	lookup: &T,
 	proof: &BalanceProof,
 	notebook_number: NotebookNumber,
+	notebook_tick: Tick,
 	final_balances: &mut BTreeMap<LocalchainAccountId, BalanceTip>,
 	change: &BalanceChange,
 	key: &LocalchainAccountId,
@@ -394,6 +400,9 @@ fn verify_previous_balance_proof<T: NotebookHistoryLookup>(
 	if final_balances.contains_key(key) {
 		let previous_balance = final_balances.get(key).unwrap();
 		ensure!(proof.notebook_number == notebook_number, VerifyError::InvalidPreviousBalanceProof);
+		if change.channel_hold_note.is_some() {
+			ensure!(proof.tick == notebook_tick, VerifyError::InvalidPreviousBalanceProof);
+		}
 		let cited_balance = change.previous_balance_proof.as_ref().map(|a| a.balance).unwrap_or(0);
 		ensure!(previous_balance.balance == cited_balance, VerifyError::InvalidPreviousBalance);
 		ensure!(
@@ -435,13 +444,7 @@ fn verify_previous_balance_proof<T: NotebookHistoryLookup>(
 		};
 
 		ensure!(
-			verify_proof::<'_, BlakeTwo256, _, _>(
-				&root,
-				notebook_proof.proof.clone().into_inner(),
-				notebook_proof.number_of_leaves,
-				notebook_proof.leaf_index,
-				Leaf::Value(&leaf.encode()),
-			),
+			leaf.verify_notebook_proof(&root, notebook_proof, proof.tick),
 			VerifyError::InvalidPreviousBalanceProof
 		);
 	}
@@ -495,8 +498,8 @@ pub struct BalanceChangesetState {
 
 	/// How much tax was sent per account to block votes
 	unclaimed_block_vote_tax_per_account: BTreeMap<LocalchainAccountId, u128>,
-	unclaimed_restricted_balance: BTreeMap<BTreeSet<LocalchainAccountId>, i128>,
-	unclaimed_channel_hold_balances: BTreeMap<BTreeSet<LocalchainAccountId>, i128>,
+	unclaimed_restricted_balance: BTreeMap<BTreeSet<LocalchainAccountId>, u128>,
+	unclaimed_channel_hold_balances: BTreeMap<BTreeSet<LocalchainAccountId>, u128>,
 }
 
 impl BalanceChangesetState {
@@ -508,11 +511,13 @@ impl BalanceChangesetState {
 			}
 			let amount = *amount;
 			let tax = Note::calculate_transfer_tax(amount);
-			*tax_owed_per_account.entry(local_account_id).or_insert(0) += tax;
+			let tax_owed = tax_owed_per_account.entry(local_account_id).or_insert(0u128);
+			*tax_owed = tax_owed.checked_add(tax).ok_or(VerifyError::InvalidNetBalanceChangeset)?;
 		}
 		for (local_account_id, amount) in self.claimed_channel_hold_deposits_per_account.iter() {
 			let tax = round_up(*amount, TAX_PERCENT_BASE);
-			*tax_owed_per_account.entry(local_account_id).or_insert(0) += tax;
+			let tax_owed = tax_owed_per_account.entry(local_account_id).or_insert(0u128);
+			*tax_owed = tax_owed.checked_add(tax).ok_or(VerifyError::InvalidNetBalanceChangeset)?;
 		}
 		for (local_account_id, tax) in tax_owed_per_account {
 			let tax_sent = self.tax_created_per_account.get(local_account_id).unwrap_or(&0);
@@ -530,7 +535,7 @@ impl BalanceChangesetState {
 
 	fn verify_note_claim_restrictions(&mut self) -> anyhow::Result<(), VerifyError> {
 		for (claimer, amount) in self.claims_per_account.iter() {
-			let mut balance = *amount as i128;
+			let mut balance = *amount;
 			self.unclaimed_restricted_balance.retain(|accounts, amount| {
 				if balance == 0 {
 					return true;
@@ -554,7 +559,7 @@ impl BalanceChangesetState {
 
 	fn verify_channel_hold_claim_restrictions(&mut self) -> anyhow::Result<(), VerifyError> {
 		for (claimer, amount) in self.claimed_channel_hold_deposits_per_account.iter() {
-			let mut balance = *amount as i128;
+			let mut balance = *amount;
 			self.unclaimed_channel_hold_balances.retain(|accounts, amount| {
 				if balance == 0 {
 					return true;
@@ -605,11 +610,17 @@ impl BalanceChangesetState {
 		microgons: Balance,
 		recipients: &Vec<AccountId>,
 		account_type: &AccountType,
-	) {
+	) -> anyhow::Result<(), VerifyError> {
 		if account_type == &AccountType::Tax {
-			self.sent_tax += microgons;
+			self.sent_tax = self
+				.sent_tax
+				.checked_add(microgons)
+				.ok_or(VerifyError::InvalidNetBalanceChangeset)?;
 		} else {
-			self.sent_deposits += microgons;
+			self.sent_deposits = self
+				.sent_deposits
+				.checked_add(microgons)
+				.ok_or(VerifyError::InvalidNetBalanceChangeset)?;
 		}
 
 		if !recipients.is_empty() {
@@ -617,9 +628,10 @@ impl BalanceChangesetState {
 			for rec in recipients {
 				set.insert(LocalchainAccountId::new(rec.clone(), *account_type));
 			}
-			let entry = self.unclaimed_restricted_balance.entry(set.clone()).or_insert(0i128);
-			*entry += microgons as i128;
+			let entry = self.unclaimed_restricted_balance.entry(set).or_insert(0);
+			*entry = entry.checked_add(microgons).ok_or(VerifyError::InvalidNetBalanceChangeset)?;
 		}
+		Ok(())
 	}
 
 	fn record_tax(
@@ -627,8 +639,15 @@ impl BalanceChangesetState {
 		microgons: u128,
 		claimer: &LocalchainAccountId,
 	) -> anyhow::Result<(), VerifyError> {
-		self.sent_tax += microgons;
-		*self.tax_created_per_account.entry(claimer.clone()).or_insert(0) += microgons;
+		self.sent_tax = self
+			.sent_tax
+			.checked_add(microgons)
+			.ok_or(VerifyError::InvalidNetBalanceChangeset)?;
+
+		let tax_created = self.tax_created_per_account.entry(claimer.clone()).or_insert(0);
+		*tax_created = tax_created
+			.checked_add(microgons)
+			.ok_or(VerifyError::InvalidNetBalanceChangeset)?;
 
 		Ok(())
 	}
@@ -638,10 +657,13 @@ impl BalanceChangesetState {
 		microgons: u128,
 		local_account_id: &LocalchainAccountId,
 	) -> anyhow::Result<(), VerifyError> {
-		*self
+		let allocated = self
 			.unclaimed_block_vote_tax_per_account
 			.entry(local_account_id.clone())
-			.or_insert(0) += microgons;
+			.or_insert(0);
+		*allocated = allocated
+			.checked_add(microgons)
+			.ok_or(VerifyError::InvalidNetBalanceChangeset)?;
 
 		Ok(())
 	}
@@ -670,11 +692,19 @@ impl BalanceChangesetState {
 		localchain_account_id: &LocalchainAccountId,
 	) -> anyhow::Result<(), VerifyError> {
 		if localchain_account_id.account_type == AccountType::Tax {
-			self.claimed_tax += microgons;
+			self.claimed_tax = self
+				.claimed_tax
+				.checked_add(microgons)
+				.ok_or(VerifyError::InvalidNetBalanceChangeset)?;
 		} else {
-			self.claimed_deposits += microgons;
+			self.claimed_deposits = self
+				.claimed_deposits
+				.checked_add(microgons)
+				.ok_or(VerifyError::InvalidNetBalanceChangeset)?;
 		}
-		*self.claims_per_account.entry(localchain_account_id.clone()).or_insert(0) += microgons;
+
+		let claimed = self.claims_per_account.entry(localchain_account_id.clone()).or_insert(0);
+		*claimed = claimed.checked_add(microgons).ok_or(VerifyError::InvalidNetBalanceChangeset)?;
 
 		Ok(())
 	}
@@ -684,11 +714,16 @@ impl BalanceChangesetState {
 		microgons: u128,
 		claimer: &LocalchainAccountId,
 	) -> anyhow::Result<(), VerifyError> {
-		self.claimed_deposits += microgons;
-		*self
+		self.claimed_deposits = self
+			.claimed_deposits
+			.checked_add(microgons)
+			.ok_or(VerifyError::InvalidNetBalanceChangeset)?;
+
+		let claimed = self
 			.claimed_channel_hold_deposits_per_account
 			.entry(claimer.clone())
-			.or_insert(0) += microgons;
+			.or_insert(0);
+		*claimed = claimed.checked_add(microgons).ok_or(VerifyError::InvalidNetBalanceChangeset)?;
 
 		Ok(())
 	}
@@ -698,7 +733,7 @@ impl BalanceChangesetState {
 	fn record_channel_hold_settle(
 		&mut self,
 		localchain_account_id: &LocalchainAccountId,
-		microgons: i128,
+		microgons: u128,
 		channel_hold_note: &Note,
 		expiration_tick: Tick,
 		notebook_tick: Option<Tick>,
@@ -720,7 +755,10 @@ impl BalanceChangesetState {
 			};
 
 			recipients.insert(LocalchainAccountId::new(recipient.clone(), AccountType::Deposit));
-			if tick >= expiration_tick + CHANNEL_HOLD_CLAWBACK_TICKS {
+			let clawback_tick = expiration_tick
+				.checked_add(CHANNEL_HOLD_CLAWBACK_TICKS)
+				.ok_or(VerifyError::InvalidPreviousBalanceProof)?;
+			if tick >= clawback_tick {
 				// no claim necessary for a 0 claim
 				if microgons == 0 {
 					recipients.clear();
@@ -732,12 +770,16 @@ impl BalanceChangesetState {
 			self.needs_channel_hold_settle_followup = true;
 		}
 
-		self.sent_deposits += microgons as u128;
+		self.sent_deposits = self
+			.sent_deposits
+			.checked_add(microgons)
+			.ok_or(VerifyError::InvalidNetBalanceChangeset)?;
+
 		if !recipients.is_empty() {
-			*self
-				.unclaimed_channel_hold_balances
-				.entry(BTreeSet::from_iter(recipients))
-				.or_insert(0) += microgons;
+			let unclaimed = self.unclaimed_channel_hold_balances.entry(recipients).or_insert(0);
+			*unclaimed = unclaimed
+				.checked_add(microgons)
+				.ok_or(VerifyError::InvalidNetBalanceChangeset)?;
 		}
 		Ok(())
 	}
@@ -763,8 +805,17 @@ pub fn verify_notarization_allocation(
 			LocalchainAccountId::new(change.account_id.clone(), change.account_type);
 		state.verify_change_number(change, &localchain_account_id)?;
 
-		let mut balance =
-			change.previous_balance_proof.as_ref().map(|a| a.balance).unwrap_or_default() as i128;
+		// An empty update would drop the hold without validating a settlement.
+		if change.channel_hold_note.is_some() && change.notes.is_empty() {
+			return Err(VerifyError::AccountLocked);
+		}
+
+		let previous_balance =
+			change.previous_balance_proof.as_ref().map(|a| a.balance).unwrap_or_default();
+		let mut credited = 0u128;
+		let mut spent = 0u128;
+		let mut last_credit_note_index = 0;
+		let mut last_spend_note_index = 0;
 
 		for (note_index, note) in (&change.notes).into_iter().enumerate() {
 			if change.channel_hold_note.is_some() &&
@@ -786,7 +837,7 @@ pub fn verify_notarization_allocation(
 						note.microgons,
 						&recipients.as_ref().map(|a| a.to_vec()).unwrap_or_default(),
 						&change.account_type,
-					);
+					)?;
 				},
 				NoteType::Claim => {
 					state.claim_balance(note.microgons, &localchain_account_id)?;
@@ -821,11 +872,14 @@ pub fn verify_notarization_allocation(
 						.as_ref()
 						.ok_or(VerifyError::MissingChannelHoldNote)?;
 
+					let expiration_tick = source_change_tick
+						.checked_add(channel_hold_expiration_ticks)
+						.ok_or(VerifyError::InvalidPreviousBalanceProof)?;
 					state.record_channel_hold_settle(
 						&localchain_account_id,
-						note.microgons as i128,
+						note.microgons,
 						channel_hold_note,
-						source_change_tick + channel_hold_expiration_ticks,
+						expiration_tick,
 						notebook_tick,
 					)?;
 				},
@@ -836,8 +890,10 @@ pub fn verify_notarization_allocation(
 				NoteType::LeaseDomain => {
 					ensure!(localchain_account_id.is_deposit(), VerifyError::InvalidTaxOperation);
 					state.record_tax(note.microgons, &localchain_account_id)?;
-					state.allocated_to_domains =
-						state.allocated_to_domains.saturating_add(note.microgons);
+					state.allocated_to_domains = state
+						.allocated_to_domains
+						.checked_add(note.microgons)
+						.ok_or(VerifyError::InvalidDomainLeaseAllocation)?;
 				},
 				NoteType::SendToVote => {
 					ensure!(localchain_account_id.is_tax(), VerifyError::InvalidTaxOperation);
@@ -851,39 +907,62 @@ pub fn verify_notarization_allocation(
 				NoteType::ClaimFromMainchain { .. } |
 				NoteType::Claim |
 				NoteType::ChannelHoldClaim => {
-					if let Some(new_balance) = balance.checked_add(note.microgons as i128) {
-						balance = new_balance;
-					} else {
-						return Err(VerifyError::ExceededMaxBalance {
-							balance: balance as u128,
-							amount: note.microgons,
-							note_index: note_index as u16,
-							change_index: change_index as u16,
-						});
-					}
+					credited = credited
+						.checked_add(note.microgons)
+						.ok_or(VerifyError::InvalidNetBalanceChangeset)?;
+					last_credit_note_index = note_index as u16;
 				},
 				NoteType::SendToMainchain |
 				NoteType::Send { .. } |
 				NoteType::ChannelHoldSettle |
 				NoteType::LeaseDomain |
 				NoteType::Tax |
-				NoteType::SendToVote => balance -= note.microgons as i128,
+				NoteType::SendToVote => {
+					spent = spent
+						.checked_add(note.microgons)
+						.ok_or(VerifyError::InvalidNetBalanceChangeset)?;
+					last_spend_note_index = note_index as u16;
+				},
 				_ => {},
 			};
 		}
 
-		ensure!(
-			balance == change.balance as i128,
-			VerifyError::BalanceChangeMismatch {
+		// Notes are atomic: a claim may fund spending that appears earlier in the list.
+		let balance = if credited >= spent {
+			let amount = credited - spent;
+			previous_balance.checked_add(amount).ok_or(VerifyError::ExceededMaxBalance {
+				balance: previous_balance,
+				amount,
+				note_index: last_credit_note_index,
+				change_index: change_index as u16,
+			})?
+		} else {
+			let amount = spent - credited;
+			previous_balance.checked_sub(amount).ok_or(VerifyError::InsufficientBalance {
+				balance: previous_balance,
+				amount,
+				note_index: last_spend_note_index,
+				change_index: change_index as u16,
+			})?
+		};
+
+		if balance != change.balance {
+			// Preserve the existing signed error encoding without truncating a balance.
+			let calculated_balance =
+				i128::try_from(balance).map_err(|_| VerifyError::InvalidBalanceChange)?;
+			return Err(VerifyError::BalanceChangeMismatch {
 				change_index: change_index as u16,
 				provided_balance: change.balance,
-				calculated_balance: balance,
-			}
-		);
+				calculated_balance,
+			});
+		}
 	}
 
+	let domain_allocation = DOMAIN_LEASE_COST
+		.checked_mul(domains.len() as u128)
+		.ok_or(VerifyError::InvalidDomainLeaseAllocation)?;
 	ensure!(
-		state.allocated_to_domains == DOMAIN_LEASE_COST * domains.len() as u128,
+		state.allocated_to_domains == domain_allocation,
 		VerifyError::InvalidDomainLeaseAllocation
 	);
 

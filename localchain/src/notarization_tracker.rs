@@ -7,6 +7,7 @@ use sp_core::H256;
 use sqlx::SqlitePool;
 use tokio::sync::Mutex;
 
+use argon_primitives::tick::Tick;
 use argon_primitives::{AccountType, Balance, BalanceChange, BalanceTip, Notarization};
 
 use crate::accounts::LocalAccount;
@@ -158,6 +159,7 @@ impl NotarizationTracker {
         balance_change,
         account,
         change_root,
+        self.tick as Tick,
         immortalized_block,
       )
       .await?;

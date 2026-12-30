@@ -81,11 +81,24 @@ impl TryInto<NotebookHeader> for NotebookHeaderRow {
 pub struct NotebookHeaderStore;
 
 impl NotebookHeaderStore {
-	async fn save_secret(
+	/// Reuse a notebook's secret after failed publication. Call with its close lock held.
+	pub async fn get_or_create_secret(
 		db: &mut PgConnection,
 		notebook_number: NotebookNumber,
-		secret: H256,
-	) -> anyhow::Result<(), Error> {
+	) -> anyhow::Result<H256, Error> {
+		let secret = sqlx::query_scalar!(
+			"SELECT secret FROM notebook_secrets WHERE notebook_number = $1 LIMIT 1",
+			notebook_number as i32,
+		)
+		.fetch_optional(&mut *db)
+		.await?;
+		if let Some(secret) = secret {
+			return Ok(H256::from_slice(&secret));
+		}
+
+		let mut secret = [0u8; 32];
+		rand::rng().fill_bytes(&mut secret);
+		let secret = H256::from(secret);
 		let res = query!(
 			r#"
 			INSERT INTO notebook_secrets (notebook_number, secret)
@@ -101,7 +114,7 @@ impl NotebookHeaderStore {
 			res.rows_affected() == 1,
 			Error::InternalError("Unable to insert notebook secret".to_string())
 		);
-		Ok(())
+		Ok(secret)
 	}
 
 	async fn create_header(
@@ -309,12 +322,8 @@ impl NotebookHeaderStore {
 		header: &mut NotebookHeader,
 	) -> anyhow::Result<(), Error> {
 		let notebook_number = header.notebook_number;
-		// set the secret
-		let mut secret = [0u8; 32];
-		rand::rng().fill_bytes(&mut secret);
-		header.secret_hash = header.hash_secret(secret.into());
-
-		Self::save_secret(db, notebook_number, H256::from_slice(&secret)).await?;
+		let secret = Self::get_or_create_secret(db, notebook_number).await?;
+		header.secret_hash = header.hash_secret(secret);
 		let parent_secret_notebook_number =
 			NotebookHeader::parent_secret_notebook_number(notebook_number, header.version);
 		let parent_secret = if parent_secret_notebook_number == 0 {
@@ -349,6 +358,8 @@ impl NotebookHeaderStore {
 	) -> BoxFutureResult<'a, ()> {
 		Box::pin(async move {
 			let mut header = Self::load(&mut *db, notebook_number).await?;
+			// An open notebook may have been created before the notary upgrade.
+			header.version = NOTEBOOK_VERSION;
 			header.chain_transfers = BoundedVec::try_from(transfers).map_err(|_| {
 				Error::InternalError(
 					"Unable to bound chain transfers. Possibly exceeded max size.".to_string(),
@@ -391,7 +402,8 @@ impl NotebookHeaderStore {
 					secret_hash=$10,
 					parent_secret=$11,
 					signature=$12,
-					domains=$13
+					domains=$13,
+					version=$15
 				WHERE notebook_number = $14
 			"#,
 				&hash,
@@ -415,6 +427,7 @@ impl NotebookHeaderStore {
 				&signature.0,
 				json!(header.domains.to_vec()),
 				header.notebook_number as i32,
+				header.version as i32,
 			)
 			.execute(db)
 			.await?;

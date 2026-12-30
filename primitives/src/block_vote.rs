@@ -3,7 +3,7 @@ use crate::serialize_unsafe_u128_as_string;
 use polkadot_sdk::*;
 
 use crate::{tick::Tick, AccountId, BlockVotingPower, MerkleProof, NotaryId, NotebookNumber};
-use alloc::vec::Vec;
+use alloc::{collections::BTreeSet, vec::Vec};
 use codec::{Codec, Compact, Decode, DecodeWithMemTracking, Encode, EncodeLike, MaxEncodedLen};
 use polkadot_sdk::sp_runtime::Permill;
 use serde::{Deserialize, Serialize};
@@ -70,6 +70,26 @@ pub type BlockVote = BlockVoteT<H256>;
 pub type VotingKey = H256;
 const PROXY_VOTE: [u8; 32] = [0; 32];
 pub const ABSOLUTE_TAX_VOTE_MINIMUM: u128 = 1_000;
+
+impl BlockVote {
+	/// Total voting power and distinct non-proxy block hashes for the supplied vote set.
+	/// Callers select submitted votes or final account/index entries according to notebook version.
+	/// Returns `None` if total voting power exceeds `u128::MAX`.
+	pub fn calculate_power_and_blocks<'a>(
+		votes: impl IntoIterator<Item = &'a Self>,
+	) -> Option<(BlockVotingPower, BTreeSet<H256>)> {
+		let mut power = 0u128;
+		let mut blocks = BTreeSet::new();
+		for vote in votes {
+			power = power.checked_add(vote.power)?;
+			if !vote.is_proxy_vote() {
+				blocks.insert(vote.block_hash);
+			}
+		}
+		Some((power, blocks))
+	}
+}
+
 impl<Hash: Codec + Clone + PartialEq + From<[u8; 32]>> BlockVoteT<Hash> {
 	pub fn hash(&self) -> H256 {
 		const PREFIX: &str = "BlockVote";
@@ -374,5 +394,35 @@ impl VotingSchedule {
 	/// Which blocks were voted on relative to the current notebook
 	pub fn grandparent_votes_tick(&self) -> Tick {
 		self.notebook_tick().saturating_sub(2)
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn vote_totals_exclude_proxy_hashes_and_check_overflow() {
+		let default_vote = BlockVote::create_default_vote(AccountId::new([1; 32]), 1);
+		assert_eq!(
+			BlockVote::calculate_power_and_blocks([&default_vote]),
+			Some((0, BTreeSet::new()))
+		);
+		let mut direct_vote = default_vote.clone();
+		direct_vote.block_hash = H256::repeat_byte(1);
+		direct_vote.power = 2;
+		let mut same_block_vote = direct_vote.clone();
+		same_block_vote.index = 1;
+		same_block_vote.power = 3;
+		let mut proxy_vote = default_vote;
+		proxy_vote.index = 2;
+		proxy_vote.power = 4;
+		assert_eq!(
+			BlockVote::calculate_power_and_blocks([&direct_vote, &same_block_vote, &proxy_vote]),
+			Some((9, BTreeSet::from([H256::repeat_byte(1)])))
+		);
+
+		direct_vote.power = u128::MAX;
+		assert_eq!(BlockVote::calculate_power_and_blocks([&direct_vote, &proxy_vote]), None);
 	}
 }

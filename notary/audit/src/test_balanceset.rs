@@ -78,7 +78,7 @@ fn must_supply_zero_balance_on_first_nonce() {
 
 #[test]
 fn test_balance_change_allocation_must_be_zero() {
-	let balance_change = vec![
+	let mut balance_change = vec![
 		BalanceChange {
 			account_id: Bob.to_account_id(),
 			account_type: AccountType::Deposit,
@@ -104,6 +104,9 @@ fn test_balance_change_allocation_must_be_zero() {
 		},
 	];
 
+	assert_ok!(verify_notarization_allocation(&balance_change, &[], &[], None, 2));
+
+	balance_change.reverse();
 	assert_ok!(verify_notarization_allocation(&balance_change, &[], &[], None, 2));
 }
 
@@ -155,6 +158,117 @@ fn test_notes_must_add_up() {
 }
 
 #[test]
+fn rejects_spending_more_than_the_previous_balance() {
+	for (account_type, note, balance) in [
+		(AccountType::Deposit, Note::create(1_000, NoteType::SendToMainchain), u128::MAX - 999),
+		(AccountType::Tax, Note::create(1_000, NoteType::SendToVote), u128::MAX - 999),
+		(AccountType::Deposit, Note::create(u128::MAX, NoteType::SendToMainchain), 1),
+	] {
+		let amount = note.microgons;
+		let change = BalanceChange {
+			account_id: Bob.to_account_id(),
+			account_type,
+			change_number: 1,
+			balance,
+			previous_balance_proof: None,
+			channel_hold_note: None,
+			notes: bounded_vec![note],
+			signature: empty_signature(),
+		};
+
+		assert_err!(
+			verify_notarization_allocation(&[change], &[], &[], None, 2),
+			VerifyError::InsufficientBalance { balance: 0, amount, note_index: 0, change_index: 0 }
+		);
+	}
+}
+
+#[test]
+fn rejects_allocation_total_overflow() {
+	let mut changes = Vec::new();
+	for (sender, recipient, amount) in [
+		(Bob.to_account_id(), Alice.to_account_id(), u128::MAX),
+		(Charlie.to_account_id(), Dave.to_account_id(), 1),
+	] {
+		changes.push(BalanceChange {
+			account_id: sender,
+			account_type: AccountType::Deposit,
+			change_number: 2,
+			balance: 0,
+			previous_balance_proof: empty_proof(amount),
+			channel_hold_note: None,
+			notes: bounded_vec![Note::create(amount, NoteType::Send { to: None })],
+			signature: empty_signature(),
+		});
+		changes.push(BalanceChange {
+			account_id: recipient,
+			account_type: AccountType::Deposit,
+			change_number: 1,
+			balance: amount,
+			previous_balance_proof: None,
+			channel_hold_note: None,
+			notes: bounded_vec![Note::create(amount, NoteType::Claim)],
+			signature: empty_signature(),
+		});
+	}
+
+	assert_err!(
+		verify_notarization_allocation(&changes, &[], &[], None, 2),
+		VerifyError::InvalidNetBalanceChangeset
+	);
+}
+
+#[test]
+fn checks_unsigned_balance_limits_for_atomic_changes() {
+	let mut change = BalanceChange {
+		account_id: Bob.to_account_id(),
+		account_type: AccountType::Deposit,
+		change_number: 1,
+		balance: u128::MAX,
+		previous_balance_proof: None,
+		channel_hold_note: None,
+		notes: bounded_vec![Note::create(
+			u128::MAX,
+			NoteType::ClaimFromMainchain { transfer_id: 1 }
+		)],
+		signature: empty_signature(),
+	};
+	assert_ok!(verify_notarization_allocation(&[change.clone()], &[], &[], None, 2));
+
+	change.change_number = 2;
+	change.previous_balance_proof = empty_proof(u128::MAX);
+	change.balance = 0;
+	change.notes = bounded_vec![Note::create(1, NoteType::ClaimFromMainchain { transfer_id: 1 })];
+	assert_err!(
+		verify_notarization_allocation(&[change.clone()], &[], &[], None, 2),
+		VerifyError::ExceededMaxBalance {
+			balance: u128::MAX,
+			amount: 1,
+			note_index: 0,
+			change_index: 0,
+		}
+	);
+
+	change.notes = bounded_vec![Note::create(u128::MAX, NoteType::SendToMainchain)];
+	assert_ok!(verify_notarization_allocation(&[change.clone()], &[], &[], None, 2));
+
+	change.balance = u128::MAX;
+	change.notes = bounded_vec![
+		Note::create(1, NoteType::SendToMainchain),
+		Note::create(1, NoteType::ClaimFromMainchain { transfer_id: 1 }),
+	];
+	assert_ok!(verify_notarization_allocation(&[change.clone()], &[], &[], None, 2));
+
+	change.previous_balance_proof = empty_proof(0);
+	change.balance = 0;
+	change.notes = bounded_vec![
+		Note::create(1_000_000, NoteType::SendToMainchain),
+		Note::create(1_000_000, NoteType::ClaimFromMainchain { transfer_id: 1 }),
+	];
+	assert_ok!(verify_notarization_allocation(&[change], &[], &[], None, 2));
+}
+
+#[test]
 fn test_recipients() {
 	let mut balance_change = vec![
 		BalanceChange {
@@ -199,8 +313,20 @@ fn test_recipients() {
 		VerifyError::InvalidNoteRecipients
 	);
 
-	balance_change[1].balance = 250_000;
-	balance_change[1].notes[0].microgons = 250_000;
+	let amount = (1u128 << 127) + 100;
+	balance_change[0].previous_balance_proof = empty_proof(amount);
+	balance_change[0].notes[0].microgons = amount;
+	balance_change[1].balance = 1;
+	balance_change[1].notes[0].microgons = 1;
+	balance_change[2].balance = amount - 1;
+	balance_change[2].notes[0].microgons = amount - 1;
+	assert_err!(
+		verify_notarization_allocation(&balance_change, &[], &[], None, 2),
+		VerifyError::InvalidNoteRecipients
+	);
+
+	balance_change[1].balance = amount;
+	balance_change[1].notes[0].microgons = amount;
 	balance_change.pop();
 	assert_ok!(verify_notarization_allocation(&balance_change, &[], &[], None, 2));
 }
@@ -315,13 +441,26 @@ fn test_can_lock_with_a_channel_hold_note() -> anyhow::Result<()> {
 		account_id: Bob.to_account_id(),
 		account_type: AccountType::Deposit,
 		change_number: 3,
-		balance: 200_000,
+		balance: 250_000,
 		previous_balance_proof: empty_proof(250_000),
 		channel_hold_note: Some(channel_hold_note.clone()),
-		notes: bounded_vec![Note::create(50_000, NoteType::ChannelHoldSettle)],
+		notes: bounded_vec![],
 		signature: empty_signature(),
 	};
 
+	for tick in [None, Some(2), Some(61)] {
+		assert_err!(
+			verify_notarization_allocation(&[channel_hold_settle.clone()], &[], &[], tick, 2),
+			VerifyError::AccountLocked
+		);
+	}
+
+	channel_hold_settle.channel_hold_note = None;
+	assert_ok!(verify_notarization_allocation(&[channel_hold_settle.clone()], &[], &[], None, 2));
+
+	channel_hold_settle.channel_hold_note = Some(channel_hold_note.clone());
+	channel_hold_settle.balance = 200_000;
+	channel_hold_settle.notes = bounded_vec![Note::create(50_000, NoteType::ChannelHoldSettle)];
 	assert!(matches!(
 		verify_notarization_allocation(&vec![channel_hold_settle.clone()], &[], &[], Some(2), 2),
 		Err(VerifyError::ChannelHoldNotReadyForClaim { .. })
@@ -363,7 +502,7 @@ fn test_can_lock_with_a_channel_hold_note() -> anyhow::Result<()> {
 		assert_ok!(res.verify_taxes());
 	}
 
-	let changes = vec![
+	let mut changes = vec![
 		BalanceChange {
 			account_id: Bob.to_account_id(),
 			account_type: AccountType::Deposit,
@@ -392,6 +531,8 @@ fn test_can_lock_with_a_channel_hold_note() -> anyhow::Result<()> {
 	);
 	// a valid claim is also acceptable
 	{
+		assert_ok!(verify_notarization_allocation(&changes, &[], &[], Some(61), 2));
+		changes.reverse();
 		let res =
 			verify_notarization_allocation(&changes, &[], &[], Some(61), 2).expect("should be ok");
 		assert!(!res.needs_channel_hold_settle_followup);

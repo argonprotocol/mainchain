@@ -79,6 +79,13 @@ parameter_types! {
 pub struct DigestGetter;
 impl Get<Result<Digestset<VerifyError, AccountId32>, DispatchError>> for DigestGetter {
 	fn get() -> Result<Digestset<VerifyError, AccountId32>, DispatchError> {
+		// Benchmarks install block digests through the shared runtime fixture.
+		let digest = System::digest();
+		if !digest.logs.is_empty() {
+			return Digestset::try_from(digest)
+				.map_err(|_| DispatchError::Other("invalid test block digests"));
+		}
+
 		Ok(Digests::get())
 	}
 }

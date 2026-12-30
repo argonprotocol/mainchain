@@ -1,5 +1,5 @@
 use polkadot_sdk::*;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use crate::{
 	notebook_closer::notary_sign,
@@ -10,12 +10,13 @@ use crate::{
 	},
 	Error,
 };
+use argon_notary_audit::VerifyError;
 use argon_primitives::{
 	ensure, tick::Tick, AccountId, AccountOrigin, AccountType, Balance, BalanceTip, BlockVote,
 	ChainTransfer, LocalchainAccountId, MaxNotebookNotarizations, MerkleProof, NewAccountOrigin,
-	Notarization, NotaryId, Note, NoteType, Notebook, NotebookNumber,
+	Notarization, NotaryId, Note, NoteType, Notebook, NotebookNumber, NOTEBOOK_VERSION,
 };
-use binary_merkle_tree::{merkle_proof, merkle_root, verify_proof, Leaf};
+use binary_merkle_tree::merkle_root;
 use codec::Encode;
 use serde_json::{from_value, json};
 use sp_core::{
@@ -55,13 +56,7 @@ impl NotebookStore {
 				.position(|x| *x == record)
 				.ok_or(Error::InvalidBalanceProofRequested)?;
 
-			let proof = merkle_proof::<Blake2Hasher, _, _>(&merkle_leafs, index as u32);
-
-			Ok(MerkleProof {
-				proof: BoundedVec::truncate_from(proof.proof.into_iter().collect()),
-				leaf_index: index as u32,
-				number_of_leaves: merkle_leafs.len() as u32,
-			})
+			Ok(BalanceTip::merkle_proof(&merkle_leafs, index as u32))
 		})
 	}
 
@@ -123,17 +118,12 @@ impl NotebookStore {
 		db: impl sqlx::PgExecutor<'a> + 'a,
 		balance_tip: &'a BalanceTip,
 		notebook_number: NotebookNumber,
+		notebook_tick: Tick,
 		notebook_proof: &'a MerkleProof,
 	) -> anyhow::Result<bool, Error> {
 		let root = NotebookHeaderStore::get_changed_accounts_root(db, notebook_number).await?;
 
-		let is_valid = verify_proof::<Blake2Hasher, _, _>(
-			&root,
-			notebook_proof.proof.clone().into_inner(),
-			notebook_proof.number_of_leaves,
-			notebook_proof.leaf_index,
-			Leaf::Value(&balance_tip.encode()),
-		);
+		let is_valid = balance_tip.verify_notebook_proof(&root, notebook_proof, notebook_tick);
 
 		Ok(is_valid)
 	}
@@ -189,9 +179,7 @@ impl NotebookStore {
 				)
 			}));
 
-		let mut voting_power = 0u128;
 		let mut tax = 0u128;
-		let mut blocks_with_votes = BTreeSet::new();
 		let mut domains = Vec::new();
 		// NOTE: rebuild transfers list so it matches the final order
 		let mut transfers = vec![];
@@ -239,11 +227,8 @@ impl NotebookStore {
 				}
 			}
 			for vote in change.block_votes {
-				let block_hash = vote.block_hash;
 				let key = (vote.account_id.clone(), vote.index);
-				voting_power += vote.power;
 				block_votes.insert(key, vote);
-				blocks_with_votes.insert(block_hash);
 			}
 			for domain in change.domains {
 				domains.push(domain);
@@ -252,7 +237,7 @@ impl NotebookStore {
 
 		let mut account_changelist = vec![];
 		let account_changes = changed_accounts.len();
-		let merkle_leafs = changed_accounts
+		let balances = changed_accounts
 			.into_iter()
 			.map(|(localchain_account_id, (nonce, balance, account_origin, channel_hold_note))| {
 				account_changelist.push(account_origin.clone());
@@ -264,11 +249,11 @@ impl NotebookStore {
 					account_origin,
 					channel_hold_note,
 				}
-				.encode()
 			})
 			.collect::<Vec<_>>();
 
-		let changes_root = merkle_root::<Blake2Hasher, _>(&merkle_leafs);
+		let merkle_leafs = BalanceTip::merkle_leaves(balances.iter(), tick, NOTEBOOK_VERSION);
+		let changes_root = BalanceTip::merkle_root(&merkle_leafs);
 		if block_votes.is_empty() {
 			let default_vote = BlockVote::create_default_vote(operator_account_id.clone(), tick);
 			notarizations.push(Notarization::new(vec![], vec![default_vote.clone()], vec![]));
@@ -287,6 +272,9 @@ impl NotebookStore {
 		}
 
 		let block_votes_count = block_votes.len();
+		let (voting_power, blocks_with_votes) =
+			BlockVote::calculate_power_and_blocks(block_votes.values())
+				.ok_or(VerifyError::InvalidBlockVotingPower)?;
 
 		let votes_merkle_leafs =
 			block_votes.into_values().map(|vote| vote.encode()).collect::<Vec<_>>();
@@ -365,25 +353,185 @@ pub struct NotebookBytes {
 #[cfg(test)]
 mod tests {
 	use chrono::{Duration, Utc};
+	use codec::{Decode, Encode};
 	use polkadot_sdk::*;
-	use sp_core::{bounded_vec, ed25519::Signature};
+	use sp_core::{bounded_vec, ed25519::Signature, Blake2Hasher, H256};
 	use sp_keyring::Sr25519Keyring::{Alice, Bob, Dave, Ferdie};
 	use sp_keystore::{testing::MemoryKeystore, Keystore};
 	use sqlx::PgPool;
 	use std::ops::Add;
+	use substrate_prometheus_endpoint::Registry;
 
 	use argon_primitives::{
-		AccountOrigin, AccountType::Deposit, BalanceChange, BalanceTip, NewAccountOrigin,
+		tick::Ticker, AccountOrigin, AccountType, AccountType::Deposit, BalanceChange,
+		BalanceProof, BalanceTip, BlockVote, NewAccountOrigin, Note, NoteType, Notebook,
 	};
 
 	use crate::{
+		notary_metrics::NotaryMetrics,
 		notebook_closer::NOTARY_KEYID,
 		stores::{
-			chain_transfer::ChainTransferStore, notarizations::NotarizationsStore,
-			notebook::NotebookStore, notebook_header::NotebookHeaderStore,
-			notebook_new_accounts::NotebookNewAccountsStore, registered_key::RegisteredKeyStore,
+			balance_tip::BalanceTipStore,
+			chain_transfer::ChainTransferStore,
+			notarizations::NotarizationsStore,
+			notebook::NotebookStore,
+			notebook_header::NotebookHeaderStore,
+			notebook_new_accounts::NotebookNewAccountsStore,
+			notebook_status::{NotebookFinalizationStep, NotebookStatusStore},
+			registered_key::RegisteredKeyStore,
 		},
 	};
+
+	#[sqlx::test]
+	async fn test_close_notebook_summarizes_final_votes(pool: PgPool) -> anyhow::Result<()> {
+		NotebookHeaderStore::create(&mut *pool.acquire().await?, 1, 1, 1, 0).await?;
+		ChainTransferStore::record_transfer_to_local_from_block(
+			&pool,
+			1,
+			100,
+			&Bob.to_account_id(),
+			1,
+			100_000,
+		)
+		.await?;
+		let mut votes = Vec::new();
+		for (index, power, block_hash) in [
+			(0, 1000, H256::repeat_byte(1)),
+			(1, 2000, H256::repeat_byte(1)),
+			(0, 3000, H256::repeat_byte(2)),
+			(2, 4000, H256::zero()),
+		] {
+			votes.push(
+				BlockVote {
+					account_id: Bob.to_account_id(),
+					index,
+					power,
+					block_hash,
+					block_rewards_account_id: Bob.to_account_id(),
+					tick: 1,
+					signature: Signature::from_raw([0u8; 64]).into(),
+				}
+				.sign(Bob.pair())
+				.clone(),
+			);
+		}
+		let ticker = Ticker::new(60_000, 2);
+		let metrics = NotaryMetrics::new(&Registry::new())?;
+		let result = NotarizationsStore::apply(
+			&pool,
+			1,
+			&Ferdie.to_account_id(),
+			&ticker,
+			&metrics,
+			vec![
+				BalanceChange {
+					account_id: Bob.to_account_id(),
+					account_type: Deposit,
+					change_number: 1,
+					balance: 90_000,
+					previous_balance_proof: None,
+					channel_hold_note: None,
+					notes: bounded_vec![
+						Note::create(100_000, NoteType::ClaimFromMainchain { transfer_id: 1 }),
+						Note::create(10_000, NoteType::Tax),
+					],
+					signature: Signature::from_raw([0u8; 64]).into(),
+				}
+				.sign(Bob.pair())
+				.clone(),
+				BalanceChange {
+					account_id: Bob.to_account_id(),
+					account_type: AccountType::Tax,
+					change_number: 1,
+					balance: 7000,
+					previous_balance_proof: None,
+					channel_hold_note: None,
+					notes: bounded_vec![
+						Note::create(10_000, NoteType::Claim),
+						Note::create(3000, NoteType::SendToVote),
+					],
+					signature: Signature::from_raw([0u8; 64]).into(),
+				}
+				.sign(Bob.pair())
+				.clone(),
+			],
+			votes[..2].to_vec(),
+			vec![],
+		)
+		.await?;
+		let tax_origin = result
+			.new_account_origins
+			.iter()
+			.find(|origin| origin.account_type == AccountType::Tax)
+			.unwrap();
+		NotarizationsStore::apply(
+			&pool,
+			1,
+			&Ferdie.to_account_id(),
+			&ticker,
+			&metrics,
+			vec![BalanceChange {
+				account_id: Bob.to_account_id(),
+				account_type: AccountType::Tax,
+				change_number: 2,
+				balance: 0,
+				previous_balance_proof: Some(BalanceProof {
+					notary_id: 1,
+					notebook_number: 1,
+					tick: 1,
+					balance: 7000,
+					account_origin: AccountOrigin {
+						notebook_number: 1,
+						account_uid: tax_origin.account_uid,
+					},
+					notebook_proof: None,
+				}),
+				channel_hold_note: None,
+				notes: bounded_vec![Note::create(7000, NoteType::SendToVote)],
+				signature: Signature::from_raw([0u8; 64]).into(),
+			}
+			.sign(Bob.pair())
+			.clone()],
+			votes[2..].to_vec(),
+			vec![],
+		)
+		.await?;
+
+		let keystore = MemoryKeystore::new();
+		let public = keystore.ed25519_generate_new(NOTARY_KEYID, None)?;
+		let mut tx = pool.begin().await?;
+		RegisteredKeyStore::store_public(&mut *tx, public, 1).await?;
+		let bytes = NotebookStore::close_notebook(
+			&mut tx,
+			1,
+			1,
+			public,
+			Ferdie.to_account_id(),
+			&keystore.into(),
+		)
+		.await?;
+		tx.commit().await?;
+		let notebook = Notebook::decode(&mut bytes.notebook.as_slice())?;
+		assert_eq!(notebook, NotebookStore::load_finalized(&mut *pool.acquire().await?, 1).await?);
+		assert!(notebook.verify_hash());
+		assert_eq!(notebook.notarizations[0].block_votes.len(), 2);
+		assert_eq!(notebook.notarizations[1].block_votes.len(), 2);
+		assert_eq!(notebook.header.block_votes_count, 3);
+		assert_eq!(notebook.header.block_voting_power, 9000);
+		assert_eq!(
+			notebook.header.blocks_with_votes.to_vec(),
+			vec![H256::repeat_byte(1), H256::repeat_byte(2)]
+		);
+		assert_eq!(
+			notebook.header.block_votes_root,
+			binary_merkle_tree::merkle_root::<Blake2Hasher, _>([
+				votes[2].encode(),
+				votes[1].encode(),
+				votes[3].encode()
+			])
+		);
+		Ok(())
+	}
 
 	#[sqlx::test]
 	async fn test_close_notebook(pool: PgPool) -> anyhow::Result<()> {
@@ -392,6 +540,14 @@ mod tests {
 		let keystore = MemoryKeystore::new();
 		let public = keystore.ed25519_generate_new(NOTARY_KEYID, None)?;
 
+		let hold_note = Note::create(
+			10_000,
+			NoteType::ChannelHold {
+				recipient: Alice.to_account_id(),
+				delegated_signer: None,
+				domain_hash: None,
+			},
+		);
 		let mut tx = pool.begin().await?;
 		RegisteredKeyStore::store_public(&mut *tx, public, 1).await?;
 		NotebookHeaderStore::create(
@@ -408,7 +564,7 @@ mod tests {
 			100,
 			&Bob.to_account_id(),
 			1,
-			1000,
+			10_000,
 		)
 		.await?;
 		ChainTransferStore::take_and_record_transfer_local(
@@ -417,7 +573,7 @@ mod tests {
 			1,
 			&Bob.to_account_id(),
 			1,
-			1000,
+			10_000,
 			0,
 			0,
 		)
@@ -431,9 +587,9 @@ mod tests {
 					account_id: Bob.to_account_id(),
 					account_type: Deposit,
 					change_number: 1,
-					balance: 1000,
+					balance: 10_000,
 					previous_balance_proof: None,
-					notes: bounded_vec![],
+					notes: bounded_vec![hold_note.clone()],
 					channel_hold_note: None,
 					signature: Signature::from_raw([0u8; 64]).into(),
 				},
@@ -486,15 +642,16 @@ mod tests {
 			account_id: Bob.to_account_id(),
 			account_type: Deposit,
 			change_number: 1,
-			balance: 1000,
+			balance: 10_000,
 			account_origin: AccountOrigin { notebook_number: 1, account_uid: 1 },
-			channel_hold_note: None,
+			channel_hold_note: Some(hold_note),
 		};
 		let proof = NotebookStore::get_balance_proof(&pool, 1, 1, &balance_tip).await?;
 
-		assert_eq!(proof.number_of_leaves, 3);
+		assert_eq!(proof.number_of_leaves, 5);
 
-		assert!(NotebookStore::is_valid_proof(&pool, &balance_tip, 1, &proof).await?);
+		assert!(NotebookStore::is_valid_proof(&pool, &balance_tip, 1, 1, &proof).await?);
+		assert!(!NotebookStore::is_valid_proof(&pool, &balance_tip, 1, 0, &proof).await?);
 
 		assert_eq!(
 			NotebookStore::get_account_origins(&pool, 1).await?.into_inner(),
@@ -510,6 +667,77 @@ mod tests {
 			NotebookStore::get_account_origin(&mut db, Bob.to_account_id(), Deposit).await?,
 			AccountOrigin { notebook_number: 1, account_uid: 1 }
 		);
+
+		// Admission checks the same tick even when the caller asks the notary to attach a proof.
+		BalanceTipStore::update(
+			&mut db,
+			&balance_tip.account_id,
+			Deposit,
+			1,
+			10_000,
+			1,
+			1,
+			balance_tip.account_origin.clone(),
+			balance_tip.channel_hold_note.clone(),
+			0,
+			None,
+		)
+		.await?;
+		NotebookStatusStore::next_step(&mut *db, 1, NotebookFinalizationStep::Open).await?;
+		NotebookHeaderStore::create(&mut db, 1, 2, 100, 0).await?;
+		let metrics = NotaryMetrics::new(&Registry::new())?;
+		let ticker = Ticker::new(60_000, 2);
+		let mut settlement = BalanceChange {
+			account_id: Bob.to_account_id(),
+			account_type: Deposit,
+			change_number: 2,
+			balance: 10_000,
+			channel_hold_note: balance_tip.channel_hold_note,
+			previous_balance_proof: Some(BalanceProof {
+				notary_id: 1,
+				notebook_number: 1,
+				tick: 1,
+				balance: 10_000,
+				account_origin: balance_tip.account_origin,
+				notebook_proof: None,
+			}),
+			notes: bounded_vec![Note::create(0, NoteType::ChannelHoldSettle)],
+			signature: Signature::from_raw([0u8; 64]).into(),
+		};
+		settlement.sign(Bob.pair());
+		for notebook_proof in [None, Some(proof)] {
+			let mut backdated = settlement.clone();
+			let previous = backdated.previous_balance_proof.as_mut().unwrap();
+			previous.tick = 0;
+			previous.notebook_proof = notebook_proof;
+			assert!(matches!(
+				NotarizationsStore::apply(
+					&pool,
+					1,
+					&Ferdie.to_account_id(),
+					&ticker,
+					&metrics,
+					vec![backdated],
+					vec![],
+					vec![]
+				)
+				.await,
+				Err(crate::Error::InvalidBalanceProof)
+			));
+		}
+		let result = NotarizationsStore::apply(
+			&pool,
+			1,
+			&Ferdie.to_account_id(),
+			&ticker,
+			&metrics,
+			vec![settlement],
+			vec![],
+			vec![],
+		)
+		.await?;
+		assert_eq!(result.notebook_number, 2);
+		assert_eq!(result.tick, 100);
 
 		Ok(())
 	}

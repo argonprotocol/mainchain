@@ -116,6 +116,9 @@ pub enum Error {
 
 	#[error("Error with the archive host {0}")]
 	ArchiveError(String),
+
+	#[error("Notary supports notebook version {supported_version}, but mainchain requires {required_version}; upgrade the notary")]
+	UnsupportedNotebookVersion { required_version: u16, supported_version: u16 },
 }
 
 impl From<Error> for i32 {
@@ -145,6 +148,7 @@ impl From<Error> for i32 {
 			Error::NotaryFailedAudit(_) => 21,
 			Error::HistoryMustUseArchiveHost { .. } => 22,
 			Error::ArchiveError(_) => 23,
+			Error::UnsupportedNotebookVersion { .. } => 24,
 		}
 	}
 }

@@ -1,11 +1,12 @@
 use codec::Decode;
 use sp_core::{ed25519::Public as Ed25519Public, H256};
 use sqlx::{PgConnection, PgPool};
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 use subxt::{
 	blocks::{Block, BlockRef},
 	config::substrate::DigestItem,
 };
+use tokio::sync::RwLock;
 use tracing::{error, info, trace, warn};
 
 pub use argon_client;
@@ -13,7 +14,7 @@ use argon_client::{api, ArgonConfig, ArgonOnlineClient, FetchAt, MainchainClient
 use argon_primitives::{
 	prelude::*,
 	tick::{TickDigest, Ticker},
-	NotebookDigest,
+	NotebookDigest, NotebookVersionPolicy,
 };
 
 use crate::stores::{
@@ -32,6 +33,7 @@ pub async fn spawn_block_sync(
 	pool: PgPool,
 	ticker: Ticker,
 	reconnect_delay: Duration,
+	notebook_version_policy: Arc<RwLock<NotebookVersionPolicy>>,
 ) -> anyhow::Result<tokio::task::JoinHandle<()>> {
 	let notary_activated_block =
 		get_notary_activation(rpc_url.clone(), notary_id, pool.clone(), &ticker).await?;
@@ -40,8 +42,15 @@ pub async fn spawn_block_sync(
 		let ticker = ticker;
 		loop {
 			// this loop is to restart with a new client if the previous one fails
-			match subscribe_to_blocks(&rpc_url, notary_id, notary_activated_block, &pool, &ticker)
-				.await
+			match subscribe_to_blocks(
+				&rpc_url,
+				notary_id,
+				notary_activated_block,
+				&pool,
+				&ticker,
+				&notebook_version_policy,
+			)
+			.await
 			{
 				// if it returns, it means the client disconnected
 				Ok(_) => info!("Waiting 5 seconds to restart block watch thread"),
@@ -207,7 +216,23 @@ async fn process_finalized_block(
 	block: Block<ArgonConfig, ArgonOnlineClient>,
 	notary_id: NotaryId,
 	ticker: &Ticker,
+	mainchain_client: &MainchainClient,
+	notebook_version_policy: &RwLock<NotebookVersionPolicy>,
 ) -> anyhow::Result<()> {
+	let events = block.events().await?;
+	for event in events.iter() {
+		let event = event?;
+		if event.pallet_name() == "Notebook" &&
+			event.variant_name() == "MinimumNotebookVersionScheduled"
+		{
+			// Chain policy is authoritative independently of local block bookkeeping. Refresh
+			// first, including on replay, so a duplicate or failed database update cannot skip
+			// the deadline.
+			let policy = mainchain_client.notebook_version_policy().await?;
+			*notebook_version_policy.write().await = policy;
+			break;
+		}
+	}
 	if BlocksStore::record_finalized(db, block.hash()).await.is_err() {
 		return Ok(());
 	}
@@ -227,8 +252,8 @@ async fn process_finalized_block(
 		.map(|digest| digest.0)
 		.unwrap_or(ticker.current());
 
-	let events = block.events().await?;
-	for event in events.iter().flatten() {
+	for event in events.iter() {
+		let event = event?;
 		if let Some(Ok(meta_change)) =
 			event.as_event::<api::notaries::events::NotaryMetaUpdated>().transpose()
 		{
@@ -327,11 +352,16 @@ async fn subscribe_to_blocks(
 	notary_activated_block: BlockNumber,
 	pool: &PgPool,
 	ticker: &Ticker,
+	notebook_version_policy: &RwLock<NotebookVersionPolicy>,
 ) -> anyhow::Result<bool> {
 	let mainchain_client = MainchainClient::try_until_connected(rpc_url, 2500, 120_000).await?;
 	let client = mainchain_client.live.clone();
 	let mut blocks_sub = client.blocks().subscribe_all().await?;
 	let mut finalized_sub = client.blocks().subscribe_finalized().await?;
+	// Subscribe before the snapshot so a concurrent policy update is either in the snapshot
+	// or buffered by the finalized-block stream, including when another worker synced it first.
+	let policy = mainchain_client.notebook_version_policy().await?;
+	*notebook_version_policy.write().await = policy;
 
 	{
 		let mut tx = pool.begin().await?;
@@ -350,7 +380,15 @@ async fn subscribe_to_blocks(
 
 		for block in missing_blocks.into_iter() {
 			process_block(&mut tx, &block, notary_id).await?;
-			process_finalized_block(&mut tx, block, notary_id, ticker).await?;
+			process_finalized_block(
+				&mut tx,
+				block,
+				notary_id,
+				ticker,
+				&mainchain_client,
+				notebook_version_policy,
+			)
+			.await?;
 		}
 		tx.commit().await?;
 	}
@@ -377,7 +415,7 @@ async fn subscribe_to_blocks(
 					Some(Ok(block)) => {
 						let mut tx = pool.begin().await?;
 						process_block(&mut tx, &block, notary_id).await?;
-						process_finalized_block(&mut tx, block, notary_id, ticker).await?;
+						process_finalized_block(&mut tx, block, notary_id, ticker, &mainchain_client, notebook_version_policy).await?;
 						tx.commit().await?;
 					},
 					Some(Err(e)) => {
@@ -414,6 +452,7 @@ mod tests {
 			pool.clone(),
 			ticker,
 			Duration::from_millis(100),
+			Default::default(),
 		)
 		.await
 		.expect("Failed to setup block sync");
@@ -438,7 +477,16 @@ mod tests {
 		process_block(&mut db, &finalized_block, 1)
 			.await
 			.expect("should not fail with a duplicate");
-		assert!(process_finalized_block(&mut db, finalized_block, 1, &ticker).await.is_ok());
+		assert!(process_finalized_block(
+			&mut db,
+			finalized_block,
+			1,
+			&ticker,
+			&node.client,
+			&Default::default()
+		)
+		.await
+		.is_ok());
 
 		Ok(())
 	}
@@ -456,6 +504,7 @@ mod tests {
 			pool.clone(),
 			ticker,
 			Duration::from_millis(100),
+			Default::default(),
 		)
 		.await
 		.expect("Failed to setup block sync");

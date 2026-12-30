@@ -35,7 +35,7 @@ impl BalanceTipStore {
 		change_index: u32,
 		channel_hold_note: Option<Note>,
 		timeout_millis: u32,
-	) -> BoxFutureResult<'a, Option<H256>> {
+	) -> BoxFutureResult<'a, Option<BalanceTipResult>> {
 		let key = BalanceTip::create_key(account_id, &account_type);
 
 		let mut provided_tip: Option<H256> = None;
@@ -56,23 +56,22 @@ impl BalanceTipStore {
 				.execute(&mut *db)
 				.await?;
 			let value = sqlx::query!(
-				r#"SELECT value FROM balance_tips WHERE key = $1 FOR UPDATE LIMIT 1"#,
+				r#"SELECT value, last_changed_notebook, last_changed_tick FROM balance_tips WHERE key = $1 FOR UPDATE LIMIT 1"#,
 				key.as_slice()
 			)
 			.fetch_optional(db)
 			.await?;
 
-			let tip = if let Some(value) = value {
-				let vec = value.value;
-				let tip = H256::from_slice(vec.as_slice());
-				Some(tip)
-			} else {
-				None
-			};
+			let tip = value.map(|value| BalanceTipResult {
+				balance_tip: H256::from_slice(&value.value),
+				notebook_number: value.last_changed_notebook as NotebookNumber,
+				tick: value.last_changed_tick as Tick,
+			});
 
+			let stored_tip = tip.as_ref().map(|tip| tip.balance_tip);
 			ensure!(
-				tip == provided_tip,
-				Error::BalanceTipMismatch { change_index, stored_tip: tip, provided_tip }
+				stored_tip == provided_tip,
+				Error::BalanceTipMismatch { change_index, stored_tip, provided_tip }
 			);
 
 			Ok(tip)
@@ -216,7 +215,8 @@ mod tests {
 				None,
 				10
 			)
-			.await?,
+			.await?
+			.map(|tip| tip.balance_tip),
 			Some(
 				BalanceTip::compute_tip(
 					1,

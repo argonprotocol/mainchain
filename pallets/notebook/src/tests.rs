@@ -2,7 +2,8 @@ use crate::{
 	mock::*,
 	pallet::{
 		AccountOriginLastChangedNotebookByNotary, LastNotebookDetailsByNotary,
-		NotariesLockedForFailedAudit, NotebookChangedAccountsRootByNotary,
+		LockedNotaryReadyForReprocess, NotariesLockedForFailedAudit,
+		NotebookChangedAccountsRootByNotary,
 	},
 	Error, Event,
 };
@@ -97,6 +98,8 @@ fn it_locks_notaries_on_audit_failure() {
 		// should only callback for the valid notebook
 		assert_eq!(callbacks.len(), 1);
 		assert_eq!(callbacks[0], header1);
+		assert_eq!(Notebook::notebooks_in_block(), vec![(1, 1, 1)]);
+		assert_eq!(crate::BlockNotebooks::<Test>::get(), digest);
 		// should store that it's no longer valid
 		assert_eq!(LastNotebookDetailsByNotary::<Test>::get(2).len(), 0);
 		// this is the default verify error
@@ -189,7 +192,23 @@ fn it_can_submit_transactions_to_unlock_audits() {
 			NotaryState::Reactivated { reprocess_notebook_number: 1 }
 		);
 
-		// should be able to submit again
+		let header2 = make_header(2, 2);
+		CurrentTick::set(3);
+		Digests::mutate(|d| d.notebooks = notebook_digest(vec![(1, 2, 2, false)]));
+		assert_err!(
+			Notebook::submit(
+				RuntimeOrigin::none(),
+				vec![SignedNotebookHeader {
+					signature: Ed25519Keyring::Bob.pair().sign(header2.hash().as_ref()),
+					header: header2.clone(),
+				}]
+			),
+			Error::<Test>::MissingNotebookNumber
+		);
+		assert_eq!(LockedNotaryReadyForReprocess::<Test>::get(1), Some(1));
+
+		// A failed retry keeps the marker and applies no financial callbacks.
+		Digests::mutate(|d| d.notebooks = notebook_digest(vec![(1, 1, 1, true)]));
 		assert_ok!(Notebook::submit(
 			RuntimeOrigin::none(),
 			vec![SignedNotebookHeader {
@@ -197,6 +216,220 @@ fn it_can_submit_transactions_to_unlock_audits() {
 				signature: Ed25519Keyring::Bob.pair().sign(header1.hash().as_ref())
 			},]
 		));
+		assert!(Notebook::notary_failed_audit_by_id(1).is_some());
+		assert_eq!(LockedNotaryReadyForReprocess::<Test>::get(1), Some(1));
+		assert!(NotebookEvents::get().is_empty());
+		assert!(Notebook::notebooks_in_block().is_empty());
+		Notebook::on_finalize(2);
+
+		assert_ok!(Notebook::unlock(RuntimeOrigin::signed(Ed25519Keyring::Bob.to_account_id()), 1));
+		Notebook::on_initialize(3);
+		Digests::mutate(|d| {
+			d.notebooks = notebook_digest(vec![(1, 1, 1, false), (1, 2, 2, false)])
+		});
+		assert_ok!(Notebook::submit(
+			RuntimeOrigin::none(),
+			vec![
+				SignedNotebookHeader {
+					signature: Ed25519Keyring::Bob.pair().sign(header1.hash().as_ref()),
+					header: header1.clone(),
+				},
+				SignedNotebookHeader {
+					signature: Ed25519Keyring::Bob.pair().sign(header2.hash().as_ref()),
+					header: header2.clone(),
+				},
+			]
+		));
+		assert_eq!(LockedNotaryReadyForReprocess::<Test>::get(1), None);
+		assert_eq!(Notebook::get_state(1), NotaryState::Active);
+		assert_eq!(Notebook::latest_notebook_by_notary(), BTreeMap::from([(1, (2, 2))]));
+		assert_eq!(NotebookEvents::get(), vec![header1, header2]);
+
+		assert_ok!(Notebook::unlock(RuntimeOrigin::signed(Ed25519Keyring::Bob.to_account_id()), 1));
+		assert_eq!(Notebook::get_state(1), NotaryState::Active);
+	});
+}
+
+#[test]
+fn it_rejects_a_notebook_without_accepting_its_financial_state() {
+	for state in [
+		NotaryState::Active,
+		NotaryState::Locked {
+			notebook_number: 17,
+			at_tick: 17,
+			failed_audit_reason: VerifyError::InvalidBlockVoteList,
+		},
+		NotaryState::Reactivated { reprocess_notebook_number: 17 },
+	] {
+		new_test_ext().execute_with(|| {
+			System::set_block_number(1);
+			NotebookEvents::set(vec![]);
+			let origin = AccountOrigin { notebook_number: 1, account_uid: 1 };
+			for number in 1..=16 {
+				CurrentTick::set(number as Tick + 1);
+				let mut accepted = make_header(number, number as Tick);
+				accepted.changed_account_origins = bounded_vec![origin.clone()];
+				Notebook::process_notebook(accepted);
+			}
+			CurrentTick::set(18);
+			match state {
+				NotaryState::Locked { notebook_number, at_tick, ref failed_audit_reason } => {
+					NotariesLockedForFailedAudit::<Test>::insert(
+						1,
+						(notebook_number, at_tick, failed_audit_reason.clone()),
+					);
+					LockedNotaryReadyForReprocess::<Test>::insert(1, notebook_number);
+				},
+				NotaryState::Reactivated { reprocess_notebook_number } => {
+					LockedNotaryReadyForReprocess::<Test>::insert(1, reprocess_notebook_number);
+				},
+				NotaryState::Active => {},
+			}
+
+			let mut rejected = Box::new(make_header(17, 17));
+			rejected.tax = 100;
+			rejected.changed_account_origins = bounded_vec![origin.clone()];
+			rejected.chain_transfers = bounded_vec![ChainTransfer::ToLocalchain { transfer_id: 1 }];
+			rejected.domains = bounded_vec![(H256::repeat_byte(8), Alice.to_account_id())];
+			rejected.block_votes_root = H256::repeat_byte(9);
+			rejected.block_voting_power = 100;
+			rejected.parent_secret = Some(H256::repeat_byte(10));
+			let secret = H256::repeat_byte(11);
+			rejected.secret_hash = rejected.hash_secret(secret);
+			let financial_state = (
+				NotebookChangedAccountsRootByNotary::<Test>::iter().collect::<Vec<_>>(),
+				AccountOriginLastChangedNotebookByNotary::<Test>::iter().collect::<Vec<_>>(),
+			);
+			let rejected_hash = rejected.hash();
+			assert_ok!(Notebook::reject_notebook(
+				RuntimeOrigin::root(),
+				rejected_hash,
+				rejected.clone()
+			));
+			System::assert_last_event(
+				Event::<Test>::NotebookRejected {
+					notary_id: 1,
+					notebook_number: 17,
+					notebook_hash: rejected_hash,
+				}
+				.into(),
+			);
+			assert_eq!(Notebook::latest_notebook_by_notary(), BTreeMap::from([(1, (17, 17))]));
+			assert_eq!(
+				Notebook::get_state(1),
+				NotaryState::Reactivated { reprocess_notebook_number: 17 }
+			);
+			assert_eq!(LockedNotaryReadyForReprocess::<Test>::get(1), Some(17));
+			assert_eq!(LastNotebookDetailsByNotary::<Test>::get(1).len(), 16);
+			assert_eq!(
+				(
+					NotebookChangedAccountsRootByNotary::<Test>::iter().collect::<Vec<_>>(),
+					AccountOriginLastChangedNotebookByNotary::<Test>::iter().collect::<Vec<_>>(),
+				),
+				financial_state
+			);
+			assert!(NotebookEvents::get().is_empty());
+			assert_eq!(Notebook::get_eligible_tick_votes_root(1, 17), None);
+			assert_eq!(Notebook::notebooks_at_tick(17), vec![(1, 17, None)]);
+			assert_err!(
+				Notebook::reject_notebook(RuntimeOrigin::root(), rejected_hash, rejected),
+				Error::<Test>::DuplicateNotebookNumber
+			);
+
+			let vote = BlockVote::create_default_vote(NotaryOperator::get(), 18);
+			let mut next_header = make_header(18, 18);
+			next_header.parent_secret = Some(secret);
+			next_header.changed_accounts_root = H256::zero();
+			next_header.block_votes_root = merkle_root::<BlakeTwo256, _>([vote.encode()]);
+			let next = argon_primitives::Notebook::build(
+				next_header.clone(),
+				vec![Notarization::new(vec![], vec![vote], vec![])],
+				vec![],
+			);
+			assert_ok!(Notebook::audit_notebook(
+				1,
+				1,
+				18,
+				18,
+				next_header.hash(),
+				&next.encode(),
+				vec![]
+			));
+			CurrentTick::set(19);
+			Digests::mutate(|d| d.notebooks = notebook_digest(vec![(1, 18, 18, false)]));
+			assert_ok!(Notebook::submit(
+				RuntimeOrigin::none(),
+				vec![SignedNotebookHeader {
+					signature: Ed25519Keyring::Bob.pair().sign(next_header.hash().as_ref()),
+					header: next_header.clone(),
+				}]
+			));
+			assert_eq!(NotebookEvents::get(), vec![next_header]);
+			assert_eq!(Notebook::get_state(1), NotaryState::Active);
+			assert_eq!(NotebookChangedAccountsRootByNotary::<Test>::get(1, 17), None);
+		});
+	}
+}
+
+#[test]
+fn it_rejects_a_notebook_with_a_stale_reprocess_marker_from_an_older_runtime() {
+	new_test_ext().execute_with(|| {
+		CurrentTick::set(3);
+		let accepted = make_header(1, 1);
+		Notebook::process_notebook(accepted);
+		// Older successful retries left the accepted notebook's marker behind.
+		LockedNotaryReadyForReprocess::<Test>::insert(1, 1);
+		let blocked = Box::new(make_header(2, 2));
+		assert_ok!(Notebook::reject_notebook(RuntimeOrigin::root(), blocked.hash(), blocked));
+		assert_eq!(Notebook::latest_notebook_by_notary(), BTreeMap::from([(1, (2, 2))]));
+		assert_eq!(
+			Notebook::get_state(1),
+			NotaryState::Reactivated { reprocess_notebook_number: 2 }
+		);
+	});
+}
+
+#[test]
+fn it_checks_authority_hash_and_position_before_rejecting_a_notebook() {
+	new_test_ext().execute_with(|| {
+		Notebook::process_notebook(make_header(1, 1));
+		CurrentTick::set(3);
+		let header = Box::new(make_header(2, 2));
+		let hash = header.hash();
+		assert_noop!(
+			Notebook::reject_notebook(
+				RuntimeOrigin::signed(Alice.to_account_id()),
+				hash,
+				header.clone()
+			),
+			DispatchError::BadOrigin
+		);
+		assert_noop!(
+			Notebook::reject_notebook(RuntimeOrigin::root(), H256::zero(), header.clone()),
+			Error::<Test>::InvalidNotebookHeaderHash
+		);
+		let future = Box::new(make_header(2, 3));
+		assert_noop!(
+			Notebook::reject_notebook(RuntimeOrigin::root(), future.hash(), future),
+			Error::<Test>::InvalidNotebookSubmissionTick
+		);
+		let out_of_order = Box::new(make_header(3, 2));
+		assert_noop!(
+			Notebook::reject_notebook(RuntimeOrigin::root(), out_of_order.hash(), out_of_order),
+			Error::<Test>::MissingNotebookNumber
+		);
+		NotariesLockedForFailedAudit::<Test>::insert(1, (2, 1, VerifyError::InvalidBlockVoteList));
+		assert_noop!(
+			Notebook::reject_notebook(RuntimeOrigin::root(), hash, header.clone()),
+			Error::<Test>::NotebookDoesNotMatchFailure
+		);
+		NotariesLockedForFailedAudit::<Test>::remove(1);
+		LockedNotaryReadyForReprocess::<Test>::insert(1, 3);
+		assert_noop!(
+			Notebook::reject_notebook(RuntimeOrigin::root(), hash, header),
+			Error::<Test>::InvalidReprocessNotebook
+		);
+		assert_eq!(Notebook::latest_notebook_by_notary(), BTreeMap::from([(1, (1, 1))]));
 	});
 }
 
@@ -494,6 +727,46 @@ fn it_tracks_notebooks_received_out_of_tick() {
 }
 
 #[test]
+fn it_schedules_a_minimum_notebook_version_by_notebook_tick() {
+	new_test_ext().execute_with(|| {
+		CurrentTick::set(5);
+		assert_noop!(
+			Notebook::schedule_minimum_notebook_version(
+				RuntimeOrigin::signed(Alice.to_account_id()),
+				3,
+				10
+			),
+			DispatchError::BadOrigin
+		);
+		assert_noop!(
+			Notebook::schedule_minimum_notebook_version(RuntimeOrigin::root(), 3, 5),
+			Error::<Test>::NotebookVersionDeadlineNotFuture
+		);
+		assert_noop!(
+			Notebook::schedule_minimum_notebook_version(RuntimeOrigin::root(), 4, 10),
+			Error::<Test>::InvalidMinimumNotebookVersion
+		);
+		assert_ok!(Notebook::schedule_minimum_notebook_version(RuntimeOrigin::root(), 3, 10));
+		let policy = crate::MinimumNotebookVersion::<Test>::get();
+		assert_eq!(policy.required_version_at(9), 1);
+		assert_eq!(policy.required_version_at(10), 3);
+		assert_eq!(policy.required_version_at(11), 3);
+
+		// Governance may replace a pending deadline without accumulating schedule entries.
+		assert_ok!(Notebook::schedule_minimum_notebook_version(RuntimeOrigin::root(), 3, 20));
+		CurrentTick::set(20);
+		let activated = crate::MinimumNotebookVersion::<Test>::get();
+		assert_eq!(activated.required_version_at(19), 1);
+		assert_eq!(activated.required_version_at(20), 3);
+		assert_noop!(
+			Notebook::schedule_minimum_notebook_version(RuntimeOrigin::root(), 2, 30),
+			Error::<Test>::InvalidMinimumNotebookVersion
+		);
+		assert_eq!(crate::MinimumNotebookVersion::<Test>::get(), activated);
+	});
+}
+
+#[test]
 fn it_can_audit_notebooks() {
 	new_test_ext().execute_with(|| {
 		// Go past genesis block so events get deposited
@@ -574,13 +847,46 @@ fn it_can_audit_notebooks() {
 		notebook.hash = notebook.calculate_hash();
 		notebook.signature = Ed25519Keyring::Bob.pair().sign(notebook.hash.as_ref());
 		let header_hash = notebook.header.hash();
-
+		CurrentTick::set(0);
+		assert_ok!(Notebook::schedule_minimum_notebook_version(RuntimeOrigin::root(), 3, 2));
+		CurrentTick::set(100);
+		// A valid old notebook remains valid when it arrives after the deadline.
 		assert_ok!(Notebook::audit_notebook(
 			1,
 			notary_id,
 			1,
 			1,
 			header_hash,
+			&notebook.encode(),
+			vec![]
+		));
+		notebook.header.tick = 2;
+		notebook.hash = notebook.calculate_hash();
+		notebook.signature = Ed25519Keyring::Bob.pair().sign(notebook.hash.as_ref());
+		assert_eq!(
+			Notebook::audit_notebook(
+				1,
+				notary_id,
+				1,
+				2,
+				notebook.header.hash(),
+				&notebook.encode(),
+				vec![]
+			),
+			Err(VerifyError::InvalidNotebookVersion)
+		);
+		notebook.header.version = 3;
+		notebook.notarizations[1].block_votes[0] =
+			BlockVote::create_default_vote(NotaryOperator::get(), 2);
+		notebook.header.block_votes_root = block_votes_root(notebook.notarizations.to_vec());
+		notebook.hash = notebook.calculate_hash();
+		notebook.signature = Ed25519Keyring::Bob.pair().sign(notebook.hash.as_ref());
+		assert_ok!(Notebook::audit_notebook(
+			3,
+			notary_id,
+			1,
+			2,
+			notebook.header.hash(),
 			&notebook.encode(),
 			vec![]
 		));

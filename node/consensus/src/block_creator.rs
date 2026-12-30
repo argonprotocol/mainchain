@@ -10,7 +10,7 @@ use argon_primitives::{
 	},
 	tick::{Tick, TickDigest, Ticker},
 	Balance, BestBlockVoteSeal, BitcoinApis, BlockSealApis, BlockSealAuthorityId, BlockSealDigest,
-	Digestset, NotaryApis, NotebookApis, TickApis, VotingSchedule,
+	Digestset, NotaryApis, NotebookApis, NotebookHeaderData, TickApis, VotingSchedule,
 };
 use argon_runtime::{NotaryRecordT, NotebookVerifyError};
 use codec::{Codec, MaxEncodedLen};
@@ -20,7 +20,7 @@ use polkadot_sdk::*;
 use sc_client_api::{AuxStore, TrieCacheContext};
 use sc_consensus::{BlockImport, BlockImportParams, ImportResult, StateAction, StorageChanges};
 use sp_api::ProvideRuntimeApi;
-use sp_blockchain::HeaderBackend;
+use sp_blockchain::{ApplyExtrinsicFailed, Error as BlockchainError, HeaderBackend};
 use sp_consensus::{BlockOrigin, Environment, Proposal, ProposeArgs, Proposer};
 use sp_inherents::{InherentData, InherentDataProvider};
 use sp_runtime::{
@@ -74,7 +74,7 @@ where
 		+ TickApis<Block>
 		+ BitcoinApis<Block, Balance>,
 	PF: Environment<Block> + Send + Sync + 'static,
-	PF::Proposer: Proposer<Block>,
+	PF::Proposer: Proposer<Block, Error = BlockchainError>,
 	A: Codec + MaxEncodedLen + Clone + Send + Sync + 'static,
 	JS: sc_consensus::JustificationSyncLink<Block> + Clone + Send + Sync + 'static,
 	B: sc_client_api::Backend<Block> + Send + Sync + 'static,
@@ -99,35 +99,57 @@ where
 			},
 		};
 
-		let (inherent_data, inherent_digest, proposal_meta) = self
-			.create_inherents(author, parent_hash, submitting_tick, timestamp_millis, seal_inherent)
-			.await
-			.ok()?;
+		let voting_schedule = VotingSchedule::when_creating_block(submitting_tick);
+		let mut notebook_headers = get_notebook_header_data(
+			&self.client,
+			&self.aux_client,
+			&parent_hash,
+			&voting_schedule,
+		)
+		.await
+		.ok()?;
 
-		let mut proposer = self.proposer.lock().await;
-		let proposer: PF::Proposer = match proposer.init(&parent_header).await {
-			Ok(x) => x,
-			Err(err) => {
-				tracing::warn!(?err, "Unable to propose. Creating proposer failed");
-				return None;
-			},
-		};
-		let size_limit = None;
-		let proposal = proposer
-			.propose(ProposeArgs {
-				inherent_data,
-				inherent_digests: inherent_digest,
-				max_duration: self.authoring_duration,
-				block_size_limit: size_limit,
-				..Default::default()
-			})
-			.await
-			.inspect_err(|err| {
-				tracing::warn!(?err, "Unable to propose. Creating proposer failed");
-			})
-			.ok()?;
+		loop {
+			let (inherent_data, inherent_digest, proposal_meta) = self
+				.create_inherents(
+					author.clone(),
+					parent_hash,
+					submitting_tick,
+					timestamp_millis,
+					seal_inherent.clone(),
+					notebook_headers.clone(),
+				)
+				.await
+				.ok()?;
 
-		Some(BlockProposal { proposal, proposal_meta })
+			let mut proposer = self.proposer.lock().await;
+			let proposer: PF::Proposer = match proposer.init(&parent_header).await {
+				Ok(x) => x,
+				Err(err) => {
+					tracing::warn!(?err, "Unable to propose. Creating proposer failed");
+					return None;
+				},
+			};
+			match proposer
+				.propose(ProposeArgs {
+					inherent_data,
+					inherent_digests: inherent_digest,
+					max_duration: self.authoring_duration,
+					..Default::default()
+				})
+				.await
+			{
+				Ok(proposal) => return Some(BlockProposal { proposal, proposal_meta }),
+				Err(err) => {
+					tracing::warn!(?err, "Unable to propose. Creating proposer failed");
+					notebook_headers = prepare_notebook_retry(notebook_headers, &err)?;
+
+					tracing::warn!(
+						"Retrying proposal without failed notebook reports rejected by the runtime"
+					);
+				},
+			}
+		}
 	}
 
 	async fn create_inherents(
@@ -137,19 +159,8 @@ where
 		submitting_tick: Tick,
 		timestamp_millis: u64,
 		seal_inherent: BlockSealInherentNodeSide,
+		notebook_header_data: NotebookHeaderData<NotebookVerifyError>,
 	) -> Result<(InherentData, Digest, ProposalMeta), Error> {
-		let voting_schedule = VotingSchedule::when_creating_block(submitting_tick);
-		let notebook_header_data = get_notebook_header_data(
-			&self.client,
-			&self.aux_client,
-			&parent_hash,
-			&voting_schedule,
-		)
-		.await
-		.inspect_err(|err| {
-			tracing::warn!(?err, "Unable to get inherent data");
-		})?;
-
 		info!(
 			"Proposing block at tick {} with {} notebooks",
 			submitting_tick,
@@ -280,4 +291,33 @@ where
 pub struct BlockProposal<Block: BlockT> {
 	pub proposal: Proposal<Block>,
 	pub proposal_meta: ProposalMeta,
+}
+
+/// A failed report can still have a header the runtime cannot accept. Keep the successful
+/// prefixes for one fresh proposal; with no failure reports left, another retry is not allowed.
+pub(super) fn prepare_notebook_retry(
+	mut headers: NotebookHeaderData<NotebookVerifyError>,
+	error: &BlockchainError,
+) -> Option<NotebookHeaderData<NotebookVerifyError>> {
+	let BlockchainError::ApplyExtrinsicFailed(ApplyExtrinsicFailed::Validity(validity_error)) =
+		error
+	else {
+		return None;
+	};
+	if !validity_error.was_mandatory() {
+		return None;
+	}
+	let original_count = headers.notebook_digest.notebooks.len();
+	for index in (0..original_count).rev() {
+		if headers.notebook_digest.notebooks[index].audit_first_failure.is_none() {
+			continue;
+		}
+		headers.signed_headers.remove(index);
+		headers.notebook_digest.notebooks.remove(index);
+	}
+	if headers.notebook_digest.notebooks.len() == original_count {
+		return None;
+	}
+
+	Some(headers)
 }

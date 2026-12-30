@@ -226,3 +226,248 @@ impl S3Archive {
 		Ok(())
 	}
 }
+
+#[cfg(test)]
+mod publication_tests {
+	use std::{
+		collections::BTreeMap,
+		sync::{Arc, Mutex},
+		time::Duration,
+	};
+
+	use codec::{Decode, Encode};
+	use futures::StreamExt;
+	use polkadot_sdk::*;
+	use rusoto_core::{
+		request::{DispatchSignedRequestFuture, HttpResponse},
+		signature::{SignedRequest, SignedRequestPayload},
+		ByteStream, DispatchSignedRequest, HttpDispatchError,
+	};
+	use rusoto_credential::StaticProvider;
+	use sp_keyring::Sr25519Keyring::Ferdie;
+	use sp_keystore::{testing::MemoryKeystore, Keystore};
+	use sqlx::PgPool;
+	use substrate_prometheus_endpoint::Registry;
+	use tokio::sync::RwLock;
+
+	use super::*;
+	use crate::{
+		notary_metrics::NotaryMetrics,
+		notebook_closer::{FinalizedNotebookHeaderListener, NotebookCloser, NOTARY_KEYID},
+		server::NotebookHeaderStream,
+		stores::{
+			notebook::NotebookStore,
+			notebook_header::NotebookHeaderStore,
+			notebook_status::{NotebookFinalizationStep, NotebookStatusStore},
+			registered_key::RegisteredKeyStore,
+		},
+	};
+	use argon_primitives::{tick::Ticker, Notebook, NotebookVersionPolicy, SignedNotebookHeader};
+
+	#[derive(Default)]
+	struct ArchiveObjects {
+		fail_path: Option<String>,
+		writes: Vec<(String, Vec<u8>)>,
+		objects: BTreeMap<String, Vec<u8>>,
+	}
+
+	#[derive(Clone)]
+	struct ArchiveDispatcher(Arc<Mutex<ArchiveObjects>>);
+
+	impl DispatchSignedRequest for ArchiveDispatcher {
+		fn dispatch(
+			&self,
+			request: SignedRequest,
+			_: Option<Duration>,
+		) -> DispatchSignedRequestFuture {
+			let objects = self.0.clone();
+			Box::pin(async move {
+				assert_eq!(request.method, "PUT");
+				let body = match request.payload {
+					Some(SignedRequestPayload::Buffer(bytes)) => bytes.to_vec(),
+					Some(SignedRequestPayload::Stream(mut stream)) => {
+						let mut body = Vec::new();
+						while let Some(chunk) = stream.next().await {
+							let chunk = chunk.map_err(|e| HttpDispatchError::new(e.to_string()))?;
+							body.extend_from_slice(&chunk);
+						}
+						body
+					},
+					None => Vec::new(),
+				};
+				let mut objects = objects.lock().unwrap();
+				objects.writes.push((request.path.clone(), body.clone()));
+				if objects.fail_path.as_ref().is_some_and(|path| request.path.ends_with(path)) {
+					return Ok(HttpResponse {
+						status: 503u16.try_into().unwrap(),
+						body: ByteStream::from(
+							b"<Error><Code>ServiceUnavailable</Code></Error>".to_vec(),
+						),
+						headers: Default::default(),
+					});
+				}
+				objects.objects.insert(request.path, body);
+				Ok(HttpResponse {
+					status: 200u16.try_into().unwrap(),
+					body: ByteStream::from(Vec::new()),
+					headers: Default::default(),
+				})
+			})
+		}
+	}
+
+	#[sqlx::test]
+	async fn publication_retries_reuse_committed_secret(pool: PgPool) -> anyhow::Result<()> {
+		let objects = Arc::new(Mutex::new(ArchiveObjects::default()));
+		let body_path = format!("{}/1.scale", get_notebook_bucket(1));
+		let header_path = format!("{}/1.scale", get_header_bucket(1));
+		objects.lock().unwrap().fail_path = Some(body_path.clone());
+		let archive = S3Archive {
+			bucket_name: "publication-test".to_string(),
+			notary_id: 1,
+			client: S3Client::new_with(
+				ArchiveDispatcher(objects.clone()),
+				StaticProvider::new_minimal("synthetic".to_string(), "synthetic".to_string()),
+				Region::Custom {
+					name: "us-east-1".to_string(),
+					endpoint: "http://archive.invalid".to_string(),
+				},
+			),
+			credentials_provider: DefaultCredentialsProvider::new()?,
+			remove_bucket_on_drop: false,
+		};
+		let keystore = MemoryKeystore::new();
+		let public = keystore.ed25519_generate_new(NOTARY_KEYID, Some("//Ferdie"))?;
+		let mut db = pool.acquire().await?;
+		NotebookHeaderStore::create(&mut db, 1, 1, 1, 0).await?;
+		RegisteredKeyStore::store_public(&mut *db, public, 1).await?;
+		NotebookStatusStore::next_step(&mut *db, 1, NotebookFinalizationStep::Open).await?;
+		drop(db);
+		let mut closer = NotebookCloser {
+			pool: pool.clone(),
+			keystore: keystore.into(),
+			notary_id: 1,
+			operator_account_id: Ferdie.to_account_id(),
+			ticker: Ticker::new(60_000, 2),
+			s3_buckets: archive,
+			notary_metrics: Arc::new(NotaryMetrics::new(&Registry::new())?),
+			notebook_version_policy: Arc::new(RwLock::new(NotebookVersionPolicy::default())),
+		};
+		let (sender, headers) = NotebookHeaderStream::channel();
+		let mut subscription = headers.subscribe(10);
+		let mut listener = FinalizedNotebookHeaderListener::connect(
+			pool.clone(),
+			sender,
+			Duration::from_millis(10),
+		)
+		.await?;
+
+		assert!(closer.try_close_notebook().await.is_err());
+		let secret: Option<Vec<u8>> =
+			sqlx::query_scalar("SELECT secret FROM notebook_secrets WHERE notebook_number = 1")
+				.fetch_optional(&pool)
+				.await?;
+		assert!(secret.is_some(), "the notebook secret must survive an upload failure");
+		let secret = secret.unwrap();
+		assert!(NotebookHeaderStore::load_with_signature(&pool, 1).await.is_err());
+		assert_eq!(NotebookHeaderStore::latest(&pool).await?.last_closed_notebook_number, 0);
+		assert!(listener.next().await?.is_none());
+		let body = objects.lock().unwrap().writes[0].1.clone();
+		let notebook = Notebook::decode(&mut body.as_slice())?;
+		assert!(notebook.verify_hash());
+		assert_eq!(
+			notebook.header.secret_hash,
+			notebook.header.hash_secret(sp_core::H256::from_slice(&secret))
+		);
+		assert!(objects.lock().unwrap().objects.is_empty());
+
+		// Reload the installed key into a new closer, as on a notary restart.
+		let keys = MemoryKeystore::new();
+		assert_eq!(keys.ed25519_generate_new(NOTARY_KEYID, Some("//Ferdie"))?, public);
+		closer = NotebookCloser { keystore: keys.into(), ..closer.clone() };
+		objects.lock().unwrap().fail_path = Some(header_path.clone());
+		assert!(closer.try_close_notebook().await.is_err());
+		let header = objects
+			.lock()
+			.unwrap()
+			.writes
+			.iter()
+			.find(|(path, _)| path.ends_with(&header_path))
+			.unwrap()
+			.1
+			.clone();
+		let signed_header = SignedNotebookHeader::decode(&mut header.as_slice())?;
+		assert_eq!(signed_header.header, notebook.header);
+		assert_eq!(NotebookHeaderStore::latest(&pool).await?.last_closed_notebook_number, 0);
+		assert!(listener.next().await?.is_none());
+
+		sqlx::raw_sql(
+			r#"
+			CREATE FUNCTION fail_publication_commit() RETURNS TRIGGER AS $$
+			BEGIN
+				IF NEW.step = 3 THEN
+					RAISE EXCEPTION 'synthetic publication commit failure';
+				END IF;
+				RETURN NEW;
+			END;
+			$$ LANGUAGE plpgsql;
+			CREATE CONSTRAINT TRIGGER fail_publication_commit
+			AFTER UPDATE ON notebook_status DEFERRABLE INITIALLY DEFERRED
+			FOR EACH ROW EXECUTE PROCEDURE fail_publication_commit();
+		"#,
+		)
+		.execute(&pool)
+		.await?;
+		objects.lock().unwrap().fail_path = None;
+		assert!(closer.try_close_notebook().await.is_err());
+		assert_eq!(
+			NotebookStatusStore::get(&pool, 1).await?.step as i32,
+			NotebookFinalizationStep::ReadyForClose as i32
+		);
+		let retained: Vec<u8> =
+			sqlx::query_scalar("SELECT secret FROM notebook_secrets WHERE notebook_number = 1")
+				.fetch_one(&pool)
+				.await?;
+		assert_eq!(retained, secret);
+		assert!(NotebookHeaderStore::load_with_signature(&pool, 1).await.is_err());
+		assert_eq!(NotebookHeaderStore::latest(&pool).await?.last_closed_notebook_number, 0);
+		assert!(listener.next().await?.is_none());
+
+		sqlx::query("DROP TRIGGER fail_publication_commit ON notebook_status")
+			.execute(&pool)
+			.await?;
+		let keys = MemoryKeystore::new();
+		assert_eq!(keys.ed25519_generate_new(NOTARY_KEYID, Some("//Ferdie"))?, public);
+		closer = NotebookCloser { keystore: keys.into(), ..closer.clone() };
+		closer.try_close_notebook().await?;
+		assert_eq!(NotebookHeaderStore::latest(&pool).await?.last_closed_notebook_number, 1);
+		assert_eq!(NotebookHeaderStore::load_raw_header(&pool, 1).await?, header);
+		assert_eq!(
+			NotebookStore::load_finalized(&mut *pool.acquire().await?, 1).await?.encode(),
+			body
+		);
+		assert_eq!(listener.next().await?.unwrap().encode(), header);
+		let (observed, _) = tokio::time::timeout(Duration::from_secs(1), subscription.next())
+			.await?
+			.unwrap();
+		assert_eq!(observed.encode(), header);
+
+		let writes = {
+			let objects = objects.lock().unwrap();
+			for (path, bytes) in &objects.writes {
+				if path.ends_with(&header_path) {
+					assert_eq!(bytes, &header);
+				} else {
+					assert!(path.ends_with(&body_path));
+					assert_eq!(bytes, &body);
+				}
+			}
+			assert_eq!(objects.objects.len(), 2);
+			objects.writes.len()
+		};
+		closer.try_close_notebook().await?;
+		assert_eq!(objects.lock().unwrap().writes.len(), writes);
+		assert!(listener.next().await?.is_none());
+		Ok(())
+	}
+}
