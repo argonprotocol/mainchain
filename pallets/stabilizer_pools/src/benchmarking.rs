@@ -366,7 +366,7 @@ mod benchmarks {
 		});
 		StabilizerPoolRewardSharesByFrame::<T>::mutate(|history| {
 			for frame_id in 0..closed_frame_id {
-				history.try_insert(frame_id, T::UsdcRewardShare::get()).unwrap();
+				history.try_insert(frame_id, T::UsdcRewardWeight::get()).unwrap();
 			}
 		});
 		let started_at = T::TimeProvider::now();
@@ -384,7 +384,7 @@ mod benchmarks {
 
 		assert_eq!(
 			StabilizerPoolRewardSharesByFrame::<T>::get()[&closed_frame_id],
-			T::UsdcRewardShare::get()
+			T::UsdcRewardWeight::get()
 		);
 		assert!(PendingBandChanges::<T>::get().is_empty());
 		let frozen = PendingFrameRewardValue::<T>::get().unwrap();
@@ -725,7 +725,7 @@ fn setup_earning_position<T: Config>(
 	});
 	StabilizerPoolRewardSharesByFrame::<T>::mutate(|history| {
 		for frame in current_frame - retained_frames..current_frame {
-			history.try_insert(frame, T::UsdcRewardShare::get()).unwrap();
+			history.try_insert(frame, T::UsdcRewardWeight::get()).unwrap();
 			T::RewardProvider::finalize_frame_rewards(frame, 1);
 		}
 	});

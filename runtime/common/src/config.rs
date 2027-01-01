@@ -102,7 +102,9 @@ parameter_types! {
 		(Percent::from_percent(90), Percent::one());
 	pub const StabilizerPoolMaxSampledPriceHistoryFrames: u32 = 13;
 	pub const StabilizerPoolClaimWindowFrames: u32 = 10;
-	pub const StabilizerPoolUsdcRewardShare: Percent = Percent::from_percent(90);
+	// Independent reward-rate multipliers: USDC 1.0x and ARGON 0.1x.
+	pub const StabilizerPoolUsdcRewardWeight: Percent = Percent::from_percent(100);
+	pub const StabilizerPoolArgonRewardWeight: Percent = Percent::from_percent(10);
 	pub const StabilizerPoolMaxPositionsPerAccount: u32 = 5;
 	pub const StabilizerPoolMaxPriceBucketsPerFrame: u32 = 24;
 	pub const StabilizerPoolMinPriceBucketCoverage: Percent = Percent::from_percent(75);
