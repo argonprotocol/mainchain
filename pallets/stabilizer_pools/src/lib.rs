@@ -64,9 +64,14 @@ pub mod pallet {
 		type RewardProvider: StabilizerPoolRewardProvider;
 		/// Makes source owners discoverable for account collection.
 		type TreasuryPositionProvider: TreasuryPositionProvider<Self::AccountId, Balance>;
-		/// Share of rewards assigned to USDC principal. ARGON receives the remainder.
+		/// Independent multiplier on the frame reward rate for USDC-valued principal.
+		/// Stored as a percentage: 100% means 1.0x the rate.
 		#[pallet::constant]
-		type UsdcRewardShare: Get<Percent>;
+		type UsdcRewardWeight: Get<Percent>;
+		/// Independent multiplier on the frame reward rate for ARGON principal, including
+		/// retained frames. Stored as a percentage: 10% means 0.1x the rate.
+		#[pallet::constant]
+		type ArgonRewardWeight: Get<Percent>;
 		/// Maximum beneficiary slots, including reported NFTs held for recovery or collection.
 		#[pallet::constant]
 		type MaxPositionsPerAccount: Get<u32>;
@@ -196,7 +201,7 @@ pub mod pallet {
 	#[pallet::storage]
 	pub type PendingFrameRewardValue<T> = StorageValue<_, ClosedFrameRewardValue, OptionQuery>;
 
-	/// USDC reward share fixed for each retained frame. ARGON receives the remainder.
+	/// USDC reward-rate weight fixed for each retained frame. ARGON uses its independent weight.
 	#[pallet::storage]
 	pub type StabilizerPoolRewardSharesByFrame<T: Config> = StorageValue<
 		_,
@@ -765,7 +770,7 @@ pub mod pallet {
 				.ok_or(Error::<T>::PoolNotRegistered)?;
 			let prices = StabilizerPoolPricesByFrame::<T>::get();
 			let frame_starts = StabilizerPoolFrameStartMillis::<T>::get();
-			let reward_shares = StabilizerPoolRewardSharesByFrame::<T>::get();
+			let reward_weights = StabilizerPoolRewardSharesByFrame::<T>::get();
 			let mut next_uncommitted_frame = next_claim_frame_id;
 			let mut earnings = Vec::new();
 
@@ -835,7 +840,7 @@ pub mod pallet {
 				}
 
 				let Some(price) = prices.get(&frame) else { continue };
-				let Some(&usdc_share) = reward_shares.get(&frame) else { continue };
+				let Some(&usdc_weight) = reward_weights.get(&frame) else { continue };
 				if checkpoint.pool_manager != price.pool.pool_manager {
 					continue;
 				}
@@ -864,14 +869,14 @@ pub mod pallet {
 
 				let usdc_in_microgons = price.usdc_in_microgons(amounts.usdc)?;
 				let rate = U512::from(rate.into_inner());
-				let argon_share = Percent::one().saturating_sub(usdc_share);
+				let argon_weight = T::ArgonRewardWeight::get();
 				let scale = U512::from(FixedU128::DIV) * Percent::one().deconstruct();
 				// Two uint128 factors and a percentage can require 263 bits. Round only
-				// after applying both the financial rate and each asset's share.
+				// after applying both the financial rate and each asset's weight.
 				let argon_reward =
-					U512::from(amounts.argon) * rate * argon_share.deconstruct() / scale;
+					U512::from(amounts.argon) * rate * argon_weight.deconstruct() / scale;
 				let usdc_reward =
-					U512::from(usdc_in_microgons) * rate * usdc_share.deconstruct() / scale;
+					U512::from(usdc_in_microgons) * rate * usdc_weight.deconstruct() / scale;
 				let amount = Balance::try_from(argon_reward + usdc_reward)
 					.map_err(|_| ArithmeticError::Overflow)?;
 				if amount.is_zero() {
@@ -986,8 +991,8 @@ pub mod pallet {
 				history.retain(|frame, _| *frame >= oldest_frame);
 				if let Some(frame_id) = closed_frame {
 					history
-						.try_insert(frame_id, T::UsdcRewardShare::get())
-						.expect("at most one reward share per retained closed frame");
+						.try_insert(frame_id, T::UsdcRewardWeight::get())
+						.expect("at most one reward weight per retained closed frame");
 				}
 			});
 

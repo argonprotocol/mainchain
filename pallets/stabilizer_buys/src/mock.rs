@@ -195,7 +195,6 @@ pub fn new_test_ext() -> TestState {
 	RepaymentBurn::set(0);
 	FailRepayment::set(false);
 	HasRepaymentWindow::set(true);
-	MigratedRepaymentNonces::set(Vec::new());
 	let mut ext = new_test_with_genesis::<Test>(|storage| {
 		pallet_balances::GenesisConfig::<Test> {
 			balances: vec![
@@ -283,7 +282,6 @@ parameter_types! {
 	pub static RepaymentBurn: Balance = 0;
 	pub static FailRepayment: bool = false;
 	pub static HasRepaymentWindow: bool = true;
-	pub static MigratedRepaymentNonces: Vec<u64> = Vec::new();
 }
 pub struct Repayments;
 impl BitcoinFissionsProvider<u64, Balance> for Repayments {
@@ -299,17 +297,6 @@ impl BitcoinFissionsProvider<u64, Balance> for Repayments {
 		_: Balance,
 		_: LiquidRepayPrices,
 	) -> Result<bool, DispatchError> {
-		Ok(true)
-	}
-
-	fn reserve_existing_liquid_repayment(
-		_: &u64,
-		_: LiquidId,
-		nonce: u64,
-		_: Balance,
-		_: LiquidRepayPrices,
-	) -> Result<bool, DispatchError> {
-		MigratedRepaymentNonces::mutate(|nonces| nonces.push(nonce));
 		Ok(true)
 	}
 

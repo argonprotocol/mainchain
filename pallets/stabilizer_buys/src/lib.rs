@@ -40,7 +40,6 @@ pub use uniswap_purchase::PurchasePool;
 pub use weights::WeightInfo;
 #[cfg(feature = "runtime-benchmarks")]
 mod benchmarking;
-pub mod migrations;
 #[cfg(test)]
 mod mock;
 mod price_history;

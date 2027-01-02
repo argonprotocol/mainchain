@@ -105,7 +105,8 @@ impl Config for Test {
 	type RewardProvider = MockRewardProvider;
 	type TreasuryPositionProvider = TreasuryPositions;
 	type MaxPositionsPerAccount = ConstU32<5>;
-	type UsdcRewardShare = UsdcRewardShare;
+	type UsdcRewardWeight = UsdcRewardWeight;
+	type ArgonRewardWeight = ArgonRewardWeight;
 	type WeightInfo = ();
 	type MiningFrameTransitionProvider = CurrentFrame;
 	type CurrentTick = CurrentTick;
@@ -132,7 +133,9 @@ frame_support::parameter_types! {
 	pub static CurrentFrame: FrameId = 1;
 	pub static PaidClaims: Vec<PaidClaim> = Vec::new();
 	pub static RejectClaims: bool = false;
-	pub static UsdcRewardShare: Percent = Percent::from_percent(90);
+	pub static RewardRate: FixedU128 = FixedU128::one();
+	pub static UsdcRewardWeight: Percent = Percent::from_percent(100);
+	pub static ArgonRewardWeight: Percent = Percent::from_percent(10);
 	pub static FinalizedRewardValues: Vec<(FrameId, Balance)> = Vec::new();
 }
 
@@ -189,7 +192,7 @@ impl StabilizerPoolRewardProvider for MockRewardProvider {
 		FinalizedRewardValues::get()
 			.iter()
 			.any(|(frame, _)| *frame == frame_id)
-			.then_some(FixedU128::one())
+			.then_some(RewardRate::get())
 	}
 	fn claim_rewards(frames: &[StabilizerPoolFrameClaim]) -> Result<Balance, DispatchError> {
 		if RejectClaims::get() {
@@ -237,7 +240,9 @@ pub fn new_test_ext() -> TestState {
 		CurrentFrame::set(1);
 		PaidClaims::set(Vec::new());
 		RejectClaims::set(false);
-		UsdcRewardShare::set(Percent::from_percent(90));
+		RewardRate::set(FixedU128::one());
+		UsdcRewardWeight::set(Percent::from_percent(100));
+		ArgonRewardWeight::set(Percent::from_percent(10));
 		FinalizedRewardValues::set(Vec::new());
 		assert_ok!(StabilizerPools::register_pool(RuntimeOrigin::root(), pool_manager(), config()));
 	});

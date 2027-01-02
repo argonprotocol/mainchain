@@ -683,7 +683,7 @@ fn missing_prices_do_not_delay_the_next_frame_or_history_expiry() {
 		StabilizerPools::on_frame_start(3);
 
 		let finalized = StabilizerPoolRewardSharesByFrame::<Test>::get();
-		assert_eq!(finalized[&1], Percent::from_percent(90));
+		assert_eq!(finalized[&1], Percent::one());
 		assert_eq!(FinalizedRewardValues::get(), vec![(1, 0)]);
 		// The frame with a missing price still has its own opening and the next opening.
 		// Reprocessing the frame boundary cannot overwrite its recorded timestamp.
@@ -1595,17 +1595,88 @@ fn reported_position_keeps_its_checkpoint_until_unready_earnings_settle_or_expir
 	});
 }
 
+#[rstest]
+#[case::argon_only(0)]
+#[case::mixed(1)]
+#[case::usdc_only(2)]
+fn independent_asset_weights_pay_ten_times_the_rate_on_usdc(#[case] composition: u8) {
+	new_test_ext().execute_with(|| {
+		// A rate of ten makes the per-unit ARGN payout exactly one microgon, so
+		// principal rounding cannot obscure the exact ten-to-one payout rate.
+		RewardRate::set(FixedU128::from_u32(10));
+		let (position, mut checkpoint) = enroll_reward_position();
+		let spot = match composition {
+			0 => uniswap_sqrt_price_at_tick(checkpoint.tick_lower - 10),
+			1 => uniswap_sqrt_price_for_usd_price(
+				FixedU128::from_rational(95, 100),
+				FixedU128::one(),
+				true,
+				false,
+			),
+			_ => uniswap_sqrt_price_at_tick(checkpoint.tick_upper + 10),
+		};
+		start_mining_frame(2, 20);
+		for tick in 20..30 {
+			CurrentTick::set(tick);
+			report_stabilizer_pool_price(tick, spot);
+		}
+		start_mining_frame(3, 30);
+		start_mining_frame(4, 40);
+		checkpoint.proven_through_block = ethereum_proof_block(201);
+		assert_ok!(checkpoint_nft(position.uniswap_nft_id, &checkpoint));
+
+		let price = StabilizerPoolPricesByFrame::<Test>::get()[&2];
+		let band = StabilizerPoolRewardBand::new(
+			price.argon_usd_target_price,
+			price.usdc_usd_price,
+			price.argon_is_token0,
+			config().key.tick_spacing,
+			RewardPriceBand::get(),
+			REWARD_BAND_TOLERANCE,
+		)
+		.unwrap();
+		let (lower, upper) = band
+			.qualifying_range(checkpoint.tick_lower, checkpoint.tick_upper)
+			.unwrap()
+			.unwrap();
+		let principal =
+			uniswap_sdk_principal(checkpoint.liquidity, lower..upper, price.sqrt_price_x96, true)
+				.unwrap();
+		let usdc_value = price.usdc_in_microgons(principal.usdc).unwrap();
+		match composition {
+			0 => {
+				assert!(principal.argon > 0);
+				assert_eq!(usdc_value, 0);
+			},
+			1 => {
+				assert!(principal.argon > 0);
+				assert!(usdc_value > 0);
+			},
+			_ => {
+				assert_eq!(principal.argon, 0);
+				assert!(usdc_value > 0);
+			},
+		}
+		let claims = &PaidClaims::get()[0].frames;
+		assert_eq!(claims.len(), 1);
+		assert_eq!(claims[0].amount, principal.argon + 10 * usdc_value);
+		// Eligibility and the rate denominator still include both assets without weights.
+		assert_eq!(finalized_reward_value(2), principal.argon + usdc_value);
+	});
+}
+
 #[test]
-fn proofs_advance_commitment_cursor_and_preserve_historical_asset_shares() {
+fn proofs_advance_commitment_cursor_and_preserve_historical_reward_weights() {
 	new_test_ext().execute_with(|| {
 		let (position, mut checkpoint) = enroll_reward_position();
 		let owner = checkpoint.beneficiary.clone();
+		UsdcRewardWeight::set(Percent::from_percent(90));
 		for frame in 2..=4 {
 			start_mining_frame(frame, frame * 10);
 			sample_reward_ticks(frame * 10..(frame + 1) * 10);
 		}
+		UsdcRewardWeight::set(Percent::one());
 		start_mining_frame(5, 50);
-		UsdcRewardShare::set(Percent::from_percent(50));
 		checkpoint.proven_through_block = ethereum_proof_block(251);
 		assert_ok!(checkpoint_nft(position.uniswap_nft_id, &checkpoint));
 		let claims: Vec<_> = PaidClaims::get().into_iter().flat_map(|claim| claim.frames).collect();
@@ -1644,6 +1715,7 @@ fn proofs_advance_commitment_cursor_and_preserve_historical_asset_shares() {
 		checkpoint.proven_through_block = ethereum_proof_block(252);
 		assert_ok!(checkpoint_nft(position.uniswap_nft_id, &checkpoint));
 		assert_eq!(PaidClaims::get().len(), 1);
+		sample_reward_ticks(50..60);
 		start_mining_frame(6, 60);
 		RejectClaims::set(true);
 		let before = StabilizerPoolRegistrations::<Test>::get(position);
@@ -1656,6 +1728,20 @@ fn proofs_advance_commitment_cursor_and_preserve_historical_asset_shares() {
 		assert_ok!(StabilizerPools::settle_account(&owner));
 		assert_ok!(StabilizerPools::settle_account(&owner));
 		assert_eq!(PaidClaims::get().len(), 2);
+		// Frame 4 was still open when the weights changed, so it closes on the new policy.
+		let changed_frame_claims = PaidClaims::get()[1].frames.clone();
+		assert_eq!(changed_frame_claims[0].frame_id, 4);
+		let new_expected = Percent::from_percent(10).mul_floor(principal.argon) +
+			price.usdc_in_microgons(principal.usdc).unwrap();
+		assert_eq!(changed_frame_claims[0].amount, new_expected);
+
+		sample_reward_ticks(60..70);
+		start_mining_frame(7, 70);
+		checkpoint.proven_through_block = ethereum_proof_block(351);
+		assert_ok!(checkpoint_nft(position.uniswap_nft_id, &checkpoint));
+		let new_claims = PaidClaims::get()[2].frames.clone();
+		assert_eq!(new_claims[0].frame_id, 5);
+		assert_eq!(new_claims[0].amount, new_expected);
 	});
 }
 
@@ -1763,7 +1849,7 @@ fn continuation_preserves_daily_rewards_with_the_smaller_liquidity(
 			if qualifying && invalidate_at.is_none() {
 				assert_eq!(claims.len(), 2);
 				assert_eq!(claims[1].frame_id, 3);
-				// Each asset and its reward share round separately.
+				// Each asset and its reward weight round separately.
 				assert!(claims[1].amount.abs_diff(claims[0].amount / 2) <= 2);
 				assert!(old_total > 0);
 				assert!(capped_total.abs_diff(old_total / 2) <= 2);

@@ -104,6 +104,8 @@ it.each(Object.entries(Genesis))('uses %s cached metadata', async (_network, gen
     expect(connections).toBe(1);
     expect(metadataRequests).toBe(0);
     expect(client.consts.miningSlot.bidRevealBlocks.toNumber()).toBe(5);
+    expect(client.consts.stabilizerPools.usdcRewardWeight.toNumber()).toBe(100);
+    expect(client.consts.stabilizerPools.argonRewardWeight.toNumber()).toBe(10);
 
     // Registration must be available through the known-network metadata cache used by deployment.
     const poolManager = `0x${'33'.repeat(20)}`;

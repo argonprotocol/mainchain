@@ -1056,7 +1056,8 @@ impl pallet_stabilizer_pools::Config for Runtime {
 	);
 	type RewardProvider =
 		use_unless_benchmark!(Treasury, benchmarking::BenchmarkStabilizerPoolRewards);
-	type UsdcRewardShare = StabilizerPoolUsdcRewardShare;
+	type UsdcRewardWeight = StabilizerPoolUsdcRewardWeight;
+	type ArgonRewardWeight = StabilizerPoolArgonRewardWeight;
 	type MaxPositionsPerAccount = StabilizerPoolMaxPositionsPerAccount;
 	type ContinuationGraceMillis = ConstU64<300_000>;
 	type TreasuryPositionProvider = use_unless_benchmark!(TreasuryPositions, benchmarking::BenchmarkTreasuryPositionProvider<AccountId, Balance>);
